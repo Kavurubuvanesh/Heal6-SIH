@@ -42,7 +42,10 @@ jobs:
             tests/test_federated.py \
             tests/test_fhir.py \
             tests/test_persistence.py \
-            tests/test_depth_metrology.py
+            tests/test_depth_metrology.py \
+            tests/test_telemetry.py \
+            tests/test_voice_agent.py \
+            tests/test_crop_pipeline.py
 
   doctor-portal:
     name: Doctor Portal Build

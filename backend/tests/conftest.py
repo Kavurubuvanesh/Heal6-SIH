@@ -60,6 +60,15 @@ try:
         async with SessionLocal() as session:
             yield session
             await session.rollback()
+
+    def pytest_sessionfinish(session, exitstatus):
+        """Ensure shared async SQLAlchemy engine disposes cleanly so aiosqlite threads never linger."""
+        import asyncio
+        try:
+            from app.core.database import engine as _shared_engine
+            asyncio.run(_shared_engine.dispose())
+        except Exception:
+            pass
 except ImportError:
     # Allows helper imports even when running standalone unittest/python scripts without pytest installed
     pass

@@ -149,6 +149,9 @@ def test_full_clinical_chain_e2e():
     """
     asyncio.run(init_db())
     init_patient_db()
+    # Dispose pool created on the temporary asyncio.run() loop so subsequent TestClient/pytest-asyncio
+    # loops never inherit a connection bound to a closed event loop.
+    asyncio.run(async_db_engine.dispose())
 
     fake_task1 = {
         "prediction": "Abnormal(Ulcer)",
