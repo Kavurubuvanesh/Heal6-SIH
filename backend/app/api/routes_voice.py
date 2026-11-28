@@ -14,8 +14,8 @@ from app.core.event_bus import event_bus
 router = APIRouter(prefix="/api/v1/voice", tags=["Voice Telemetry"], dependencies=[Depends(get_current_doctor)])
 
 class CallSimulationRequest(BaseModel):
-    patient_id: str = Field(..., example="PT-8841")
-    patient_name: str = Field(..., example="Ramesh Patel")
+    patient_id: str = Field(..., json_schema_extra={"example": "PT-8841"})
+    patient_name: str = Field(..., json_schema_extra={"example": "Ramesh Patel"})
     language: str = Field("hi", description="Language code: hi, mr, or, bn, ta, en (or BCP-47 like hi-IN)")
     sinbad_score: Optional[int] = Field(None, ge=0, le=6)
     current_sinbad_score: Optional[int] = Field(None, ge=0, le=6)
@@ -24,8 +24,8 @@ class CallSimulationRequest(BaseModel):
 
 
 class DirectSpeechAnalysisRequest(BaseModel):
-    patient_id: str = Field(..., example="PT-8841")
-    transcript: str = Field(..., example="मुझे पैर में तेज दर्द और बुखार लग रहा है")
+    patient_id: str = Field(..., json_schema_extra={"example": "PT-8841"})
+    transcript: str = Field(..., json_schema_extra={"example": "मुझे पैर में तेज दर्द और बुखार लग रहा है"})
     language: str = Field("hi")
     sinbad_score: int = Field(3, ge=0, le=6)
 

@@ -44,7 +44,7 @@ def upgrade() -> None:
     if "wound_assessments" not in existing:
         op.create_table(
             "wound_assessments",
-            sa.Column("id", sa.Integer(), primary_key=True, autoincrement=True),
+            sa.Column("id", sa.String(length=36), primary_key=True),
             sa.Column("patient_id", sa.String(length=64), sa.ForeignKey("patients.id", ondelete="CASCADE"), nullable=False, index=True),
             sa.Column("location_label", sa.String(length=128), nullable=True),
             sa.Column("site_score", sa.Integer(), server_default="0"),
@@ -74,37 +74,37 @@ def upgrade() -> None:
             sa.Column("verified_by_doctor", sa.Boolean(), server_default=sa.text("false" if is_pg else "0")),
             sa.Column("doctor_verification_notes", sa.Text(), nullable=True),
             sa.Column("final_verified_score", sa.Integer(), nullable=True),
-            sa.Column("timestamp", sa.DateTime(), nullable=True, index=True),
+            sa.Column("timestamp", sa.DateTime(timezone=True), nullable=True, index=True),
         )
 
     if "physician_validations" not in existing:
         op.create_table(
             "physician_validations",
-            sa.Column("id", sa.Integer(), primary_key=True, autoincrement=True),
-            sa.Column("assessment_id", sa.Integer(), sa.ForeignKey("wound_assessments.id", ondelete="CASCADE"), nullable=False, unique=True),
+            sa.Column("id", sa.String(length=36), primary_key=True),
+            sa.Column("assessment_id", sa.String(length=36), sa.ForeignKey("wound_assessments.id", ondelete="CASCADE"), nullable=False, unique=True, index=True),
+            sa.Column("physician_id", sa.String(length=64), nullable=False, server_default="DR-SHARMA-01"),
             sa.Column("physician_name", sa.String(length=128), nullable=False),
-            sa.Column("verified_site", sa.Boolean(), server_default=sa.text("false" if is_pg else "0")),
+            sa.Column("verified_at", sa.DateTime(timezone=True), nullable=True),
             sa.Column("verified_ischemia", sa.Boolean(), server_default=sa.text("false" if is_pg else "0")),
-            sa.Column("verified_neuropathy", sa.Boolean(), server_default=sa.text("false" if is_pg else "0")),
             sa.Column("verified_depth", sa.Boolean(), server_default=sa.text("false" if is_pg else "0")),
-            sa.Column("final_score", sa.Integer(), nullable=False),
+            sa.Column("final_verified_score", sa.Integer(), nullable=False),
             sa.Column("doctor_notes", sa.Text(), nullable=True),
-            sa.Column("review_status", sa.Text(), server_default="Reviewed & Prescribed"),
+            sa.Column("review_status", sa.String(length=64), server_default="Reviewed & Prescribed"),
             sa.Column("prescriptions", sa.JSON(), nullable=True),
             sa.Column("precautions", sa.JSON(), nullable=True),
-            sa.Column("follow_up_date", sa.Text(), nullable=True),
+            sa.Column("follow_up_date", sa.String(length=32), nullable=True),
             sa.Column("call_back_days", sa.Integer(), nullable=True),
-            sa.Column("verified_at", sa.DateTime(), nullable=True),
+            sa.Column("is_dispatched_to_his", sa.Boolean(), server_default=sa.text("true" if is_pg else "1")),
         )
 
     if "reverification_requests" not in existing:
         op.create_table(
             "reverification_requests",
-            sa.Column("id", sa.Integer(), primary_key=True, autoincrement=True),
+            sa.Column("id", sa.String(length=36), primary_key=True),
             sa.Column("patient_id", sa.String(length=64), sa.ForeignKey("patients.id", ondelete="CASCADE"), nullable=False, index=True),
             sa.Column("patient_notes", sa.Text(), nullable=True),
             sa.Column("status", sa.String(length=32), server_default="PENDING"),
-            sa.Column("requested_at", sa.DateTime(), nullable=True),
+            sa.Column("requested_at", sa.DateTime(timezone=True), nullable=True),
         )
 
     # 5-13: Unified Patient Auth, Reports, Appointments, Reviews, Referrals & Audit Tables

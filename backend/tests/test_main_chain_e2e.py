@@ -121,6 +121,7 @@ def test_alembic_upgrade_head_on_fresh_db():
             [sys.executable, "-m", "alembic", "upgrade", "head"],
             cwd=BACKEND_DIR,
             env=env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=30,
@@ -484,16 +485,20 @@ def test_full_clinical_chain_e2e():
         assert ticket_resp.status_code == 200, ticket_resp.text
         assert ticket_resp.json().get("ticket") and ticket_resp.json().get("expiresInSeconds") == 60
 
-        # 10c. Group D.1: Blank / flat non-foot image rejected with HTTP 422
+        # 10c. Group D.1: Blank / flat non-foot image rejected with HTTP 422 by CV quality gate
         flat_buf = io.BytesIO()
         Image.new("RGB", (256, 256), color=(240, 240, 240)).save(flat_buf, format="JPEG")
         flat_resp = client.post(
             "/api/v1/screenings",
             headers=pat_headers,
             files={"image": ("blank_wall.jpg", flat_buf.getvalue(), "image/jpeg")},
-            data={"clinical_data": json.dumps({"name": "E2E Patient", "age": 61, "gender": "Female"})},
+            data={
+                "patient_identifier": "PT-E2E-01",
+                "clinical_data": json.dumps({"name": "E2E Patient", "age": 61, "gender": "Female"}),
+            },
         )
         assert flat_resp.status_code == 422, f"Expected 422 for flat blank wall image, got {flat_resp.status_code}"
+        assert "lighting" in str(flat_resp.json().get("detail", "")).lower() or "blank" in str(flat_resp.json().get("detail", "")).lower()
 
         # 11. Group C.4: Account deletion cascades SQLAlchemy patient records & immediately revokes old JWT
         deleted = client.delete("/api/v1/auth/account", headers=pat_headers)
@@ -505,6 +510,8 @@ def test_full_clinical_chain_e2e():
 
         q_post_delete = client.get("/api/v1/patients/queue", headers=doc_headers).json()
         assert not any(p["id"] == "PT-E2E-01" for p in q_post_delete), "Deleted patient must be purged from clinical queue"
+
+    asyncio.run(async_db_engine.dispose())
 
 
 if __name__ == "__main__":

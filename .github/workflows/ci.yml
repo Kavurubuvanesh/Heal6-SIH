@@ -34,7 +34,7 @@ jobs:
           rm -f ci_alembic_test.db
       - name: Run isolated backend test suite
         run: |
-          pytest -v \
+          pytest -v --tb=short \
             tests/test_main_chain_e2e.py \
             tests/test_security_auth.py \
             tests/test_stream.py \
