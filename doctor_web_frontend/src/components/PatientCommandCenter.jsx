@@ -32,16 +32,14 @@ import {
   Stethoscope,
   Clock
 } from 'lucide-react'
-import {
-  generateClinicalWoundDataUrl,
-  generateClinicalMaskDataUrl,
-  generateClinicalGradCamDataUrl
-} from '../data/clinicalImages'
 import WoundDepthVisualizer3D from './WoundDepthVisualizer3D'
 import CraterCrossSectionProfile from './CraterCrossSectionProfile'
+import ClinicalSelect from './ClinicalSelect'
+import { fetchPatientHistory } from '../services/api'
 
 export default function PatientCommandCenter({
   patient,
+  loggedInDoctor,
   onOpenReportModal,
   onOpenReferralModal,
   onOpenFhirModal,
@@ -49,50 +47,40 @@ export default function PatientCommandCenter({
   onBackToQueue,
   onVerifyPatient
 }) {
-  // Clinical validation factor state
-  const [probeToBoneDeep, setProbeToBoneDeep] = useState(patient.depthScore === 1)
-  const [pedalPulsesIschemia, setPedalPulsesIschemia] = useState(patient.ischemiaScore === 1)
-  const [siteHindfoot, setSiteHindfoot] = useState(patient.siteScore === 1)
+  // Clinical validation factor state (all hooks run unconditionally before empty-state return)
+  const [probeToBoneDeep, setProbeToBoneDeep] = useState(patient?.depthScore === 1)
+  const [pedalPulsesIschemia, setPedalPulsesIschemia] = useState(patient?.ischemiaScore === 1)
+  const [siteHindfoot, setSiteHindfoot] = useState(patient?.siteScore === 1)
+  const [patientAppNeuropathy, setPatientAppNeuropathy] = useState(patient?.neuropathyScore === 1)
 
   // AI boundary overlay, diagnostic layer & view mode state
   const [showAiBoundary, setShowAiBoundary] = useState(true)
   const [maskOpacity, setMaskOpacity] = useState(65)
-  const [diagnosticMode, setDiagnosticMode] = useState('gradcam') // 'unet' | 'gradcam' | 'dual'
+  const [diagnosticMode, setDiagnosticMode] = useState('gradcam') // 'unet' | 'gradcam'
   const [viewMode, setViewMode] = useState('split') // 'overlay' | 'split'
   const [isVerifying, setIsVerifying] = useState(false)
   const [verifySuccess, setVerifySuccess] = useState(false)
-
-  // Dynamic sample fallbacks if no image was uploaded
-  const [sampleScan, setSampleScan] = useState('')
-  const [sampleMask, setSampleMask] = useState('')
-  const [sampleGradcam, setSampleGradcam] = useState('')
+  const [verifyError, setVerifyError] = useState('')
   const [liveTransectProfile, setLiveTransectProfile] = useState([])
+  const [scanHistory, setScanHistory] = useState([])
+  const [loadingHistory, setLoadingHistory] = useState(false)
+  const [selectedHistoryVisit, setSelectedHistoryVisit] = useState(null)
+  const [zoomedReverifyPhoto, setZoomedReverifyPhoto] = useState(null)
 
   // Attending Physician Directives & Prescriptions State
-  const isIntactSkin = Number(patient.woundAreaCm2 ?? 0) === 0 && !patient.depthScore && (patient.calculatedSinbad ?? 0) === 0
-  const [physicianName, setPhysicianName] = useState('Dr. Sharma, MD')
-  const [reviewStatus, setReviewStatus] = useState('Reviewed & Prescriptions Issued')
-  const [doctorNotes, setDoctorNotes] = useState(
-    patient.doctorVerificationNotes || 
-    (patient.calculatedSinbad >= 4 
-      ? 'Active ulceration with elevated tissue necrosis risk. Immediate non-weight bearing offloading and systemic antimicrobial coverage prescribed. Patient instructed on daily wound bed inspection.'
-      : isIntactSkin
-      ? 'Epithelium intact; no active ulceration or breach detected. Baseline diabetic foot risk screening normal. Preventative foot care and routine glycemic control advised.'
-      : 'Superficial ulcerative breach with healthy granulation base. Prescribed topical antimicrobials and specialized neuropathic footwear. Routine monitoring advised.'
-    )
+  const isIntactSkin = Boolean(patient) && Number(patient?.woundAreaCm2 ?? 0) === 0 && !patient?.depthScore && (patient?.calculatedSinbad ?? 0) === 0
+  const [physicianName, setPhysicianName] = useState(loggedInDoctor?.name || 'Attending Physician')
+  const [reviewStatus, setReviewStatus] = useState(
+    patient?.reviewStatus && patient.reviewStatus !== 'Awaiting Doctor Review'
+      ? patient.reviewStatus
+      : 'Reviewed & Clinical Directives Issued'
   )
+  const [doctorNotes, setDoctorNotes] = useState(patient?.doctorVerificationNotes || '')
   const [prescriptions, setPrescriptions] = useState(
-    patient.prescriptions && patient.prescriptions.length > 0
-      ? patient.prescriptions
-      : (patient.calculatedSinbad >= 4 
-          ? ['Silver Sulfadiazine Cream 1% (Apply Daily)', 'Amoxicillin-Clavulanate 875/125mg (q12h)', 'Total Contact Offloading Boot']
-          : isIntactSkin
-          ? ['Prophylactic Diabetic Moisture Emollient (Daily)', 'Custom Pressure-Offloading Preventive Insoles']
-          : ['Topical Silver Hydrogel Dressing', 'Diabetic Pressure-Relief Insoles', 'Moisturizing Skin Emollient (Avoid Interdigital)']
-        )
+    Array.isArray(patient?.prescriptions) && patient.prescriptions.length > 0 ? patient.prescriptions : []
   )
   const [precautions, setPrecautions] = useState(
-    patient.precautions && patient.precautions.length > 0
+    patient?.precautions && patient.precautions.length > 0
       ? patient.precautions
       : [
           'Daily sterile saline rinse; never soak foot in water',
@@ -104,32 +92,138 @@ export default function PatientCommandCenter({
   const [newPrescriptionText, setNewPrescriptionText] = useState('')
   const [followUpDate, setFollowUpDate] = useState(() => {
     const d = new Date()
-    d.setDate(d.getDate() + (patient.calculatedSinbad >= 4 ? 3 : 7))
+    d.setDate(d.getDate() + ((patient?.calculatedSinbad ?? 0) >= 4 ? 3 : 7))
     return d.toISOString().split('T')[0]
   })
-  const [callBackDays, setCallBackDays] = useState(patient.calculatedSinbad >= 4 ? 3 : 7)
+  const [callBackDays, setCallBackDays] = useState((patient?.calculatedSinbad ?? 0) >= 4 ? 3 : 7)
+
+  useEffect(() => {
+    if (loggedInDoctor?.name) {
+      setPhysicianName(loggedInDoctor.name)
+    }
+  }, [loggedInDoctor?.name])
+
+  // Synchronize editable physician fields ONLY when switching patients/assessments
+  useEffect(() => {
+    if (!patient) return
+    setVerifyError('')
+    setVerifySuccess(false)
+    setLiveTransectProfile([])
+    setProbeToBoneDeep(patient.depthScore === 1)
+    setPedalPulsesIschemia(patient.ischemiaScore === 1)
+    setSiteHindfoot(patient.siteScore === 1)
+    setPatientAppNeuropathy(patient.neuropathyScore === 1)
+    setReviewStatus(patient.reviewStatus && patient.reviewStatus !== 'Awaiting Doctor Review' ? patient.reviewStatus : 'Reviewed & Clinical Directives Issued')
+    setDoctorNotes(patient.doctorVerificationNotes || '')
+    setPrescriptions(Array.isArray(patient.prescriptions) && patient.prescriptions.length > 0 ? patient.prescriptions : [])
+
+    const defaultDays = (patient.calculatedSinbad ?? 0) >= 4 ? 3 : 7
+    if (patient.followUpDate && /^\d{4}-\d{2}-\d{2}/.test(String(patient.followUpDate))) {
+      const normalizedDate = String(patient.followUpDate).slice(0, 10)
+      setFollowUpDate(normalizedDate)
+      if (typeof patient.callBackDays === 'number' && !Number.isNaN(patient.callBackDays)) {
+        setCallBackDays(patient.callBackDays)
+      } else {
+        const todayStart = new Date()
+        todayStart.setHours(0, 0, 0, 0)
+        const targetStart = new Date(`${normalizedDate}T00:00:00`)
+        const diffDays = Math.max(0, Math.round((targetStart.getTime() - todayStart.getTime()) / 86400000))
+        setCallBackDays(Number.isFinite(diffDays) ? diffDays : defaultDays)
+      }
+    } else {
+      const d = new Date()
+      d.setDate(d.getDate() + defaultDays)
+      setFollowUpDate(d.toISOString().split('T')[0])
+      setCallBackDays(typeof patient.callBackDays === 'number' && !Number.isNaN(patient.callBackDays) ? patient.callBackDays : defaultDays)
+    }
+
+    if (patient.precautions && patient.precautions.length > 0) {
+      setPrecautions(patient.precautions)
+    } else {
+      setPrecautions([
+        'Daily sterile saline rinse; never soak foot in water',
+        'Strict zero bare-foot walking at all times, even indoors',
+        'Inspect contralateral foot daily for hotspots or erythema',
+        'Maintain fasting blood glucose < 130 mg/dL'
+      ])
+    }
+  }, [patient?.id, patient?.assessmentId])
+
+  // Load multi-scan longitudinal history whenever the open patient changes
+  useEffect(() => {
+    if (!patient?.id) {
+      setScanHistory([])
+      setSelectedHistoryVisit(null)
+      return
+    }
+    let cancelled = false
+    setSelectedHistoryVisit(null)
+    setZoomedReverifyPhoto(null)
+    setLoadingHistory(true)
+    fetchPatientHistory(patient.id, 25)
+      .then((res) => {
+        if (!cancelled && res.success) {
+          setScanHistory(res.assessments || [])
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingHistory(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [patient?.id, patient?.assessmentId])
+
+  if (!patient) {
+    return (
+      <div className="p-8 max-w-4xl mx-auto text-center">
+        <div className="p-10 rounded-3xl bg-white/90 dark:bg-[#141c17] border border-[#12464e]/15 dark:border-[#223229] shadow-sm space-y-3">
+          <p className="text-base font-bold text-[#12464e] dark:text-white">No Patient Case Selected</p>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Select a patient from the Master Triage Queue to inspect wound telemetry and issue directives.
+          </p>
+          {onBackToQueue && (
+            <button
+              onClick={onBackToQueue}
+              className="mt-2 px-4 py-2 rounded-xl bg-[#12464e] text-white text-xs font-bold cursor-pointer"
+            >
+              Return to Triage Queue
+            </button>
+          )}
+        </div>
+      </div>
+    )
+  }
 
   const handlePhysicianSignOff = async () => {
     setIsVerifying(true)
-    if (onVerifyPatient) {
-      await onVerifyPatient(patient.id, {
-        finalScore: calculatedScore,
-        verifiedIschemia: pedalPulsesIschemia,
-        verifiedDepth: probeToBoneDeep,
-        physicianName: physicianName,
-        doctorNotes: doctorNotes,
-        reviewStatus: reviewStatus,
-        prescriptions: prescriptions,
-        precautions: precautions,
-        followUpDate: followUpDate,
-        callBackDays: callBackDays
-      })
+    setVerifyError('')
+    try {
+      if (onVerifyPatient) {
+        await onVerifyPatient(patient.id, {
+          finalScore: calculatedScore,
+          verifiedSite: siteHindfoot,
+          verifiedIschemia: pedalPulsesIschemia,
+          verifiedNeuropathy: patientAppNeuropathy,
+          verifiedDepth: probeToBoneDeep,
+          physicianName: physicianName || loggedInDoctor?.name || 'Attending Physician',
+          doctorNotes: doctorNotes,
+          reviewStatus: reviewStatus,
+          prescriptions: prescriptions,
+          precautions: precautions,
+          followUpDate: followUpDate,
+          callBackDays: callBackDays
+        })
+      }
+      setVerifySuccess(true)
+      setTimeout(() => {
+        setVerifySuccess(false)
+      }, 4000)
+    } catch (err) {
+      setVerifyError(err?.message || 'Sign-off failed — could not save to server. Please retry.')
+    } finally {
+      setIsVerifying(false)
     }
-    setIsVerifying(false)
-    setVerifySuccess(true)
-    setTimeout(() => {
-      setVerifySuccess(false)
-    }, 4000)
   }
 
   const addPrescription = (item) => {
@@ -151,56 +245,9 @@ export default function PatientCommandCenter({
     setFollowUpDate(d.toISOString().split('T')[0])
   }
 
-  useEffect(() => {
-    setSampleScan(generateClinicalWoundDataUrl(patient.siteScore === 1 ? 'hindfoot' : 'forefoot'))
-    setSampleMask(generateClinicalMaskDataUrl(patient.siteScore === 1 ? 'hindfoot' : 'forefoot'))
-    setSampleGradcam(generateClinicalGradCamDataUrl(patient.siteScore === 1 ? 'hindfoot' : 'forefoot'))
-  }, [patient])
-
-  // Synchronize state whenever patient prop changes
-  const [patientAppNeuropathy, setPatientAppNeuropathy] = useState(patient.neuropathyScore === 1)
-
-  useEffect(() => {
-    setProbeToBoneDeep(patient.depthScore === 1)
-    setPedalPulsesIschemia(patient.ischemiaScore === 1)
-    setSiteHindfoot(patient.siteScore === 1)
-    setPatientAppNeuropathy(patient.neuropathyScore === 1)
-
-    const intact = Number(patient.woundAreaCm2 ?? 0) === 0 && !patient.depthScore && (patient.calculatedSinbad ?? 0) === 0
-    if (patient.doctorVerificationNotes) {
-      setDoctorNotes(patient.doctorVerificationNotes)
-    } else if (patient.calculatedSinbad >= 4) {
-      setDoctorNotes('Active ulceration with elevated tissue necrosis risk. Immediate non-weight bearing offloading and systemic antimicrobial coverage prescribed. Patient instructed on daily wound bed inspection.')
-    } else if (intact) {
-      setDoctorNotes('Epithelium intact; no active ulceration or breach detected. Baseline diabetic foot risk screening normal. Preventative foot care and routine glycemic control advised.')
-    } else {
-      setDoctorNotes('Superficial ulcerative breach with healthy granulation base. Prescribed topical antimicrobials and specialized neuropathic footwear. Routine monitoring advised.')
-    }
-
-    if (patient.prescriptions && patient.prescriptions.length > 0) {
-      setPrescriptions(patient.prescriptions)
-    } else if (patient.calculatedSinbad >= 4) {
-      setPrescriptions(['Silver Sulfadiazine Cream 1% (Apply Daily)', 'Amoxicillin-Clavulanate 875/125mg (q12h)', 'Total Contact Offloading Boot'])
-    } else if (intact) {
-      setPrescriptions(['Prophylactic Diabetic Moisture Emollient (Daily)', 'Custom Pressure-Offloading Preventive Insoles'])
-    } else {
-      setPrescriptions(['Topical Silver Hydrogel Dressing', 'Diabetic Pressure-Relief Insoles', 'Moisturizing Skin Emollient (Avoid Interdigital)'])
-    }
-
-    if (patient.precautions && patient.precautions.length > 0) {
-      setPrecautions(patient.precautions)
-    } else {
-      setPrecautions([
-        'Daily sterile saline rinse; never soak foot in water',
-        'Strict zero bare-foot walking at all times, even indoors',
-        'Inspect contralateral foot daily for hotspots or erythema',
-        'Maintain fasting blood glucose < 130 mg/dL'
-      ])
-    }
-  }, [patient])
-
   const aiAreaDetected = (Number(patient.woundAreaCm2 ?? 0)) >= 1.0
-  const aiInfectionDetected = (Number(patient.infectionRiskPercent ?? 0)) > 50
+  // Unified >=60% bacterial cutoff AND preserve symptom-driven patient.bacterialScore === 1
+  const aiInfectionDetected = Boolean(patient.bacterialScore === 1 || Number(patient.infectionRiskPercent ?? 0) >= 60)
 
   // Calculate live composite score (0 - 6)
   const calculatedScore =
@@ -232,10 +279,10 @@ export default function PatientCommandCenter({
     { name: 'Neuro', val: patientAppNeuropathy ? 95 : 20, active: patientAppNeuropathy, pt: patientAppNeuropathy ? '1' : '0' },
   ]
 
-  // Resolve active images
-  const rawImageSrc = patient.originalImage || patient.raw_image_base64 || patient.imageSrc || sampleScan
-  const maskImageSrc = isIntactSkin ? '' : (patient.maskImage || patient.aiMaskImage || patient.mask_image_base64 || sampleMask)
-  const gradcamSrc = patient.gradcamOverlay || patient.gradcamHeatmap || sampleGradcam
+  // Resolve strictly real patient scan images (NEVER substitute cartoon canvas wounds!)
+  const rawImageSrc = patient.originalImage || patient.raw_image_base64 || patient.imageSrc || ''
+  const maskImageSrc = isIntactSkin ? '' : (patient.maskImage || patient.aiMaskImage || patient.mask_image_base64 || '')
+  const gradcamSrc = patient.gradcamOverlay || patient.gradcamHeatmap || ''
   const gradcamHotspot = patient.gradcamHotspot || {
     x: 210,
     y: 150,
@@ -356,8 +403,237 @@ export default function PatientCommandCenter({
     )
   }
 
+  const reverifyPhotos = Array.isArray(patient.reverifyPhotos) ? patient.reverifyPhotos : []
+  const reverifyNoteText = patient.reverifyNotes || patient.patientNotes || ''
+  const showReverifyCard = Boolean(patient.reverificationRequested || reverifyPhotos.length > 0)
+  const oldestVisit = scanHistory.length >= 2 ? scanHistory[scanHistory.length - 1] : null
+  const latestVisit = scanHistory.length >= 1 ? scanHistory[0] : null
+  const areaDeltaFromBaseline =
+    oldestVisit && latestVisit
+      ? Number((Number(latestVisit.woundAreaCm2 || 0) - Number(oldestVisit.woundAreaCm2 || 0)).toFixed(2))
+      : null
+  const sinbadDeltaFromBaseline =
+    oldestVisit && latestVisit
+      ? Number(latestVisit.calculatedSinbad || 0) - Number(oldestVisit.calculatedSinbad || 0)
+      : null
+
   return (
     <div className="flex flex-col gap-4 p-4 md:p-6 max-w-6xl mx-auto w-full">
+      {/* ========================================================= */}
+      {/* B.2: PATIENT RE-VERIFICATION REQUEST & EXTRA PHOTO ANGLES */}
+      {/* ========================================================= */}
+      {showReverifyCard && (
+        <div className="w-full rounded-3xl p-4 md:p-5 bg-amber-50/95 dark:bg-amber-950/40 border-2 border-amber-300 dark:border-amber-700 shadow-xs space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <div className="p-2 rounded-xl bg-amber-500 text-white">
+                <AlertTriangle className="w-4 h-4" />
+              </div>
+              <div>
+                <h3 className="text-sm font-extrabold text-amber-950 dark:text-amber-100">
+                  {patient.reverificationRequested
+                    ? 'Patient Requested Manual Re-Verification'
+                    : 'Patient-Submitted Additional Photo Angles'}
+                </h3>
+                <p className="text-[11px] text-amber-800/90 dark:text-amber-300/90">
+                  {patient.reverificationRequested
+                    ? 'Prior sign-off has been cleared. Review the patient notes/photos below and re-sign in Panel 2 to update their chart.'
+                    : 'Archived extra clinical angles uploaded by the patient.'}
+                </p>
+              </div>
+            </div>
+            {patient.reverifyRequestedAt && (
+              <span className="text-[10.5px] font-mono font-bold px-2.5 py-1 rounded-lg bg-amber-200/70 dark:bg-amber-900/60 text-amber-900 dark:text-amber-200">
+                Submitted {new Date(patient.reverifyRequestedAt).toLocaleString()}
+              </span>
+            )}
+          </div>
+
+          {reverifyNoteText && (
+            <div className="p-3 rounded-2xl bg-white/90 dark:bg-[#141c17] border border-amber-200 dark:border-amber-800/60 text-xs text-slate-800 dark:text-slate-100 leading-relaxed">
+              <span className="text-[10px] font-mono font-extrabold uppercase tracking-wider text-amber-700 dark:text-amber-400 block mb-1">
+                Patient Clinical Note:
+              </span>
+              &ldquo;{reverifyNoteText}&rdquo;
+            </div>
+          )}
+
+          {reverifyPhotos.length > 0 && (
+            <div className="space-y-2">
+              <span className="text-[10.5px] font-mono font-bold uppercase tracking-wider text-amber-900 dark:text-amber-300 block">
+                Additional Uploaded Angles ({reverifyPhotos.length}):
+              </span>
+              <div className="flex flex-wrap gap-2.5">
+                {reverifyPhotos.map((ph, idx) => (
+                  <button
+                    key={ph.filename || idx}
+                    type="button"
+                    onClick={() => ph.thumbnail && setZoomedReverifyPhoto(ph)}
+                    className="w-24 h-24 rounded-xl overflow-hidden border-2 border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 hover:scale-105 transition-transform cursor-pointer relative group"
+                    title="Click to inspect full thumbnail"
+                  >
+                    {ph.thumbnail ? (
+                      <img src={ph.thumbnail} alt={`Re-verify angle ${idx + 1}`} className="w-full h-full object-cover" />
+                    ) : (
+                      <div className="w-full h-full flex items-center justify-center text-[10px] text-slate-500 p-1 text-center">
+                        Angle #{idx + 1}
+                      </div>
+                    )}
+                    <span className="absolute bottom-1 right-1 text-[9px] font-bold px-1.5 py-0.5 rounded bg-black/70 text-white">
+                      #{idx + 1}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {zoomedReverifyPhoto && (
+            <div
+              className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
+              onClick={() => setZoomedReverifyPhoto(null)}
+            >
+              <div className="bg-white dark:bg-[#141c17] rounded-2xl p-3 max-w-2xl w-full space-y-2" onClick={(e) => e.stopPropagation()}>
+                <div className="flex items-center justify-between text-xs font-bold text-slate-700 dark:text-slate-200 px-1">
+                  <span>Patient Re-Verification Photo ({zoomedReverifyPhoto.filename || 'Uploaded Angle'})</span>
+                  <button
+                    type="button"
+                    onClick={() => setZoomedReverifyPhoto(null)}
+                    className="px-2.5 py-1 rounded-lg bg-slate-200 dark:bg-slate-800 cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </div>
+                <img
+                  src={zoomedReverifyPhoto.thumbnail}
+                  alt="Re-verification angle"
+                  className="w-full max-h-[70vh] object-contain rounded-xl bg-black"
+                />
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ========================================================= */}
+      {/* B.1: LONGITUDINAL PATIENT SCAN HISTORY TIMELINE           */}
+      {/* ========================================================= */}
+      {(loadingHistory || scanHistory.length > 0) && (
+        <div className="w-full spotlight-card glass-panel-luxury rounded-3xl p-4 md:p-5 shadow-xs flex flex-col gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <Clock className="w-4 h-4 text-[#12464e] dark:text-[#aceba7]" />
+              <h3 className="text-xs sm:text-sm font-extrabold uppercase tracking-wider text-[#12464e] dark:text-white">
+                Longitudinal Scan History ({scanHistory.length} {scanHistory.length === 1 ? 'Visit' : 'Visits'})
+              </h3>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono font-bold">
+              {areaDeltaFromBaseline !== null && (
+                <span className={`px-2.5 py-0.5 rounded-full border ${
+                  areaDeltaFromBaseline <= 0
+                    ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                    : 'bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
+                }`}>
+                  Area Δ vs Visit #1: {areaDeltaFromBaseline > 0 ? `+${areaDeltaFromBaseline}` : areaDeltaFromBaseline} cm²
+                </span>
+              )}
+              {sinbadDeltaFromBaseline !== null && (
+                <span className={`px-2.5 py-0.5 rounded-full border ${
+                  sinbadDeltaFromBaseline <= 0
+                    ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                    : 'bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
+                }`}>
+                  SINBAD Δ: {sinbadDeltaFromBaseline > 0 ? `+${sinbadDeltaFromBaseline}` : sinbadDeltaFromBaseline}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {loadingHistory ? (
+            <p className="text-xs text-slate-400">Loading scan history...</p>
+          ) : (
+            <div className="flex gap-2.5 overflow-x-auto pb-1">
+              {scanHistory.map((visit, idx) => {
+                const isSelected = selectedHistoryVisit
+                  ? selectedHistoryVisit.assessmentId === visit.assessmentId
+                  : idx === 0
+                const vScore = Number(visit.calculatedSinbad ?? 0)
+                const vArea = Number(visit.woundAreaCm2 ?? 0)
+                return (
+                  <button
+                    key={visit.assessmentId || idx}
+                    type="button"
+                    onClick={() => setSelectedHistoryVisit(idx === 0 ? null : visit)}
+                    className={`min-w-[180px] text-left p-3 rounded-2xl border transition-all cursor-pointer shrink-0 ${
+                      isSelected
+                        ? 'bg-[#12464e] text-white border-[#12464e] shadow-sm'
+                        : 'bg-white/80 dark:bg-[#15221b] text-slate-800 dark:text-slate-100 border-[#12464e]/15 dark:border-[#223229] hover:border-[#12464e]/40'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <span className={`text-[10px] font-mono font-extrabold uppercase ${isSelected ? 'text-[#aceba7]' : 'text-[#12464e] dark:text-[#aceba7]'}`}>
+                        Visit #{visit.visitNumber || (scanHistory.length - idx)}{idx === 0 ? ' · Latest' : ''}
+                      </span>
+                      <span className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded ${
+                        vScore >= 4
+                          ? 'bg-rose-500/20 text-rose-300'
+                          : vScore >= 2
+                          ? 'bg-amber-500/20 text-amber-300'
+                          : 'bg-emerald-500/20 text-emerald-300'
+                      }`}>
+                        {vScore}/6
+                      </span>
+                    </div>
+                    <div className={`text-[11px] font-semibold ${isSelected ? 'text-white/90' : 'text-slate-600 dark:text-slate-300'}`}>
+                      {visit.timestamp ? new Date(visit.timestamp).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : 'Recorded'}
+                    </div>
+                    <div className={`text-[11px] font-mono mt-1 ${isSelected ? 'text-white/80' : 'text-slate-500 dark:text-slate-400'}`}>
+                      Area: {vArea.toFixed(2)} cm² · {visit.verifiedByDoctor ? 'MD Verified' : 'Pending'}
+                    </div>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+
+          {selectedHistoryVisit && (
+            <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-[#0e1612] border border-[#12464e]/20 dark:border-[#223229] flex flex-col sm:flex-row items-start gap-4">
+              {selectedHistoryVisit.originalImage && (
+                <img
+                  src={selectedHistoryVisit.originalImage}
+                  alt="Historical scan"
+                  className="w-24 h-24 rounded-xl object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+                />
+              )}
+              <div className="flex-1 space-y-1 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-extrabold text-[#12464e] dark:text-[#aceba7]">
+                    Inspecting Historical Visit #{selectedHistoryVisit.visitNumber} ({selectedHistoryVisit.timestamp ? new Date(selectedHistoryVisit.timestamp).toLocaleString() : ''})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedHistoryVisit(null)}
+                    className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-[#12464e] text-white cursor-pointer"
+                  >
+                    Return to Latest Scan
+                  </button>
+                </div>
+                <p className="text-slate-600 dark:text-slate-300">
+                  <strong>SINBAD:</strong> {selectedHistoryVisit.calculatedSinbad ?? 0}/6 ({selectedHistoryVisit.triageLevel || 'Assessed'}) ·{' '}
+                  <strong>Area:</strong> {Number(selectedHistoryVisit.woundAreaCm2 ?? 0).toFixed(2)} cm² ·{' '}
+                  <strong>Infection Signal:</strong> {Number(selectedHistoryVisit.infectionRiskPercent ?? 0).toFixed(1)}%
+                </p>
+                {selectedHistoryVisit.doctorVerificationNotes && (
+                  <p className="text-slate-600 dark:text-slate-400 italic">
+                    Prior Physician Note: &ldquo;{selectedHistoryVisit.doctorVerificationNotes}&rdquo;
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* ========================================================= */}
       {/* PANEL 1: CLINICAL OVERRIDE & HUMAN VALIDATION MANDATE     */}
       {/* ========================================================= */}
@@ -392,14 +668,14 @@ export default function PatientCommandCenter({
                 </span>
               </div>
 
-              {/* Factor 2: Infection */}
+              {/* Factor 2: Visual Ulcer / Infection Signal */}
               <div className="p-3 rounded-2xl bg-white/70 dark:bg-[#15221b] border border-[#12464e]/10 dark:border-[#223229] flex items-center justify-between shadow-2xs">
                 <div className="flex items-center gap-2">
                   <span className="w-2 h-2 rounded-full bg-[#f43f5e] shadow-[0_0_6px_#f43f5e]" />
-                  <span className="text-xs font-bold text-slate-800 dark:text-slate-200">Bacterial Infection (&gt;50%)</span>
+                  <span className="text-xs font-bold text-slate-800 dark:text-slate-200">Ulcer / Infection Signal (≥60% — Confirm Clinically)</span>
                 </div>
                 <span className="text-[10.5px] font-mono font-bold px-2.5 py-0.5 rounded-lg bg-rose-50 dark:bg-rose-950/70 text-rose-600 dark:text-rose-300 border border-rose-200 dark:border-rose-900">
-                  ConvNeXt ({patient.infectionRiskPercent}%)
+                  Visual Signal ({patient.infectionRiskPercent}%)
                 </span>
               </div>
 
@@ -593,16 +869,19 @@ export default function PatientCommandCenter({
                 <label className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 block mb-1">
                   Clinical Status
                 </label>
-                <select
+                <ClinicalSelect
+                  size="sm"
                   value={reviewStatus}
-                  onChange={(e) => setReviewStatus(e.target.value)}
-                  className="w-full text-xs font-bold px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#15221b] border border-slate-200 dark:border-[#223229] text-slate-800 dark:text-white focus:outline-none focus:ring-1 focus:ring-teal-500"
-                >
-                  <option value="Reviewed & Prescriptions Issued">Reviewed & Prescriptions Issued</option>
-                  <option value="Urgent In-Person Escalation">Urgent In-Person Escalation Required</option>
-                  <option value="Routine Home Care Approved">Routine Home Care Approved</option>
-                  <option value="Wound Bed Debridement Indicated">Wound Bed Debridement Indicated</option>
-                </select>
+                  onChange={setReviewStatus}
+                  options={[
+                    { value: 'Reviewed & Clinical Directives Issued', label: 'Reviewed & Clinical Directives Issued' },
+                    { value: 'Reviewed & Prescriptions Issued', label: 'Reviewed & Prescriptions Issued' },
+                    { value: 'Urgent In-Person Escalation', label: 'Urgent In-Person Escalation Required' },
+                    { value: 'Routine Home Care Approved', label: 'Routine Home Care Approved' },
+                    { value: 'Wound Bed Debridement Indicated', label: 'Wound Bed Debridement Indicated' }
+                  ]}
+                  buttonClassName="bg-slate-50 dark:bg-[#15221b] font-bold py-2"
+                />
               </div>
             </div>
 
@@ -693,15 +972,15 @@ export default function PatientCommandCenter({
                 </button>
               </div>
 
-              {/* Quick Presets */}
+              {/* Quick Add Options (Clinician Must Verify Allergies & eGFR) */}
               <div className="flex flex-wrap gap-1.5 items-center">
-                <span className="text-[10px] font-bold text-slate-400 uppercase mr-1">Presets:</span>
+                <span className="text-[10px] font-bold text-slate-400 uppercase mr-1">Quick Add (Verify Allergies/eGFR):</span>
                 {[
-                  'Silver Sulfadiazine 1%',
-                  'Amoxicillin 875/125mg',
-                  'Ciprofloxacin 500mg',
-                  'Collagen Foam Matrix',
-                  'Offloading Boot'
+                  'Sterile Saline Wound Cleansing',
+                  'Non-Adherent Foam Dressing',
+                  'Total Contact Offloading Boot',
+                  'Custom Pressure-Relief Insoles',
+                  'Targeted Antimicrobial (Per Culture/eGFR)'
                 ].map((preset, i) => (
                   <button
                     key={i}
@@ -731,7 +1010,17 @@ export default function PatientCommandCenter({
                 <input
                   type="date"
                   value={followUpDate}
-                  onChange={(e) => setFollowUpDate(e.target.value)}
+                  onChange={(e) => {
+                    const nextVal = e.target.value
+                    setFollowUpDate(nextVal)
+                    if (/^\d{4}-\d{2}-\d{2}$/.test(nextVal)) {
+                      const todayStart = new Date()
+                      todayStart.setHours(0, 0, 0, 0)
+                      const targetStart = new Date(`${nextVal}T00:00:00`)
+                      const diff = Math.max(0, Math.round((targetStart.getTime() - todayStart.getTime()) / 86400000))
+                      if (Number.isFinite(diff)) setCallBackDays(diff)
+                    }
+                  }}
                   className="w-full sm:w-auto flex-1 text-xs font-bold px-3 py-2 rounded-xl bg-white dark:bg-[#15221b] border border-teal-300 dark:border-teal-700 text-slate-800 dark:text-white focus:outline-none"
                 />
 
@@ -758,6 +1047,13 @@ export default function PatientCommandCenter({
                 </div>
               </div>
             </div>
+
+            {verifyError && (
+              <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs font-semibold flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>{verifyError}</span>
+              </div>
+            )}
 
             {/* Direct Sign-Off Action Button in Panel */}
             <button
@@ -859,7 +1155,15 @@ export default function PatientCommandCenter({
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
           {/* Left Column: Real Scanned Images & Overlay Visualizer */}
           <div className="lg:col-span-7 flex flex-col gap-3">
-            {diagnosticMode === 'gradcam' ? (
+            {!rawImageSrc ? (
+              <div className="w-full h-[260px] rounded-2xl bg-slate-100 dark:bg-[#111914] border border-dashed border-slate-300 dark:border-[#223229] flex flex-col items-center justify-center text-center p-6 gap-2">
+                <Scan className="w-8 h-8 text-slate-400" />
+                <p className="text-sm font-bold text-slate-700 dark:text-slate-200">No Clinical Photograph Attached</p>
+                <p className="text-xs text-slate-500 dark:text-slate-400 max-w-sm">
+                  This patient record does not contain a stored wound photograph. Upload a real clinical photo via Intake Assessment to run AI segmentation and Grad-CAM visualization.
+                </p>
+              </div>
+            ) : diagnosticMode === 'gradcam' ? (
               /* GRAD-CAM SINGLE / SPLIT VIEW */
               viewMode === 'split' ? (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
@@ -996,7 +1300,9 @@ export default function PatientCommandCenter({
                       )}
                       <div className="absolute bottom-2.5 left-2.5 right-2.5 bg-slate-900/90 backdrop-blur-md px-3 py-1.5 rounded-xl border border-[#aceba7]/50 flex items-center justify-between text-[10px] font-mono font-bold text-[#aceba7] shadow-lg z-20">
                         <span>{isIntactSkin ? 'Intact Epithelium — 0.0 cm²' : `Area: ${patient.woundAreaCm2 ?? 0.0} cm²`}</span>
-                        <span className="text-white">0.1mm Calibrated</span>
+                        <span className={patient.arucoDetected ? 'text-white' : 'text-amber-300'}>
+                          {patient.arucoDetected ? 'ArUco 25mm Calibrated' : 'Uncalibrated Scale Est.'}
+                        </span>
                       </div>
                     </div>
                   </div>
@@ -1018,13 +1324,17 @@ export default function PatientCommandCenter({
                     />
                   )}
                   <div className="absolute top-3 right-3 bg-slate-900/90 backdrop-blur-md text-emerald-400 text-[10.5px] font-mono font-bold px-3 py-1 rounded-lg border border-emerald-500/40 flex items-center gap-1.5 shadow-md z-10">
-                    <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
-                    {patient.arucoCalibration || 42.0} px/cm Calibrated
+                    <span className={`w-2 h-2 rounded-full ${patient.arucoDetected ? 'bg-emerald-400 animate-ping' : 'bg-amber-400'}`} />
+                    {patient.arucoCalibration || 42.0} px/cm ({patient.arucoDetected ? 'ArUco Calibrated' : 'Uncalibrated Est.'})
                   </div>
                   {showAiBoundary && (
                     <div className="absolute bottom-3 left-3 bg-slate-900/90 backdrop-blur-md px-3 py-1.5 rounded-lg border border-teal-500/50 flex items-center gap-2 text-xs font-mono font-bold text-teal-300 shadow-xl z-10">
                       <Crosshair className="w-3.5 h-3.5 text-teal-400 animate-pulse" />
-                      <span>{isIntactSkin ? 'Epithelium Intact (0.0 cm²)' : `Area: ${patient.woundAreaCm2 ?? 0.0} cm² (ArUco Metric Homography)`}</span>
+                      <span>
+                        {isIntactSkin
+                          ? 'Epithelium Intact (0.0 cm²)'
+                          : `Area: ${patient.woundAreaCm2 ?? 0.0} cm² (${patient.arucoDetected ? 'ArUco Calibrated' : 'Uncalibrated Visual Estimate'})`}
+                      </span>
                     </div>
                   )}
                 </div>
@@ -1034,16 +1344,16 @@ export default function PatientCommandCenter({
 
           {/* Right Column: Margin Callouts, Grad-CAM Telemetry & Transparency Controls */}
           <div className="lg:col-span-5 flex flex-col gap-3">
-            {/* AI Calibrated Area & Grad-CAM Intensity Readout */}
+            {/* AI Area & Grad-CAM Visual Attention Readout */}
             <div className="p-3.5 rounded-xl bg-teal-50 dark:bg-teal-950/40 border border-teal-200/80 dark:border-teal-800/80 flex items-center justify-between shadow-2xs">
               <div>
                 <span className="text-[10px] font-extrabold uppercase tracking-wide text-[#0d9488] dark:text-teal-400 block">
-                  {diagnosticMode === 'gradcam' ? 'Infection Hotspot Focus' : 'Calibrated Margin Area'}
+                  {diagnosticMode === 'gradcam' ? 'Model Visual Attention Peak (Not Sepsis Assay)' : 'Segmented Wound Area'}
                 </span>
                 <div className="text-lg font-black text-slate-800 dark:text-slate-100 mt-0.5">
                   {diagnosticMode === 'gradcam' ? (
                     <span className={gradcamPeak > 70 ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}>
-                      {gradcamPeak}% <span className="text-xs text-slate-500 dark:text-slate-400 font-medium">({gradcamPeak > 70 ? 'High Bacterial Sepsis' : gradcamPeak > 30 ? 'Moderate Infiltration' : 'Benign / Low Infiltration'})</span>
+                      {gradcamPeak}% <span className="text-xs text-slate-500 dark:text-slate-400 font-medium">({gradcamPeak > 70 ? 'High Ulcer Focus' : gradcamPeak > 30 ? 'Moderate Visual Focus' : 'Low Visual Focus'})</span>
                     </span>
                   ) : (
                     <span>Area: <span className="text-[#0d9488] dark:text-teal-400">{patient.woundAreaCm2 ?? 0.0} cm²</span></span>
@@ -1052,12 +1362,12 @@ export default function PatientCommandCenter({
               </div>
             </div>
 
-            {/* Grad-CAM Thermal Legend */}
+            {/* Grad-CAM Visual Attention Legend */}
             <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 space-y-1.5 shadow-2xs">
               <div className="flex items-center justify-between text-[11px] font-bold text-slate-700 dark:text-slate-300">
                 <span className="flex items-center gap-1.5">
                   <Flame className="w-3.5 h-3.5 text-rose-500" />
-                  <span>JET Colormap Gradient</span>
+                  <span>Grad-CAM Saliency Map</span>
                 </span>
                 <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
                   Peak at [{gradcamHotspot.x}, {gradcamHotspot.y}]
@@ -1065,9 +1375,9 @@ export default function PatientCommandCenter({
               </div>
               <div className="w-full h-2 rounded-full bg-gradient-to-r from-blue-600 via-cyan-400 via-yellow-400 to-rose-600" />
               <div className="flex justify-between text-[9.5px] font-mono font-bold text-slate-500 dark:text-slate-400">
-                <span>0.0 Benign Margin</span>
-                <span>0.5 Induration</span>
-                <span className="text-rose-500 font-black">1.0 Severe Sepsis</span>
+                <span>0.0 Low Focus</span>
+                <span>0.5 Moderate</span>
+                <span className="text-rose-500 font-black">1.0 High Attention</span>
               </div>
             </div>
 
@@ -1147,8 +1457,8 @@ export default function PatientCommandCenter({
             <CircularProgressGauge
               value={patient.infectionRiskPercent ?? 4.5}
               color="#f43f5e"
-              label="Infection Risk"
-              subtitle="ConvNeXt-V2"
+              label="Ulcer / Infection Signal"
+              subtitle="Confirm Clinically"
             />
             <CircularProgressGauge
               value={tissueBreakdown.slough ?? 0.0}
@@ -1204,11 +1514,11 @@ export default function PatientCommandCenter({
               </div>
 
               <div className="p-3.5 rounded-2xl bg-white/70 dark:bg-[#15221b] border border-[#12464e]/10 dark:border-[#223229] shadow-2xs">
-                <span className="text-[10.5px] font-bold uppercase text-slate-400 dark:text-slate-500 block">Infection Risk</span>
+                <span className="text-[10.5px] font-bold uppercase text-slate-400 dark:text-slate-500 block">Ulcer / Infection Signal</span>
                 <div className="text-xl font-black text-[#f43f5e] dark:text-rose-400 mt-0.5 font-mono">
                   {patient.infectionRiskPercent ?? 4.5}%
                 </div>
-                <span className="text-[10px] text-amber-600 dark:text-amber-400 font-bold">ConvNeXt-V2</span>
+                <span className="text-[10px] text-amber-600 dark:text-amber-400 font-bold">Visual Signal · Confirm Clinically</span>
               </div>
             </div>
 
@@ -1217,10 +1527,10 @@ export default function PatientCommandCenter({
               <button
                 onClick={onOpenScribeModal}
                 className="py-2.5 px-3 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-bold shadow-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer hover:scale-[1.01]"
-                title="Generate Autonomous IWGDF 2023 Clinical Scribe SOAP Note"
+                title="Auto-draft editable SOAP progress note and discharge orders"
               >
-                <BookOpen className="w-3.5 h-3.5" />
-                <span>AI Scribe Note (IWGDF)</span>
+                <FileText className="w-3.5 h-3.5" />
+                <span>Draft SOAP &amp; Discharge Note</span>
               </button>
 
               <button
@@ -1268,7 +1578,7 @@ export default function PatientCommandCenter({
                       key={i}
                       points="100,20 170,60 170,140 100,180 30,140 30,60"
                       transform={`scale(${scale})`}
-                      transform-origin="100 100"
+                      transformOrigin="100 100"
                       fill="none"
                       stroke="#cbd5e1"
                       className="dark:stroke-[#223229]"
@@ -1320,19 +1630,22 @@ export default function PatientCommandCenter({
       </div>
 
       {/* ========================================================= */}
-      {/* PANEL 4: 3D VOLUMETRIC DEPTH METROLOGY                    */}
+      {/* PANEL 4: 3D VOLUMETRIC DEPTH ESTIMATE (2D VISUAL HEURISTIC) */}
       {/* ========================================================= */}
       <div id="panel-4-depth-metrology" className="w-full spotlight-card glass-panel-luxury rounded-3xl p-5 md:p-6 shadow-xs flex flex-col gap-4">
-        {/* Panel 4 Header (Clean Single Line) */}
-        <div className="flex items-center justify-between border-b border-[#12464e]/10 dark:border-[#223229] pb-3">
+        {/* Panel 4 Header */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#12464e]/10 dark:border-[#223229] pb-3">
           <div className="flex items-center gap-3">
             <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#12464e] dark:text-[#aceba7] bg-[#aceba7]/15 px-3 py-1 rounded-full border border-[#aceba7]/40">
               Panel 4
             </span>
             <h3 className="font-serif-luxury text-base md:text-lg font-normal text-[#12464e] dark:text-white">
-              3D Volumetric Depth Metrology
+              3D Depth Estimate (2D Visual Heuristic)
             </h3>
           </div>
+          <span className="text-[10px] font-bold uppercase tracking-wider px-2.5 py-1 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30">
+            2D Visual Estimate — Not Hardware LiDAR
+          </span>
         </div>
 
         {/* 2-Column Grid: Expanded 3D Canvas (Left - 8 cols) + Volumetric Cards & Transect Profile (Right - 4 cols) */}
@@ -1356,36 +1669,36 @@ export default function PatientCommandCenter({
 
           {/* Right: Volumetric Metrics Cards + 2D Cross-Sectional Transect Profile */}
           <div className="lg:col-span-4 flex flex-col justify-between gap-3.5 min-w-0 h-full">
-            {/* Top Stat Cards: Excavated Volume & Max Depth side-by-side */}
+            {/* Top Stat Cards: Estimated Volume & Depth (2D Heuristic) */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 shrink-0">
               <div className="p-3.5 rounded-2xl bg-white/80 dark:bg-[#15221b] border border-[#12464e]/10 dark:border-[#223229] shadow-2xs">
                 <span className="text-[10px] font-extrabold uppercase text-slate-400 dark:text-slate-500 block">
-                  Excavated Volume
+                  Est. Volume (2D Heuristic)
                 </span>
                 <div className="text-2xl font-black text-teal-600 dark:text-teal-400 mt-1 font-mono">
                   {woundVolumeCm3} <span className="text-xs font-sans font-normal text-slate-500">cm³</span>
                 </div>
                 <span className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 block">
-                  Total tissue loss volume
+                  Confirm depth clinically
                 </span>
               </div>
 
               <div className="p-3.5 rounded-2xl bg-white/80 dark:bg-[#15221b] border border-[#12464e]/10 dark:border-[#223229] shadow-2xs">
                 <div className="flex items-center justify-between">
                   <span className="text-[10px] font-extrabold uppercase text-slate-400 dark:text-slate-500">
-                    Max Depth
+                    Est. Max Depth
                   </span>
                   <span className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded ${
                     maxDepthMm >= 4.0 ? 'bg-rose-500/10 text-rose-500' : 'bg-emerald-500/10 text-emerald-500'
                   }`}>
-                    {maxDepthMm >= 4.0 ? 'HIGH RISK' : 'STABLE'}
+                    {maxDepthMm >= 4.0 ? 'HIGH RISK' : 'SHALLOW EST.'}
                   </span>
                 </div>
                 <div className="text-2xl font-black text-[#f43f5e] dark:text-rose-400 mt-1 font-mono">
                   {maxDepthMm} <span className="text-xs font-sans font-normal text-slate-500">mm</span>
                 </div>
                 <span className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 block">
-                  Mean depth: {meanDepthMm} mm
+                  Est. mean: {meanDepthMm} mm (2D)
                 </span>
               </div>
             </div>

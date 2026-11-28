@@ -1,5 +1,5 @@
 import React from 'react';
-import { Printer, ArrowClockwise, Camera, ShieldCheck, Lightning, CloudCheck, CloudWarning, CloudArrowUp } from '@phosphor-icons/react';
+import { Printer, ArrowClockwise, Camera, ShieldCheck, Lightning, CloudCheck, CloudArrowUp } from '@phosphor-icons/react';
 
 export default function TopActionBar({
   onOpenReverify,
@@ -9,7 +9,6 @@ export default function TopActionBar({
   onSyncNow,
   onExportFhir,
   pdfUrl,
-  reportNumber,
   onDownloadPdf
 }) {
   const handlePdfClick = () => {
@@ -17,11 +16,13 @@ export default function TopActionBar({
       onDownloadPdf();
       return;
     }
-    const apiBase = import.meta.env.VITE_API_URL || (typeof window !== 'undefined' && window.location.hostname !== 'localhost' ? `${window.location.protocol}//${window.location.hostname}:8000` : 'http://127.0.0.1:8000');
-    const targetUrl = pdfUrl || (reportNumber ? `${apiBase}/api/v1/reports/${reportNumber}/pdf` : null);
-    if (targetUrl) {
-      const fullUrl = targetUrl.startsWith('http') ? targetUrl : `${apiBase}${targetUrl}`;
-      window.open(fullUrl, '_blank');
+    if (isOfflineEdge) {
+      window.print();
+      return;
+    }
+    // Only open a signed PDF URL containing ?token= (never an unsigned URL that returns HTTP 401)
+    if (pdfUrl && pdfUrl.includes('token=')) {
+      window.open(pdfUrl, '_blank', 'noopener,noreferrer');
     } else {
       window.print();
     }

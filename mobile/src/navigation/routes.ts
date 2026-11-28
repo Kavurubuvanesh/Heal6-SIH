@@ -23,7 +23,7 @@ export type RootStackParamList = {
   Auth: undefined;
   ProfileSetup: undefined;
   MainApp: { screen?: keyof MainTabParamList } | undefined;
-  Appointment: undefined;
+  Appointment: { isPriority?: boolean; patientIdentifier?: string } | undefined;
 };
 
 export type MainTabParamList = {

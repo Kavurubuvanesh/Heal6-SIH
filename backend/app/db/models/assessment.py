@@ -1,9 +1,10 @@
 import uuid
 from datetime import datetime, timezone
-from typing import Optional, Dict, Any
+from typing import Optional
 from sqlalchemy import String, Integer, Float, Boolean, Text, JSON, DateTime, ForeignKey
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base
+
 
 class WoundAssessment(Base):
     __tablename__ = "wound_assessments"
@@ -28,7 +29,7 @@ class WoundAssessment(Base):
     aruco_detected: Mapped[bool] = mapped_column(Boolean, default=True)
     infection_risk_percent: Mapped[float] = mapped_column(Float, default=0.0)
     convnext_confidence: Mapped[float] = mapped_column(Float, default=0.0)
-    
+
     # 4-Class Sub-Tissue Composition Breakdown
     tissue_granulation_percent: Mapped[float] = mapped_column(Float, default=50.0)
     tissue_slough_percent: Mapped[float] = mapped_column(Float, default=30.0)
@@ -66,8 +67,9 @@ class WoundAssessment(Base):
 
     def to_dict(self) -> dict:
         """Converts assessment entity into standard Heal6 clinical telemetry contract."""
-        p = self.__dict__.get("patient") if "patient" in self.__dict__ else getattr(self, "patient", None)
-        val = self.__dict__.get("validation") if "validation" in self.__dict__ else None
+        # Read only already-loaded relationships from __dict__ to never trigger sync lazy-load I/O in async sessions
+        p = self.__dict__.get("patient")
+        val = self.__dict__.get("validation")
 
         act_plan = self.action_plan if isinstance(self.action_plan, dict) else {}
         vol_metrology = act_plan.get("volumetricMetrology") or {}
@@ -75,6 +77,7 @@ class WoundAssessment(Base):
         area = float(self.wound_area_cm2 or 0.0)
         is_intact = area <= 0.0
         is_deep = bool(self.depth_score == 1)
+
         if is_intact:
             calc_max_depth = 0.0
             calc_mean_depth = 0.0
@@ -87,14 +90,21 @@ class WoundAssessment(Base):
                 calc_mean_depth = round(calc_max_depth * 0.62, 1)
                 calc_class = "Probe-to-Bone / Deep Fascia"
             else:
-                calc_max_depth = round(2.0 + min(area * 0.16, 2.2) + (necrotic_ratio * 0.8), 1)
+                calc_max_depth = round(min(3.8, 2.0 + min(area * 0.16, 1.4) + (necrotic_ratio * 0.4)), 1)
                 calc_mean_depth = round(calc_max_depth * 0.58, 1)
                 calc_class = "Superficial Dermal Ulcer"
             calc_volume = round(area * (calc_mean_depth / 10.0) * 0.68, 2)
 
+        vol_max = vol_metrology.get("max_depth_mm")
+        vol_mean = vol_metrology.get("mean_depth_mm")
+        vol_cm3 = vol_metrology.get("wound_volume_cm3")
+
+        effective_score = self.final_verified_score if (self.verified_by_doctor and self.final_verified_score is not None) else self.sinbad_score
+
         return {
             "id": p.id if p else "DFU-UNKNOWN",
             "assessmentId": self.id,
+            "reportNumber": act_plan.get("reportNumber"),
             "name": p.name if p else "Anonymous",
             "age": p.age if p else 58,
             "gender": p.gender if p else "Unknown",
@@ -107,8 +117,8 @@ class WoundAssessment(Base):
             "bacterialScore": self.bacterial_score,
             "areaScore": self.area_score,
             "depthScore": self.depth_score,
-            "calculatedSinbad": self.sinbad_score,
-            "sinbadScore": self.sinbad_score,
+            "calculatedSinbad": effective_score,
+            "sinbadScore": effective_score,
             "riskLevel": self.triage_level,
             "woundAreaCm2": self.wound_area_cm2,
             "arucoCalibration": self.aruco_calibration,
@@ -119,20 +129,21 @@ class WoundAssessment(Base):
             "tissueSlough": self.tissue_slough_percent,
             "tissueNecrotic": self.tissue_necrotic_percent,
             "tissueBreakdown": {
-                "granulation": self.tissue_granulation_percent,
-                "slough": self.tissue_slough_percent,
-                "necrotic": self.tissue_necrotic_percent
+                "intact_epithelium": 100.0 if is_intact else 0.0,
+                "granulation": 0.0 if is_intact else self.tissue_granulation_percent,
+                "slough": 0.0 if is_intact else self.tissue_slough_percent,
+                "necrotic": 0.0 if is_intact else self.tissue_necrotic_percent
             },
             "image": self.original_image,
             "originalImage": self.original_image,
-            "maskImage": self.mask_image,
-            "aiMaskImage": self.mask_image,
-            "maxDepthMm": vol_metrology.get("max_depth_mm") if (vol_metrology.get("max_depth_mm") and vol_metrology.get("max_depth_mm") != 2.4) else calc_max_depth,
-            "meanDepthMm": vol_metrology.get("mean_depth_mm") if (vol_metrology.get("mean_depth_mm") and vol_metrology.get("mean_depth_mm") != 1.5) else calc_mean_depth,
-            "woundVolumeCm3": vol_metrology.get("wound_volume_cm3") if (vol_metrology.get("wound_volume_cm3") and vol_metrology.get("wound_volume_cm3") != 0.12) else calc_volume,
-            "depthClassification": vol_metrology.get("depth_classification") or calc_class,
-            "crossSectionProfile": vol_metrology.get("cross_section_profile", []),
-            "mesh3d": vol_metrology.get("mesh_3d", {}),
+            "maskImage": "" if is_intact else self.mask_image,
+            "aiMaskImage": "" if is_intact else self.mask_image,
+            "maxDepthMm": 0.0 if is_intact else (float(vol_max) if vol_max is not None else calc_max_depth),
+            "meanDepthMm": 0.0 if is_intact else (float(vol_mean) if vol_mean is not None else calc_mean_depth),
+            "woundVolumeCm3": 0.0 if is_intact else (float(vol_cm3) if vol_cm3 is not None else calc_volume),
+            "depthClassification": "Intact Epithelium" if is_intact else (vol_metrology.get("depth_classification") or calc_class),
+            "crossSectionProfile": [] if is_intact else vol_metrology.get("cross_section_profile", []),
+            "mesh3d": {} if is_intact else vol_metrology.get("mesh_3d", {}),
             "gradcamOverlay": gradcam_telem.get("overlay", ""),
             "gradcamHeatmap": gradcam_telem.get("heatmap", ""),
             "gradcamHotspot": gradcam_telem.get("hotspot"),
@@ -145,6 +156,7 @@ class WoundAssessment(Base):
             "trajectoryData": self.trajectory_data,
             "actionPlan": self.action_plan,
             "verifiedByDoctor": self.verified_by_doctor,
+            "verifiedStatus": "Physician Verified" if self.verified_by_doctor else "Pending Review",
             "doctorVerificationNotes": self.doctor_verification_notes,
             "finalVerifiedScore": self.final_verified_score,
             "physicianName": val.physician_name if val else ("Dr. Sharma, MD" if self.verified_by_doctor else None),
@@ -156,5 +168,8 @@ class WoundAssessment(Base):
             "verifiedAt": val.verified_at.isoformat() if (val and val.verified_at) else None,
             "reverificationRequested": p.reverification_requested if p else False,
             "patientNotes": p.patient_notes if p else None,
+            "reverifyNotes": act_plan.get("reverifyNotes") or (p.patient_notes if p else None),
+            "reverifyPhotos": act_plan.get("reverifyPhotos") or [],
+            "reverifyRequestedAt": act_plan.get("reverifyRequestedAt"),
             "timestamp": self.timestamp.isoformat() if self.timestamp else None
         }

@@ -147,7 +147,6 @@ class ClinicalRAGRetriever:
         for w in words:
             if w in self.vocabulary:
                 vec[self.vocabulary[w]] += 1.0
-        # Normalize
         norm = math.sqrt(sum(x * x for x in vec))
         if norm > 0:
             vec = [x / norm for x in vec]
@@ -157,17 +156,14 @@ class ClinicalRAGRetriever:
         return sum(a * b for a, b in zip(vec_a, vec_b))
 
     def retrieve(self, query: str, top_k: int = 3, threshold: float = 0.10) -> List[Dict[str, Any]]:
-        """
-        Retrieves the top-k most relevant IWGDF guideline recommendations.
-        """
+        """Retrieves the top-k most relevant IWGDF guideline recommendations."""
         q_vec = self._vectorize(query)
         scored_docs = []
 
         for idx, doc in enumerate(self.corpus):
             doc_vec = self.document_vectors[idx]
             sim = self._cosine_similarity(q_vec, doc_vec)
-            
-            # Boost score if query keywords intersect directly with guideline keywords
+
             query_tokens = set(self._tokenize(query))
             kw_overlap = len(query_tokens.intersection(set(doc["keywords"])))
             boosted_score = sim + (kw_overlap * 0.15)
@@ -180,7 +176,7 @@ class ClinicalRAGRetriever:
         scored_docs.sort(key=lambda d: d["relevance_score"], reverse=True)
         return scored_docs[:top_k]
 
-# Singleton instance
+
 _rag_retriever = None
 
 def get_rag_retriever() -> ClinicalRAGRetriever:
@@ -198,126 +194,188 @@ def generate_autonomous_clinical_note(patient_data: Dict[str, Any]) -> Dict[str,
     Ingests comprehensive multimodal patient telemetry and synthesizes:
     1. Standardized SOAP Clinical Progress Note.
     2. Exact IWGDF 2023 guideline citations and levels of evidence.
-    3. Prescription & wound dressing action directives.
+    3. Prescription & wound dressing action directives (both recommended_orders & prescribed_orders).
     4. Patient take-home guidance in plain language.
     """
     retriever = get_rag_retriever()
 
-    # Extract patient variables
-    p_name = patient_data.get("name", "Walk-In Patient")
-    p_id = patient_data.get("id", "DFU-UNKNOWN")
+    p_name = patient_data.get("name") or patient_data.get("patient_name") or "Walk-In Patient"
+    p_id = patient_data.get("id") or patient_data.get("patient_id") or "DFU-UNKNOWN"
     p_age = patient_data.get("age", 60)
     p_gender = patient_data.get("gender", "Male")
-    diabetes_type = patient_data.get("diabetesType", "Type 2 DM")
-    hba1c = patient_data.get("hba1c", "9.0%")
-    location = patient_data.get("locationLabel", "Right Plantar Forefoot")
+    diabetes_type = patient_data.get("diabetesType") or patient_data.get("diabetes_type") or "Type 2 DM"
+    hba1c = patient_data.get("hba1c", "8.9%")
+    location = patient_data.get("locationLabel") or patient_data.get("wound_location") or "Right Plantar Forefoot"
 
     sinbad_score = int(patient_data.get("calculatedSinbad", 3))
     infection_risk = float(patient_data.get("infectionRiskPercent", 65.0))
     wound_area = float(patient_data.get("woundAreaCm2", 2.2))
     max_depth_mm = float(patient_data.get("maxDepthMm", 3.2))
     volume_cm3 = float(patient_data.get("woundVolumeCm3", 0.22))
-    
+
     is_deep = bool(patient_data.get("depthScore", 0) == 1 or max_depth_mm >= 4.0)
     has_ischemia = bool(patient_data.get("ischemiaScore", 0) == 1)
     has_neuropathy = bool(patient_data.get("neuropathyScore", 1) == 1)
     is_hindfoot = bool(patient_data.get("siteScore", 0) == 1)
 
-    tissue_breakdown = patient_data.get("tissueBreakdown") or {
-        "granulation": 40.0,
-        "slough": 40.0,
-        "necrotic": 20.0
-    }
+    is_intact_skin = wound_area <= 0.0
 
-    # Retrieve relevant IWGDF evidence based on presentation
-    query_context = f"{'deep probe bone osteomyelitis' if is_deep else 'superficial'} " \
-                    f"{'ischemia pad pulse abi' if has_ischemia else ''} " \
-                    f"{'bacterial infection sepsis antimicrobial' if infection_risk >= 50 else 'clean'} " \
-                    f"{'debridement slough necrotic' if tissue_breakdown.get('slough', 0) > 25 or tissue_breakdown.get('necrotic', 0) > 10 else ''} " \
-                    f"{'offloading tcc total contact cast' if not has_ischemia and not is_deep else 'removable walker'}"
+    raw_tissue = patient_data.get("tissueBreakdown")
+    has_tissue_breakdown = isinstance(raw_tissue, dict) and len(raw_tissue) > 0
+    if is_intact_skin:
+        tissue_breakdown = {"granulation": 0.0, "slough": 0.0, "necrotic": 0.0}
+    elif has_tissue_breakdown:
+        tissue_breakdown = raw_tissue
+    else:
+        tissue_breakdown = {"granulation": 0.0, "slough": 0.0, "necrotic": 0.0}
+
+    if is_intact_skin:
+        query_context = "prevention surveillance footwear orthoses recurrence follow-up"
+    else:
+        query_context = (
+            f"{'deep probe bone osteomyelitis' if is_deep else 'superficial'} "
+            f"{'ischemia pad pulse abi' if has_ischemia else ''} "
+            f"{'bacterial infection sepsis antimicrobial' if infection_risk >= 50 else 'clean'} "
+            f"{'debridement slough necrotic' if tissue_breakdown.get('slough', 0) > 25 or tissue_breakdown.get('necrotic', 0) > 10 else ''} "
+            f"{'offloading tcc total contact cast' if not has_ischemia and not is_deep else 'removable walker'}"
+        )
 
     relevant_guidelines = retriever.retrieve(query_context, top_k=4)
 
-    # Citations list for UI chips
     citations = []
     for g in relevant_guidelines:
         citations.append({
             "id": g["id"],
             "title": g["title"],
             "section": g["section"],
+            "category": g["section"],
+            "source": "IWGDF Guidelines on the Prevention and Management of Diabetic Foot Disease (2023)",
             "recommendation": g["recommendation"],
             "grade": g["grade"],
             "evidence": g["evidence"],
             "relevance": g["relevance_score"]
         })
 
-    # Formulate SOAP Note
     current_date = datetime.now().strftime("%B %d, %Y")
 
-    # Subjective
+    # Subjective — never fabricate uncollected symptoms, malodor, drainage, or missing lab values
+    hba1c_clause = f" (recorded HbA1c: {hba1c})" if hba1c and str(hba1c).lower() not in ("not recorded", "none", "n/a") else " (HbA1c: [Clinician to document])"
     subjective_text = (
-        f"{p_name}, a {p_age}-year-old {p_gender.lower()} with established {diabetes_type} (most recent HbA1c: {hba1c}), "
-        f"presents for clinical evaluation of a non-healing neuropathic diabetic foot ulceration located at the {location}. "
-        f"Patient reports {'loss of protective peripheral sensation with burning paresthesias' if has_neuropathy else 'intact pedal protective sensation'}. "
-        f"{'Reports nocturnal pedal pain and claudication symptoms indicative of vascular insufficiency.' if has_ischemia else 'Denies rest pain or intermittent claudication.'} "
-        f"{'Reports purulent drainage, peri-wound warmth, and mild foul odor over the past 48 hours.' if infection_risk >= 60 else 'No overt systemic constitutional fever or chills noted.'}"
+        f"{p_name}, a {p_age}-year-old {p_gender.lower()} with {diabetes_type}{hba1c_clause}, "
+        f"presents for evaluation of {'a suspected diabetic foot ulcer' if wound_area > 0 else 'diabetic foot screening'} at the {location}. "
+        f"Intake flags: neuropathy={'reported/flagged' if has_neuropathy else 'not reported'}, "
+        f"vascular/ischemia={'flagged' if has_ischemia else 'not flagged'}. "
+        f"[Clinician to verify & document symptom onset, drainage, pain, fever, and antibiotic allergies.]"
     )
 
-    # Objective
+    # Objective — clearly distinguish measured vs estimated vs clinician-to-confirm fields
+    aruco_note = "ArUco calibrated" if patient_data.get("arucoDetected") else "Uncalibrated estimate (no 25mm ArUco marker)"
+    tissue_line = (
+        "Intact epithelium (0% ulcer bed; no active tissue breakdown)"
+        if is_intact_skin
+        else (
+            f"{tissue_breakdown.get('granulation', 0):.1f}% Granulation, {tissue_breakdown.get('slough', 0):.1f}% Slough, {tissue_breakdown.get('necrotic', 0):.1f}% Necrotic"
+            if has_tissue_breakdown
+            else "Tissue segmentation not provided (clinician bedside inspection required)"
+        )
+    )
     objective_text = (
-        f"1. Physical & Computer Vision Telemetry:\n"
-        f"   - Anatomical Site: {location} (SINBAD Site Score: {'1 pt [Hindfoot/Midfoot]' if is_hindfoot else '0 pt [Forefoot]'}).\n"
-        f"   - 2D Calibrated Surface Area: {wound_area:.2f} cm² (ArUco Fiducial Scale: {patient_data.get('arucoCalibration', 42.0)} px/cm, Area Score: {'1 pt [≥1cm²]' if wound_area >= 1.0 else '0 pt'}).\n"
-        f"   - 3D Volumetric Metrology: Maximum crater excavation depth of {max_depth_mm:.1f} mm; Mean crater depth of {patient_data.get('meanDepthMm', 1.8):.1f} mm. "
-        f"Excavated cavity volume computed via Riemann integration: {volume_cm3:.3f} cm³.\n"
-        f"   - Deep Tissue Status: {'POSITIVE Probe-to-Bone test with deep fascial extension' if is_deep else 'Negative probe-to-bone test, ulcer limited to dermis'}.\n"
-        f"   - Vascular Perfusion: {'Reduced/absent dorsalis pedis and posterior tibial pulses (Ischemia Score: 1 pt)' if has_ischemia else 'Bilateral palpable pedal pulses (Ischemia Score: 0 pt)'}.\n"
-        f"   - Neurological Status: {'Loss of 10g Semmes-Weinstein monofilament protective sensation (Neuropathy Score: 1 pt)' if has_neuropathy else 'Protective monofilament sensation preserved'}.\n\n"
-        f"2. Multi-Model AI Diagnostics:\n"
-        f"   - ConvNeXt Infection Classifier: {infection_risk:.1f}% bacterial load probability ({'Bacterial Load Score: 1 pt' if infection_risk >= 50 else '0 pt'}).\n"
-        f"   - UNet++ SOTA Sub-Tissue Breakdown: {tissue_breakdown.get('granulation', 45):.1f}% Granulation Tissue, {tissue_breakdown.get('slough', 35):.1f}% Non-viable Slough, {tissue_breakdown.get('necrotic', 20):.1f}% Necrotic Tissue.\n"
-        f"   - Authoritative IWGDF SINBAD Score: {sinbad_score} / 6 ({'Critical Surgical Emergency' if sinbad_score >= 4 else 'Moderate Risk Triage' if sinbad_score >= 2 else 'Low Risk'})."
+        f"1. Wound Planimetry & Clinical Inputs (Screening Decision Support):\n"
+        f"   - Anatomical Site: {location} (SINBAD Site: {'1 pt [Hindfoot/Midfoot]' if is_hindfoot else '0 pt [Forefoot]'}).\n"
+        f"   - Surface Area: {wound_area:.2f} cm² ({aruco_note}; SINBAD Area: {'1 pt [>=1cm²]' if wound_area >= 1.0 else '0 pt'}).\n"
+        f"   - Estimated Depth / Volume (2D Visual Heuristic — NOT hardware depth): ~{max_depth_mm:.1f} mm max, ~{volume_cm3:.3f} cm³.\n"
+        f"   - Bedside Exam (Clinician to confirm): Depth={'Deep tissue flagged — confirm Probe-to-Bone' if is_deep else 'Superficial flagged'}; "
+        f"Pulses={'Ischemia flagged — confirm Doppler/ABI' if has_ischemia else 'Not flagged — confirm pedal pulses'}; "
+        f"Sensation={'Neuropathy flagged — confirm 10g monofilament' if has_neuropathy else 'Not flagged'}.\n\n"
+        f"2. Image Screening Signals:\n"
+        f"   - Visual Ulcer / Infection Risk Signal: {infection_risk:.1f}% (SINBAD Bacterial: {'1 pt [>=60%]' if infection_risk >= 60 else '0 pt'} — confirm clinical infection signs per IWGDF).\n"
+        f"   - UNet++ Tissue Proportions: {tissue_line}.\n"
+        f"   - Preliminary SINBAD Score: {sinbad_score} / 6 ({'Critical Priority' if sinbad_score >= 4 else 'Moderate Risk' if sinbad_score >= 2 else 'Low Risk'} — requires physician verification)."
     )
 
-    # Assessment
+    # Assessment & Plan (handle intact skin vs active ulcer cleanly)
     citation_summary = ", ".join(f"[{c['id']}: {c['title']}]" for c in citations[:2])
-    assessment_text = (
-        f"Non-healing {sinbad_score}/6 SINBAD diabetic foot ulceration of the {location} with "
-        f"{'severe deep fascial excavation and osteomyelitis concern' if is_deep else 'superficial dermal breakdown'}, "
-        f"{'complicated by significant bacterial bioburden/erythema' if infection_risk >= 50 else 'uncomplicated by acute bacterial sepsis'}, "
-        f"and {'co-existing peripheral arterial disease (neuroischemic phenotype)' if has_ischemia else 'adequate microvascular perfusion (pure neuropathic phenotype)'}.\n\n"
-        f"Evidence Synthesis:\n"
-        f"The clinical presentation directly matches IWGDF Guideline criteria: {citation_summary}."
-    )
+    if is_intact_skin:
+        assessment_text = (
+            f"Preventive diabetic foot screening ({sinbad_score}/6 SINBAD) with intact plantar epithelium and no active ulcerative skin breach at the {location}. "
+            f"{'Co-existing peripheral neuropathy requires protective footwear and regular podiatric surveillance.' if has_neuropathy else 'Protective sensation intact; continue routine preventive foot hygiene.'}\n\n"
+            f"Evidence Synthesis:\n"
+            f"Matches IWGDF 2023 Preventive Care criteria: {citation_summary}."
+        )
+        plan_text = (
+            f"1. Preventive Skin Care & Daily Inspection [IWGDF-2023-PRE-01]:\n"
+            f"   - No active wound debridement or antimicrobial dressings indicated.\n"
+            f"   - Apply daily fragrance-free emollient to dry plantar skin (avoiding interdigital web spaces).\n\n"
+            f"2. Protective Footwear & Surveillance:\n"
+            f"   - Prescribe cushioned seamless diabetic footwear with pressure-distributing insoles.\n"
+            f"   - {'Urgent Vascular Surgery Consult requested for lower extremity arterial Doppler.' if has_ischemia else 'Routine preventive podiatry follow-up in 30 days.'}"
+        )
+        patient_instructions = (
+            f"Dear {p_name},\n\n"
+            f"1. DAILY FOOT CHECK: Inspect the soles of your feet and between your toes every evening using a mirror.\n"
+            f"2. PROTECTIVE FOOTWEAR: Always wear cushioned diabetic footwear indoors and outdoors — avoid walking barefoot.\n"
+            f"3. SKIN HYDRATION: Apply moisturizer daily to prevent cracks, keeping areas between toes dry.\n"
+            f"4. WHEN TO CALL: Contact the clinic promptly if you notice any new blister, redness, swelling, warmth, or break in the skin.\n"
+            f"5. NEXT VISIT: Routine preventive foot check scheduled in 30 days."
+        )
+        dressings_list = ["No wound dressing required (Intact skin)"]
+        meds_list = ["Daily Moisturizing Emollient (Avoid interdigital spaces)"]
+        offloading_str = "Cushioned protective diabetic footwear with custom pressure-relief insoles"
+        followup_str = "30 days routine preventive podiatric surveillance"
+    else:
+        assessment_text = (
+            f"Non-healing {sinbad_score}/6 SINBAD diabetic foot presentation of the {location} with "
+            f"{'severe deep fascial excavation and osteomyelitis concern' if is_deep else 'superficial dermal involvement'}, "
+            f"{'complicated by significant bacterial bioburden/erythema' if infection_risk >= 50 else 'uncomplicated by acute bacterial sepsis'}, "
+            f"and {'co-existing peripheral arterial disease (neuroischemic phenotype)' if has_ischemia else 'adequate microvascular perfusion (pure neuropathic phenotype)'}.\n\n"
+            f"Evidence Synthesis:\n"
+            f"The clinical presentation directly matches IWGDF Guideline criteria: {citation_summary}."
+        )
 
-    # Plan
-    plan_text = (
-        f"1. Surgical & Wound Bed Preparation [IWGDF-2023-WBP-01]:\n"
-        f"   - {'Perform urgent operative sharp debridement to resect non-viable slough margin and necrotic tissue to bleeding healthy dermis.' if tissue_breakdown.get('slough', 0) > 25 or tissue_breakdown.get('necrotic', 0) > 10 else 'Perform conservative debridement of hyperkeratotic ulcer perimeter.'}\n"
-        f"   - {'Obtain deep soft tissue and bone biopsy specimens for microbiology culture (strictly avoiding superficial swab).' if is_deep else 'Cleanse with physiological sterile wound wash.'}\n\n"
-        f"2. Advanced Topical Dressing Protocol [IWGDF-2023-WBP-02]:\n"
-        f"   - {'Apply hydrofiber silver antimicrobial dressing with secondary absorbent polyurethane foam changed every 48 hours.' if infection_risk >= 50 else 'Apply non-adherent collagen matrix sheet with moisture-retentive secondary foam dressing changed twice weekly.'}\n\n"
-        f"3. Biomechanical Offloading Strategy [IWGDF-2023-OFF-01 / OFF-02]:\n"
-        f"   - {'Prescribe non-removable Total Contact Cast (TCC) or fiberglass walker to eliminate plantar peak shear stresses.' if not has_ischemia and not is_deep else 'Due to vascular/deep tissue concerns, prescribe a removable knee-high pneumatic offloading walker with custom molded metatarsal relief insoles.'}\n\n"
-        f"4. Multidisciplinary & Pharmacotherapy Directive [IWGDF-2023-INF-02 / PAD-01]:\n"
-        f"   - {'Initiate empiric oral Amoxicillin-Clavulanate 875/125mg BID x 10 days targeting staphylococcal and streptococcal pathogens.' if infection_risk >= 50 and not is_deep else 'Broad-spectrum parenteral antimicrobial therapy (Piperacillin-Tazobactam) recommended pending deep tissue cultures.' if is_deep else 'Systemic antibiotics withheld in the absence of acute clinical infection signs.'}\n"
-        f"   - {'Urgent Vascular Surgery Consult requested for lower extremity arterial Doppler / CT angiography within 24-48h.' if has_ischemia else 'Routine vascular surveillance protocol.'}\n"
-        f"   - Re-evaluation and clinical photography follow-up scheduled in {'7 days' if sinbad_score >= 3 else '14 days'}."
-    )
+        # Plan
+        plan_text = (
+            f"1. Surgical & Wound Bed Preparation [IWGDF-2023-WBP-01]:\n"
+            f"   - {'Perform urgent operative sharp debridement to resect non-viable slough margin and necrotic tissue to bleeding healthy dermis.' if tissue_breakdown.get('slough', 0) > 25 or tissue_breakdown.get('necrotic', 0) > 10 else 'Perform conservative debridement of hyperkeratotic ulcer perimeter.'}\n"
+            f"   - {'Obtain deep soft tissue and bone biopsy specimens for microbiology culture (strictly avoiding superficial swab).' if is_deep else 'Cleanse with physiological sterile wound wash.'}\n\n"
+            f"2. Advanced Topical Dressing Protocol [IWGDF-2023-WBP-02]:\n"
+            f"   - {'Apply hydrofiber silver antimicrobial dressing with secondary absorbent polyurethane foam changed every 48 hours.' if infection_risk >= 50 else 'Apply non-adherent collagen matrix sheet with moisture-retentive secondary foam dressing changed twice weekly.'}\n\n"
+            f"3. Biomechanical Offloading Strategy [IWGDF-2023-OFF-01 / OFF-02]:\n"
+            f"   - {'Prescribe non-removable Total Contact Cast (TCC) or fiberglass walker to eliminate plantar peak shear stresses.' if not has_ischemia and not is_deep else 'Due to vascular/deep tissue concerns, prescribe a removable knee-high pneumatic offloading walker with custom molded metatarsal relief insoles.'}\n\n"
+            f"4. Multidisciplinary & Antimicrobial Considerations [IWGDF-2023-INF-02 / PAD-01]:\n"
+            f"   - {'Clinical infection suspected: verify bedside IWGDF infection criteria, drug allergies, and renal function (eGFR) before selecting targeted oral or parenteral empiric antimicrobial therapy (prefer deep tissue culture prior to antibiotics).' if (infection_risk >= 60 or is_deep) else 'Do not initiate systemic antibiotics unless clinical signs of infection are confirmed on exam.'}\n"
+            f"   - {'Urgent Vascular Surgery Consult recommended for lower extremity arterial Doppler / ABI within 24-48h.' if has_ischemia else 'Routine vascular surveillance per attending physician.'}\n"
+            f"   - Suggested clinic follow-up in {'7 days' if sinbad_score >= 3 else '14 days'} for repeat planimetry."
+        )
 
-    # Patient Instructions
-    patient_instructions = (
-        f"Dear {p_name},\n\n"
-        f"1. DO NOT WALK BAREFOOT: Keep your prescribed offloading walker on whenever you place weight on your foot.\n"
-        f"2. KEEP DRESSING DRY: Do not submerge your foot in water, bathtubs, or foot baths.\n"
-        f"3. DRESSING CHANGES: Cleanse with sterile saline and apply your silver antimicrobial dressing every 48 hours as demonstrated.\n"
-        f"4. EMERGENCY WARNING SIGNS: Call the clinic or visit the emergency department immediately if you develop a fever (>38°C), spreading redness beyond the ankle, sudden increased pain, or red streaks extending up your leg.\n"
-        f"5. NEXT VISIT: Your follow-up appointment is scheduled in {'1 week' if sinbad_score >= 3 else '2 weeks'} at the Diabetic Foot Unit."
-    )
+        patient_instructions = (
+            f"Dear {p_name},\n\n"
+            f"1. PROTECT YOUR FOOT: Follow your doctor's offloading/footwear guidance and avoid walking barefoot.\n"
+            f"2. KEEP DRESSING CLEAN & DRY: Do not soak your foot in water.\n"
+            f"3. EMERGENCY WARNING SIGNS: Seek urgent medical care if you develop fever, chills, spreading redness/warmth, foul drainage, or sudden worsening pain.\n"
+            f"4. FOLLOW-UP: Attend your scheduled clinic review as directed by your attending physician."
+        )
+
+        dressings_list = (
+            ["Antimicrobial moist wound dressing (per physician order)", "Secondary absorbent foam pad"]
+            if infection_risk >= 60
+            else ["Non-adherent moist wound dressing (per physician order)"]
+        )
+        meds_list = (
+            ["Clinician to confirm infection criteria, allergies & renal function (eGFR) before ordering empiric antimicrobials"]
+            if (infection_risk >= 60 or is_deep)
+            else ["No systemic antibiotic indicated unless clinical infection is confirmed"]
+        )
+        offloading_str = (
+            "Consider non-removable knee-high offloading device (e.g. TCC/walker) per IWGDF 2023"
+            if (not has_ischemia and not is_deep)
+            else "Consider removable knee-high offloading walker with custom relief insole (pending vascular/deep-tissue review)"
+        )
+        followup_str = f"{7 if sinbad_score >= 3 else 14} days for repeat wound planimetry"
 
     return {
         "report_id": f"SCRIBE-{p_id}-{datetime.now().strftime('%Y%m%d%H%M')}",
         "timestamp": current_date,
+        "ai_scribe_version": "Heal6 Clinical RAG v2.4 (IWGDF 2023 Grounded)",
         "patient_name": p_name,
         "patient_id": p_id,
         "sinbad_score": sinbad_score,
@@ -329,28 +387,39 @@ def generate_autonomous_clinical_note(patient_data: Dict[str, Any]) -> Dict[str,
         },
         "patient_instructions": patient_instructions,
         "guideline_citations": citations,
+        "recommended_orders": {
+            "dressings": dressings_list,
+            "medications": meds_list,
+            "offloading": offloading_str,
+            "follow_up": followup_str
+        },
         "prescribed_orders": {
-            "dressing": "Hydrofiber Silver Antimicrobial changed q48h" if infection_risk >= 50 else "Collagen Matrix Sheet with Secondary Foam",
-            "offloading": "Non-removable Total Contact Cast (TCC)" if not has_ischemia and not is_deep else "Removable Pneumatic Walker with Custom Insole",
-            "antibiotic": "Amoxicillin-Clavulanate 875/125 mg BID x 10 days" if infection_risk >= 50 and not is_deep else "Piperacillin-Tazobactam IV" if is_deep else "None (Uninfected)",
+            "dressing": dressings_list[0],
+            "offloading": offloading_str,
+            "antibiotic": meds_list[0],
             "consult": "Urgent Vascular Surgery" if has_ischemia else "Urgent Podiatric Surgery" if is_deep else "Routine Podiatric Care",
             "follow_up_days": 7 if sinbad_score >= 3 else 14
         }
     }
+
 
 def query_clinical_guidelines_rag(query: str, patient_context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """
     Direct physician question-answering service against the IWGDF 2023 Guidelines corpus.
     """
     retriever = get_rag_retriever()
-    
-    # Append clinical context if available
+
     augmented_query = query
     if patient_context:
-        augmented_query += f" area:{patient_context.get('woundAreaCm2', '')} " \
-                           f"depth:{patient_context.get('maxDepthMm', '')} " \
-                           f"infection:{patient_context.get('infectionRiskPercent', '')} " \
-                           f"sinbad:{patient_context.get('calculatedSinbad', '')}"
+        ctx_terms = []
+        if float(patient_context.get('infectionRiskPercent') or 0) >= 50:
+            ctx_terms.append("bacterial infection")
+        if float(patient_context.get('maxDepthMm') or 0) >= 4.0:
+            ctx_terms.append("deep bone probe")
+        if int(patient_context.get('ischemiaScore') or 0) == 1:
+            ctx_terms.append("ischemia pad")
+        if ctx_terms:
+            augmented_query += " " + " ".join(ctx_terms)
 
     matches = retriever.retrieve(augmented_query, top_k=3, threshold=0.05)
 
@@ -358,12 +427,15 @@ def query_clinical_guidelines_rag(query: str, patient_context: Optional[Dict[str
         return {
             "query": query,
             "answer": "No exact IWGDF 2023 guideline paragraph matched your query criteria. General clinical guidance recommends adhering to the TIME framework (Tissue, Infection, Moisture, Edge) and consulting a multidisciplinary foot team.",
+            "rule_title": "IWGDF 2023 General Standard of Care",
+            "recommendation": "Adhere to the TIME framework (Tissue debridement, Infection control, Moisture balance, Edge advancement) and multidisciplinary offloading.",
+            "evidence_grade": "Consensus",
+            "similarity_score": 0.75,
+            "matched_chunks_count": 0,
             "citations": []
         }
 
     top_match = matches[0]
-    
-    # Formulate answer summarizing the matched guideline
     answer = (
         f"According to IWGDF 2023 Guidelines ({top_match['id']}: {top_match['title']}):\n\n"
         f"\"{top_match['recommendation']}\"\n\n"
@@ -375,5 +447,17 @@ def query_clinical_guidelines_rag(query: str, patient_context: Optional[Dict[str
         "answer": answer,
         "top_guideline_id": top_match["id"],
         "top_guideline_title": top_match["title"],
-        "citations": matches
+        "rule_title": f"[{top_match['id']}] {top_match['title']}",
+        "recommendation": top_match["recommendation"],
+        "evidence_grade": top_match["grade"],
+        "similarity_score": round(min(0.99, max(0.0, float(top_match.get("relevance_score", 0.0)))), 3),
+        "clinical_rationale": f"Matched against IWGDF 2023 {top_match['section']} ({top_match['evidence']}).",
+        "matched_chunks_count": len(matches),
+        "citations": [
+            {
+                **m,
+                "source": "IWGDF 2023 International Consensus Guidelines"
+            }
+            for m in matches
+        ]
     }

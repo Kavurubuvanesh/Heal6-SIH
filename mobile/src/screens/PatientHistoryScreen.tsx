@@ -47,12 +47,13 @@ function computeHealingVelocity(reports: SinbadResponse[]): {
       overallDeltaSinbad: 0,
     };
   }
-  // newest first → oldest last (already sorted by generatedAt desc)
+  // Compute pairwise deltas in chronological order (oldest → newest) so sparklines read left-to-right
+  const chronological = [...reports].reverse();
   const areaDeltas: number[] = [];
   const sinbadDeltas: number[] = [];
-  for (let i = 0; i < reports.length - 1; i++) {
-    const newer = reports[i];
-    const older = reports[i + 1];
+  for (let i = 1; i < chronological.length; i++) {
+    const older = chronological[i - 1];
+    const newer = chronological[i];
     const newArea = newer.aiDiagnostics?.calculatedAreaCm2 ?? 0;
     const oldArea = older.aiDiagnostics?.calculatedAreaCm2 ?? 0;
     areaDeltas.push(newArea - oldArea);
@@ -317,9 +318,9 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
             const rec: PatientRecord = {
               id: (r as any).assessmentId,
               reportNumber: r.reportNumber,
-              patientIdentifier: (r as any).patientIdentifier || userIdentifier || '',
+              patientIdentifier: (r as any).patientIdentifier || (r as any).patient_id || userIdentifier || '',
               timestamp: r.generatedAt,
-              imageUri: (r as any).imageUri || '',
+              imageUri: (r as any).imageUri || (r as any).originalImage || '',
               clinicalData: (r as any).clinicalData || {},
               screeningResult: r,
               triageStatus: r.triageCategory,
@@ -342,7 +343,15 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
   useEffect(() => {
     load();
     const u = navigation.addListener('focus', load);
-    return u;
+    const timer = setInterval(() => {
+      if (navigation.isFocused()) {
+        load();
+      }
+    }, 10000);
+    return () => {
+      u();
+      clearInterval(timer);
+    };
   }, [navigation]);
 
   const switchView = (view: 'list' | 'trajectory') => {
@@ -356,13 +365,26 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
   };
 
   const filterPills: { id: 'ALL' | 'LOW' | 'MODERATE' | 'HIGH'; label: string; icon: keyof typeof Ionicons.glyphMap }[] = [
-    { id: 'ALL', label: 'All', icon: 'layers-outline' },
-    { id: 'LOW', label: 'Low Risk', icon: 'checkmark-circle-outline' },
-    { id: 'MODERATE', label: 'Moderate', icon: 'alert-circle-outline' },
-    { id: 'HIGH', label: 'High Risk', icon: 'warning-outline' },
+    { id: 'ALL', label: t.allFilter || 'All', icon: 'layers-outline' },
+    { id: 'LOW', label: t.lowRiskFilter || 'Low Risk', icon: 'checkmark-circle-outline' },
+    { id: 'MODERATE', label: t.moderateRiskFilter || 'Moderate', icon: 'alert-circle-outline' },
+    { id: 'HIGH', label: t.highRiskFilter || 'High Risk', icon: 'warning-outline' },
   ];
 
   const sorted = [...reports].sort((a, b) => new Date(b.generatedAt).getTime() - new Date(a.generatedAt).getTime());
+
+  const isHighRiskReport = (r: SinbadResponse) => {
+    const risk = (r.riskLevel || '').toLowerCase();
+    const score = r.sinbadBreakdown?.totalScore ?? 0;
+    return (
+      risk.includes('high') ||
+      risk.includes('urgent') ||
+      risk.includes('critical') ||
+      risk.includes('emergency') ||
+      risk.includes('surgical') ||
+      score >= 4
+    );
+  };
 
   const filtered = sorted.filter((r) => {
     const matchesQuery = (r.reportNumber || r.assessmentId || '')
@@ -370,15 +392,15 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
       .includes(query.toLowerCase());
     if (!matchesQuery) return false;
     const risk = (r.riskLevel || '').toLowerCase();
-    if (selectedFilter === 'LOW') return risk.includes('low');
-    if (selectedFilter === 'MODERATE') return risk.includes('mod');
-    if (selectedFilter === 'HIGH') return risk.includes('high') || risk.includes('urgent');
+    if (selectedFilter === 'LOW') return !isHighRiskReport(r) && risk.includes('low');
+    if (selectedFilter === 'MODERATE') return !isHighRiskReport(r) && risk.includes('mod');
+    if (selectedFilter === 'HIGH') return isHighRiskReport(r);
     return true;
   });
 
   // Stats summary
   const totalScans = reports.length;
-  const highRiskCount = reports.filter((r) => (r.riskLevel || '').toLowerCase().includes('high') || (r.riskLevel || '').toLowerCase().includes('urgent')).length;
+  const highRiskCount = reports.filter(isHighRiskReport).length;
   const avgSinbad = totalScans > 0 ? (reports.reduce((a, r) => a + (r.sinbadBreakdown?.totalScore ?? 0), 0) / totalScans).toFixed(1) : '—';
 
   return (
@@ -511,8 +533,13 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
                   style={[styles.timelineCard, isLatest && { borderColor: color + '55' }]}
                   onPress={() => {
                     const fullRecord = localRecords.find((r) => (r.reportNumber || r.id) === (item.reportNumber || item.assessmentId));
-                    const fallbackUri = fullRecord?.imageUri || (item as any)?.originalImage || (item as any)?.croppedImage || (item as any)?.imagePath || '';
-                    const recordToPass = fullRecord || { id: item.assessmentId, reportNumber: item.reportNumber, patientIdentifier: item.assessmentId, timestamp: item.generatedAt, imageUri: fallbackUri, clinicalData: { site: item.sinbadBreakdown?.siteScore ? 'hindfoot_or_midfoot' : 'none', ischemia: item.sinbadBreakdown?.ischemiaScore ? 'reduced_or_absent' : 'normal_pulse', neuropathy: item.sinbadBreakdown?.neuropathyScore ? 'loss_of_sensation' : 'protective_sensation_intact', bacterialInfection: item.sinbadBreakdown?.infectionScore ? 'present' : 'none', area: item.sinbadBreakdown?.areaScore ? 'greater_or_equal_1cm' : 'less_than_1cm', depth: item.sinbadBreakdown?.depthScore ? 'deep_ulcer_or_bone' : 'superficial' }, screeningResult: item, triageStatus: item.triageCategory || 'LOW_CONCERN', location: null, syncStatus: 'synced' };
+                    const freshRemoteUri = (item as any)?.originalImage || (item as any)?.croppedImage || '';
+                    const localUri = fullRecord?.imageUri || '';
+                    // Prefer fresh signed server URL over stale expired remote URLs cached locally (keep local file:// offline URIs if remote missing)
+                    const resolvedUri = freshRemoteUri || (localUri.startsWith('file://') ? localUri : '') || localUri || (item as any)?.imagePath || '';
+                    const recordToPass = fullRecord
+                      ? { ...fullRecord, imageUri: resolvedUri }
+                      : { id: item.assessmentId, reportNumber: item.reportNumber, patientIdentifier: (item as any).patientIdentifier || item.assessmentId, timestamp: item.generatedAt, imageUri: resolvedUri, clinicalData: { site: item.sinbadBreakdown?.siteScore ? 'hindfoot_or_midfoot' : 'none', ischemia: item.sinbadBreakdown?.ischemiaScore ? 'reduced_or_absent' : 'normal_pulse', neuropathy: item.sinbadBreakdown?.neuropathyScore ? 'loss_of_sensation' : 'protective_sensation_intact', bacterialInfection: item.sinbadBreakdown?.infectionScore ? 'present' : 'none', area: item.sinbadBreakdown?.areaScore ? 'greater_or_equal_1cm' : 'less_than_1cm', depth: item.sinbadBreakdown?.depthScore ? 'deep_ulcer_or_bone' : 'superficial' }, screeningResult: item, triageStatus: item.triageCategory || 'LOW_CONCERN', location: null, syncStatus: 'synced' as const };
                     navigation.navigate(ROUTES.SCAN as any, { screen: ROUTES.RESULT_SUMMARY, params: { record: recordToPass, response: item } });
                   }}
                   activeOpacity={0.8}
@@ -580,14 +607,24 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
             const areaDisplay = rawArea > 0 ? `${rawArea.toFixed(1)} cm²` : isLow ? '0.0 cm² (Intact)' : '0.0 cm²';
             const rawConfidence = item.aiDiagnostics?.convnextConfidence;
             const isZeroWound = rawArea === 0 || !item.aiDiagnostics?.woundDetected;
-            const effectiveConf = rawConfidence && rawConfidence > 0 ? rawConfidence : isZeroWound ? 98.8 : 94.5;
-            const confDisplay = isZeroWound ? `${effectiveConf}% Healthy` : `${effectiveConf}% Ulcer`;
+            const confDisplay =
+              typeof rawConfidence === 'number' && rawConfidence > 0
+                ? isZeroWound
+                  ? `${rawConfidence}% Healthy`
+                  : `${rawConfidence}% Ulcer`
+                : 'N/A';
             const reportId = item.reportNumber || item.assessmentId || '';
             const isLocal = reportId.includes('LOCAL') || reportId.includes('local');
-            const isLatest = index === 0;
+            // Always locate this report inside the FULL chronologically-sorted list so filter pills never skew Latest or Δ!
+            const trueIndex = sorted.findIndex(
+              (r) =>
+                (r.assessmentId && r.assessmentId === item.assessmentId) ||
+                (r.reportNumber && r.reportNumber === item.reportNumber)
+            );
+            const isLatest = trueIndex === 0;
 
-            // Delta from previous (if exists)
-            const prev = sorted[index + 1];
+            // Delta from true chronological predecessor (if exists)
+            const prev = trueIndex >= 0 ? sorted[trueIndex + 1] : undefined;
             const prevScore = prev?.sinbadBreakdown?.totalScore ?? null;
             const scoreDelta = prevScore !== null ? score - prevScore : null;
 
@@ -669,8 +706,12 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
                     style={styles.actionBtn}
                     onPress={() => {
                       const fullRecord = localRecords.find((r) => (r.reportNumber || r.id) === (item.reportNumber || item.assessmentId));
-                      const fallbackUri = fullRecord?.imageUri || (item as any)?.originalImage || (item as any)?.croppedImage || (item as any)?.imagePath || '';
-                      const recordToPass = fullRecord || { id: item.assessmentId, reportNumber: item.reportNumber, patientIdentifier: item.assessmentId, timestamp: item.generatedAt, imageUri: fallbackUri, clinicalData: { site: item.sinbadBreakdown?.siteScore ? 'hindfoot_or_midfoot' : 'none', ischemia: item.sinbadBreakdown?.ischemiaScore ? 'reduced_or_absent' : 'normal_pulse', neuropathy: item.sinbadBreakdown?.neuropathyScore ? 'loss_of_sensation' : 'protective_sensation_intact', bacterialInfection: item.sinbadBreakdown?.infectionScore ? 'present' : 'none', area: item.sinbadBreakdown?.areaScore ? 'greater_or_equal_1cm' : 'less_than_1cm', depth: item.sinbadBreakdown?.depthScore ? 'deep_ulcer_or_bone' : 'superficial' }, screeningResult: item, triageStatus: item.triageCategory || 'LOW_CONCERN', location: null, syncStatus: 'synced' };
+                      const freshRemoteUri = (item as any)?.originalImage || (item as any)?.croppedImage || '';
+                      const localUri = fullRecord?.imageUri || '';
+                      const resolvedUri = freshRemoteUri || (localUri.startsWith('file://') ? localUri : '') || localUri || (item as any)?.imagePath || '';
+                      const recordToPass = fullRecord
+                        ? { ...fullRecord, imageUri: resolvedUri }
+                        : { id: item.assessmentId, reportNumber: item.reportNumber, patientIdentifier: (item as any).patientIdentifier || item.assessmentId, timestamp: item.generatedAt, imageUri: resolvedUri, clinicalData: { site: item.sinbadBreakdown?.siteScore ? 'hindfoot_or_midfoot' : 'none', ischemia: item.sinbadBreakdown?.ischemiaScore ? 'reduced_or_absent' : 'normal_pulse', neuropathy: item.sinbadBreakdown?.neuropathyScore ? 'loss_of_sensation' : 'protective_sensation_intact', bacterialInfection: item.sinbadBreakdown?.infectionScore ? 'present' : 'none', area: item.sinbadBreakdown?.areaScore ? 'greater_or_equal_1cm' : 'less_than_1cm', depth: item.sinbadBreakdown?.depthScore ? 'deep_ulcer_or_bone' : 'superficial' }, screeningResult: item, triageStatus: item.triageCategory || 'LOW_CONCERN', location: null, syncStatus: 'synced' as const };
                       navigation.navigate(ROUTES.SCAN as any, { screen: ROUTES.RESULT_SUMMARY, params: { record: recordToPass, response: item } });
                     }}
                   >

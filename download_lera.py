@@ -1,40 +1,39 @@
 import os
+import sys
+from pathlib import Path
 import redivis
-import pandas as pd
 
-# 1. PASTE YOUR TOKEN HERE (Remember to revoke this token later!)
-os.environ["REDIVIS_API_TOKEN"] = "AAAJZ4Je/s9jYcimmv0K5vc7GVvQL8F9"
+# Read API token strictly from environment (never hardcode secrets in source)
+token = os.environ.get("REDIVIS_API_TOKEN", "").strip()
+if not token:
+    print("ERROR: REDIVIS_API_TOKEN environment variable is not set.", file=sys.stderr)
+    print("Set it first, e.g.: $env:REDIVIS_API_TOKEN='your_token_here'", file=sys.stderr)
+    sys.exit(1)
 
-print("🚀 Connecting to Stanford AIMI Redivis...")
+REPO_ROOT = Path(__file__).resolve().parent
+TASK2_DIR = REPO_ROOT / "ml_training" / "data" / "task2_advancement"
+DOWNLOAD_DIR = TASK2_DIR / "LERA_Raw_Images"
 
-# 2. Connect to the LERA dataset
+print("Connecting to Stanford AIMI Redivis...")
 dataset = redivis.organization("stanford").dataset("0jyf-46kmqh2vf")
 
-# 3. Download the ACTUAL metadata table
-print("📊 Downloading clinical metadata labels...")
-
-# THE FIX: Dynamically grab the table instead of hardcoding the name
+print("Downloading clinical metadata labels...")
 tables = dataset.list_tables()
 if not tables:
-    raise Exception("No tables found! Your Stanford access might still be pending approval.")
+    raise RuntimeError("No tables found! Your Stanford access might still be pending approval.")
 
 table = tables[0]
 print(f"Target locked on table: {table.name}")
-
 df = table.to_pandas_dataframe()
 
-# Ensure the directory exists before saving the CSV
-os.makedirs("ml_training/data/task2_advancement", exist_ok=True)
-df.to_csv("ml_training/data/task2_advancement/lera_actual_metadata.csv", index=False)
-print(f"✅ Metadata saved! Found {len(df)} rows.")
+TASK2_DIR.mkdir(parents=True, exist_ok=True)
+meta_csv = TASK2_DIR / "lera_actual_metadata.csv"
+df.to_csv(meta_csv, index=False)
+print(f"Metadata saved to {meta_csv} ({len(df)} rows).")
 
-# 4. Bulk Download all 1,298 Images
-print("📥 Downloading 2GB of X-Ray images... (This might take a few minutes)")
-download_dir = "ml_training/data/task2_advancement/LERA_Raw_Images"
-os.makedirs(download_dir, exist_ok=True)
-
-# The file_index allows for bulk automated downloads
+print("Downloading LERA raw images...")
+DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 file_index = dataset.file_index()
-file_index.download(path=download_dir)
+file_index.download(path=str(DOWNLOAD_DIR))
 
-print("\n🎉 All LERA data successfully downloaded to your project!")
+print("All LERA data successfully downloaded!")

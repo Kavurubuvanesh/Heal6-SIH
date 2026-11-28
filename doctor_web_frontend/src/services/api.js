@@ -1,16 +1,34 @@
 // Heal6 Frontend API Client for FastAPI backend integration with graceful local fallback
 
 const getApiBaseUrl = () => {
-  if (import.meta.env.VITE_API_URL && !import.meta.env.VITE_API_URL.includes('127.0.0.1') && !import.meta.env.VITE_API_URL.includes('localhost')) {
-    return import.meta.env.VITE_API_URL
+  const envUrl = (import.meta.env.VITE_API_URL ?? '').trim().replace(/\/+$/, '')
+  if (envUrl) {
+    return envUrl
   }
-  if (typeof window !== 'undefined' && window.location.hostname && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1') {
-    return `${window.location.protocol}//${window.location.hostname}:8000`
+  if (typeof window !== 'undefined' && window.location?.hostname) {
+    const { protocol, hostname, port } = window.location
+    // Hosted behind Nginx/Vercel/Cloud reverse proxy on standard ports (80/443): use same-origin relative /api
+    const isViteDevPort = port === '5173' || port === '5174'
+    if (!isViteDevPort) {
+      return ''
+    }
+    if (hostname !== 'localhost' && hostname !== '127.0.0.1') {
+      return `${protocol}//${hostname}:8000`
+    }
   }
-  return import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000'
+  return 'http://127.0.0.1:8000'
 }
 
-const API_BASE_URL = getApiBaseUrl()
+export const API_BASE_URL = getApiBaseUrl()
+
+export function getAuthHeaders(extra = {}) {
+  const headers = { ...extra }
+  const token = getAuthToken()
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`
+  }
+  return headers
+}
 
 /**
  * Check if the Heal6 FastAPI backend is currently online and reachable
@@ -69,39 +87,41 @@ export async function fetchPatientQueue() {
 export async function fetchDoctorAppointments(date = null) {
   try {
     const url = date ? `${API_BASE_URL}/api/v1/appointments/doctor?date=${encodeURIComponent(date)}` : `${API_BASE_URL}/api/v1/appointments/doctor`
-    const headers = {}
-    const token = getAuthToken()
-    if (token) headers['Authorization'] = `Bearer ${token}`
-    const response = await fetch(url, { headers })
-    if (!response.ok) return []
-    return await response.json()
+    const response = await fetch(url, { headers: getAuthHeaders() })
+    if (!response.ok) return { success: false, data: [] }
+    const data = await response.json()
+    return { success: true, data: Array.isArray(data) ? data : [] }
   } catch (err) {
     console.warn('[Heal6 API] Could not fetch doctor appointments:', err)
-    return []
+    return { success: false, data: [] }
   }
 }
 
 /**
- * Token Storage Helpers (Session-based with persistent fallback)
+ * Token Storage Helpers (Session-scoped so closing shared clinic browser tabs ends the session)
  */
 export function getAuthToken() {
   if (typeof window === 'undefined') return null
-  return sessionStorage.getItem('heal6_doctor_jwt') || localStorage.getItem('heal6_doctor_jwt')
+  return sessionStorage.getItem('heal6_doctor_jwt')
 }
 
 export function setAuthToken(token) {
   if (typeof window === 'undefined') return
+  // Always purge any legacy persistent localStorage token
+  localStorage.removeItem('heal6_doctor_jwt')
   if (token) {
     sessionStorage.setItem('heal6_doctor_jwt', token)
-    localStorage.setItem('heal6_doctor_jwt', token)
   } else {
     sessionStorage.removeItem('heal6_doctor_jwt')
-    localStorage.removeItem('heal6_doctor_jwt')
   }
 }
 
+export function logoutDoctor() {
+  setAuthToken(null)
+}
+
 /**
- * Physician Login & JWT Token Exchange
+ * Physician Login & JWT Token Exchange (strict backend verification — no offline bypass)
  */
 export async function loginDoctor({ email, password, department }) {
   try {
@@ -113,37 +133,64 @@ export async function loginDoctor({ email, password, department }) {
 
     if (!response.ok) {
       const errData = await response.json().catch(() => ({}))
-      throw new Error(errData.detail || `Authentication failed (HTTP ${response.status})`)
+      return {
+        success: false,
+        error: errData.detail || `Authentication failed (HTTP ${response.status})`,
+        isLiveBackend: true
+      }
+    }
+
+    const data = await response.json()
+    if (!data.access_token) {
+      return { success: false, error: 'Server did not return a valid session token.', isLiveBackend: true }
+    }
+    setAuthToken(data.access_token)
+    return { success: true, data, isLiveBackend: true }
+  } catch (error) {
+    return {
+      success: false,
+      error: 'Unable to reach the Heal6 authentication server. Verify backend connectivity and try again.',
+      isLiveBackend: false
+    }
+  }
+}
+
+/**
+ * Invite-Code Gated Clinician Account Registration
+ */
+export async function registerDoctor({ name, email, password, department, license, inviteCode }) {
+  try {
+    const response = await fetch(`${API_BASE_URL}/api/v1/auth/doctor-register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name,
+        email,
+        password,
+        department,
+        license,
+        invite_code: inviteCode
+      })
+    })
+
+    if (!response.ok) {
+      const errData = await response.json().catch(() => ({}))
+      return {
+        success: false,
+        error: errData.detail || `Registration failed (HTTP ${response.status})`
+      }
     }
 
     const data = await response.json()
     if (data.access_token) {
       setAuthToken(data.access_token)
     }
-    return { success: true, data, isLiveBackend: true }
+    return { success: true, data }
   } catch (error) {
-    console.warn('[Heal6 Auth] Backend login call encountered error:', error.message)
-    // Resilient local authentication fallback for offline demonstration
-    if (password === 'Heal6@Podiatry2026' || password.length >= 8) {
-      const mockToken = 'heal6-offline-jwt-token-' + Date.now()
-      setAuthToken(mockToken)
-      return {
-        success: true,
-        data: {
-          access_token: mockToken,
-          token_type: 'bearer',
-          expires_in_hours: 24,
-          doctor: {
-            name: 'Dr. Sharma',
-            email: email,
-            role: 'Consultant Endocrinologist & DFU Specialist',
-            department: department || 'Endocrinology & Diabetic Foot Unit (Suite B)'
-          }
-        },
-        isLiveBackend: false
-      }
+    return {
+      success: false,
+      error: 'Unable to reach the Heal6 server to complete registration.'
     }
-    return { success: false, error: error.message }
   }
 }
 
@@ -158,7 +205,12 @@ export async function verifyDoctorSession() {
     const response = await fetch(`${API_BASE_URL}/api/v1/auth/verify`, {
       headers: { Authorization: `Bearer ${token}` }
     })
-    if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    if (!response.ok) {
+      if (response.status === 401 || response.status === 403) {
+        setAuthToken(null)
+      }
+      throw new Error(`HTTP ${response.status}`)
+    }
     const doctor = await response.json()
     return { success: true, doctor, isLiveBackend: true }
   } catch (error) {
@@ -167,30 +219,21 @@ export async function verifyDoctorSession() {
 }
 
 /**
- * Fetch doctor identity from backend
+ * Fetch doctor identity from backend (authenticated)
  */
 export async function fetchDoctorProfile() {
   const token = getAuthToken()
-  const headers = {}
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`
-  }
+  if (!token) return { success: false, data: null }
 
   try {
-    const response = await fetch(`${API_BASE_URL}/api/v1/auth/me`, { headers })
+    const response = await fetch(`${API_BASE_URL}/api/v1/auth/me`, {
+      headers: { Authorization: `Bearer ${token}` }
+    })
     if (!response.ok) throw new Error(`HTTP ${response.status}`)
     const data = await response.json()
     return { success: true, data }
   } catch (error) {
-    return {
-      success: false,
-      data: {
-        name: "Dr. Sharma",
-        email: "dr.sharma@heal6.health",
-        role: "Consultant Endocrinologist & DFU Specialist",
-        department: "Endocrinology & Diabetic Foot Unit"
-      }
-    }
+    return { success: false, data: null }
   }
 }
 
@@ -212,20 +255,15 @@ export async function analyzeWoundWithBackend({
   locationLabel = null
 }) {
   try {
-    const formData = new FormData()
-    if (imageFile) {
-      formData.append('file', imageFile)
-    } else {
-      // Create a small fallback genuine JPEG buffer if no file attached
-      const canvas = document.createElement('canvas')
-      canvas.width = 224
-      canvas.height = 224
-      const ctx = canvas.getContext('2d')
-      ctx.fillStyle = '#dc2626'
-      ctx.fillRect(40, 40, 144, 144)
-      const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg'))
-      formData.append('file', blob, 'telemetry_sample.jpg')
+    if (!imageFile) {
+      return {
+        success: false,
+        error: 'A real clinical photograph is required before running AI wound analysis.',
+        isLiveBackend: false,
+      }
     }
+    const formData = new FormData()
+    formData.append('file', imageFile)
 
     formData.append('is_hindfoot', String(isHindfoot))
     formData.append('has_ischemia', String(hasIschemia))
@@ -275,67 +313,64 @@ export async function analyzeWoundWithBackend({
  * Physician Validation / Verification of a Patient Case
  */
 export async function verifyPatientReport(patientId, payload) {
-  try {
-    const headers = { 'Content-Type': 'application/json' }
-    const token = getAuthToken()
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`
-    }
-
-    const response = await fetch(`${API_BASE_URL}/api/v1/patients/${patientId}/verify`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload)
-    })
-
-    if (!response.ok) throw new Error(`HTTP ${response.status}`)
-    return await response.json()
-  } catch (error) {
-    console.warn('[Heal6 API] Local verification fallback:', error)
-    return { status: 'success', local: true }
+  const headers = { 'Content-Type': 'application/json' }
+  const token = getAuthToken()
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`
   }
+
+  const response = await fetch(`${API_BASE_URL}/api/v1/patients/${encodeURIComponent(patientId)}/verify`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload)
+  })
+
+  if (!response.ok) {
+    const errBody = await response.text().catch(() => '')
+    throw new Error(errBody || `Sign-off failed (HTTP ${response.status})`)
+  }
+  return await response.json()
 }
 
 /**
  * Re-verify request from patient
  */
 export async function reverifyPatientReport(patientId, patientNotes = '') {
-  try {
-    const headers = { 'Content-Type': 'application/json' }
-    const token = getAuthToken()
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`
-    }
-
-    const response = await fetch(`${API_BASE_URL}/api/v1/patients/${patientId}/reverify`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ patientNotes })
-    })
-
-    if (!response.ok) throw new Error(`HTTP ${response.status}`)
-    return await response.json()
-  } catch (error) {
-    return { status: 'success', local: true }
+  const headers = { 'Content-Type': 'application/json' }
+  const token = getAuthToken()
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`
   }
+
+  const response = await fetch(`${API_BASE_URL}/api/v1/patients/${encodeURIComponent(patientId)}/reverify`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ patientNotes })
+  })
+
+  if (!response.ok) {
+    const errBody = await response.text().catch(() => '')
+    throw new Error(errBody || `Re-verification request failed (HTTP ${response.status})`)
+  }
+  return await response.json()
 }
 
 /**
- * Local deterministic SINBAD score calculation (0 to 6 points)
+ * Local deterministic SINBAD score calculation (0 to 6 points) — unified >=60% bacterial & >=4 critical
  */
 export function calculateLocalSinbadScore({
   isHindfoot,
   hasIschemia,
   hasNeuropathy,
   isDeep,
-  infectionRiskPercent = 50,
-  woundAreaCm2 = 1.0,
+  infectionRiskPercent = 0,
+  woundAreaCm2 = 0,
 }) {
   const site = isHindfoot ? 1 : 0
   const ischemia = hasIschemia ? 1 : 0
   const neuropathy = hasNeuropathy ? 1 : 0
   const depth = isDeep ? 1 : 0
-  const bacterial = infectionRiskPercent >= 50 ? 1 : 0
+  const bacterial = infectionRiskPercent >= 60 ? 1 : 0
   const area = woundAreaCm2 >= 1.0 ? 1 : 0
 
   const total = site + ischemia + neuropathy + depth + bacterial + area
@@ -344,18 +379,14 @@ export function calculateLocalSinbadScore({
   let triageColor = '#10b981'
   let healingEstimateWeeks = '3 - 4 Weeks'
 
-  if (total >= 5) {
+  if (total >= 4) {
     triageLevel = 'CRITICAL SURGICAL EMERGENCY'
     triageColor = '#f43f5e'
     healingEstimateWeeks = '20 - 28 Weeks'
-  } else if (total >= 3) {
-    triageLevel = 'URGENT TRIAGE'
-    triageColor = '#f59e0b'
-    healingEstimateWeeks = '12 - 16 Weeks'
   } else if (total >= 2) {
     triageLevel = 'MODERATE RISK'
     triageColor = '#f59e0b'
-    healingEstimateWeeks = '6 - 8 Weeks'
+    healingEstimateWeeks = '8 - 12 Weeks'
   }
 
   return {
@@ -406,23 +437,35 @@ export async function generateClinicalScribeNote(patientData) {
       headers['Authorization'] = `Bearer ${token}`
     }
 
+    const volMm3 =
+      patientData.craterVolumeMm3 ??
+      patientData.crater_volume_mm3 ??
+      (patientData.woundVolumeCm3 != null ? Number(patientData.woundVolumeCm3) * 1000 : 0)
+
     const payload = {
       patient_id: patientData.id || patientData.patient_id || 'PT-UNKNOWN',
       patient_name: patientData.name || 'Anonymous Patient',
-      age: patientData.age || 62,
+      age: Number(patientData.age) || 58,
       gender: patientData.gender || 'Not specified',
-      diabetes_type: patientData.diabetes_type || 'Type 2 Diabetes Mellitus',
-      hba1c: patientData.hba1c || '8.4%',
-      wound_location: patientData.wound_location || 'Plantar Metatarsal Head',
-      wound_area_cm2: patientData.woundAreaCm2 || patientData.area_cm2 || 2.4,
-      crater_volume_mm3: patientData.craterVolumeMm3 || patientData.crater_volume_mm3 || 215.0,
-      max_depth_mm: patientData.maxDepthMm || patientData.max_depth_mm || 4.1,
-      infection_risk_percent: patientData.infectionRiskPercent || patientData.infection_risk || 68,
-      is_deep: patientData.isDeep ?? true,
-      has_neuropathy: patientData.hasNeuropathy ?? true,
-      has_ischemia: patientData.hasIschemia ?? false,
-      is_hindfoot: patientData.isHindfoot ?? false,
-      dti_index: patientData.dtiIndex || 3.4
+      diabetes_type: patientData.diabetesType || patientData.diabetes_type || 'Type 2 DM',
+      hba1c: patientData.hba1c || 'Not recorded',
+      wound_location: patientData.locationLabel || patientData.wound_location || 'Plantar Foot',
+      wound_area_cm2: Number(patientData.woundAreaCm2 ?? patientData.area_cm2 ?? 0),
+      crater_volume_mm3: Number(volMm3 || 0),
+      woundVolumeCm3: patientData.woundVolumeCm3 != null ? Number(patientData.woundVolumeCm3) : undefined,
+      max_depth_mm: Number(patientData.maxDepthMm ?? patientData.max_depth_mm ?? 0),
+      meanDepthMm: Number(patientData.meanDepthMm ?? patientData.mean_depth_mm ?? 0),
+      infection_risk_percent: Number(patientData.infectionRiskPercent ?? patientData.infection_risk ?? 0),
+      calculatedSinbad: patientData.calculatedSinbad != null ? Number(patientData.calculatedSinbad) : undefined,
+      bacterialScore: patientData.bacterialScore != null ? Number(patientData.bacterialScore) : undefined,
+      is_deep: patientData.depthScore === 1 || Boolean(patientData.isDeep),
+      has_neuropathy: patientData.neuropathyScore === 1 || Boolean(patientData.hasNeuropathy),
+      has_ischemia: patientData.ischemiaScore === 1 || Boolean(patientData.hasIschemia),
+      is_hindfoot: patientData.siteScore === 1 || Boolean(patientData.isHindfoot),
+      arucoDetected: patientData.arucoDetected ?? patientData.aruco_detected ?? undefined,
+      arucoCalibration: patientData.arucoCalibration != null ? Number(patientData.arucoCalibration) : undefined,
+      tissueBreakdown: patientData.tissueBreakdown || undefined,
+      dti_index: Number(patientData.dtiIndex ?? 0)
     }
 
     const response = await fetch(`${API_BASE_URL}/api/v1/rag/generate-scribe-note`, {
@@ -432,16 +475,18 @@ export async function generateClinicalScribeNote(patientData) {
     })
 
     if (!response.ok) {
-      throw new Error(`HTTP ${response.status}`)
+      const errBody = await response.json().catch(() => ({}))
+      throw new Error(errBody.detail || `Clinical scribe service returned HTTP ${response.status}`)
     }
 
     const data = await response.json()
     return { success: true, data, isLiveBackend: true }
   } catch (error) {
-    console.warn('[Heal6 RAG] Backend scribe generation failed, using client fallback:', error)
+    console.error('[Heal6 RAG] Backend scribe generation failed:', error)
     return {
-      success: true,
-      data: synthesizeLocalScribeNote(patientData),
+      success: false,
+      error: error?.message || 'Unable to reach clinical SOAP scribe backend. Please verify your connection and retry.',
+      data: null,
       isLiveBackend: false
     }
   }
@@ -502,7 +547,7 @@ export async function queryClinicalGuidelines(query, patientContext = null) {
  */
 export async function fetchGuidelineCatalog() {
   try {
-    const response = await fetch(`${API_BASE_URL}/api/v1/rag/guideline-catalog`)
+    const response = await fetch(`${API_BASE_URL}/api/v1/rag/guideline-catalog`, { headers: getAuthHeaders() })
     if (!response.ok) throw new Error(`HTTP ${response.status}`)
     const data = await response.json()
     return { success: true, data }
@@ -522,74 +567,6 @@ export async function fetchGuidelineCatalog() {
           { id: 'IWGDF-ADJ-01', title: 'Topical Oxygen Therapy & Adjunctive Biologics', category: 'Adjunctive Therapy', grade: 'Conditional (Moderate)' }
         ]
       }
-    }
-  }
-}
-
-/**
- * Client-side fallback synthesizer for autonomous SOAP clinical note
- */
-function synthesizeLocalScribeNote(patient) {
-  const name = patient.name || 'Anonymous Patient'
-  const id = patient.id || patient.patient_id || 'PT-2026-001'
-  const area = patient.woundAreaCm2 || patient.area_cm2 || 2.4
-  const depth = patient.maxDepthMm || patient.max_depth_mm || 4.1
-  const vol = patient.craterVolumeMm3 || patient.crater_volume_mm3 || 215.0
-  const inf = patient.infectionRiskPercent || patient.infection_risk || 68
-
-  return {
-    patient_id: id,
-    patient_name: name,
-    timestamp: new Date().toISOString(),
-    ai_scribe_version: 'Heal6-Clinical-RAG-v1.0 (IWGDF-2023-Corpus)',
-    soap_note: {
-      subjective: `Patient ${name} (ID: ${id}) presents for specialist podiatric and wound care evaluation of a persistent diabetic foot lesion located at ${patient.wound_location || 'Plantar Metatarsal Head'}. Patient reports moderate localized discomfort, peri-ulcer tightness, and mild exudative striation on daily offloading socks. Denies acute constitutional rigor or fever in the preceding 24 hours. Medical history significant for poorly controlled ${patient.diabetes_type || 'Type 2 Diabetes Mellitus'} (last recorded HbA1c ${patient.hba1c || '8.4%'}).`,
-      objective: `PHYSICAL & METROLOGICAL EXAMINATION:
-- Wound Location: ${patient.wound_location || 'Plantar Metatarsal Head'}
-- Surface Planimetry (Convex Hull): ${area} cm²
-- Max Crater Depth (3D Metrology): ${depth} mm
-- Volumetric Crater Displacement: ${vol} mm³
-- CNN Deep Infection Risk Score: ${inf}%
-- Peripheral Neuropathy: Detected (10g Semmes-Weinstein Monofilament deficit)
-- Peripheral Perfusion: Pedal pulses palpable, capillary refill time 2.5s.
-- Depth Classification: ${patient.isDeep ? 'Deep ulcer involving subcutaneous fascia / tendon margin' : 'Superficial ulcer'}`,
-      assessment: `1. Infected Diabetic Neuropathic Foot Ulcer (IWGDF/IDSA Moderate Severity), ICD-10 E11.621.
-2. 3D spatial metrology confirms significant crater cavitation (${vol} mm³, max depth ${depth} mm) requiring active wound debridement and strict pressure mitigation.
-3. Elevated deep infection probability (${inf}%) warrants microbiology verification and targeted systemic antimicrobial coverage.`,
-      plan: `1. BIOMECHANICAL OFFLOADING: Enforce non-removable knee-high offloading device (Total Contact Cast or locked pneumatic walker) as primary therapy per IWGDF-OFF-01.
-2. DIAGNOSTIC MICROBIOLOGY: Obtain deep tissue curettage/biopsy prior to antimicrobial alteration per IWGDF-INF-01. Probe-to-bone test to rule out cortical osteomyelitis.
-3. PHARMACOTHERAPY: Amoxicillin-Clavulanate 875/125 mg PO BID x 14 days (or Clindamycin 450 mg PO TID if penicillin-allergic).
-4. SURGICAL WOUND PREPARATION: Sharp debridement of devitalized peri-ulcer hyperkeratotic rim per IWGDF-WND-01.
-5. ADVANCED DRESSING: Silver calcium alginate or hydrofiber with sterile secondary absorbent pad. Review in clinic in 7 days.`
-    },
-    guideline_citations: [
-      {
-        id: 'IWGDF-INF-01',
-        title: 'Diagnostic Tissue Biopsy vs Superficial Swab',
-        source: 'IWGDF Guidelines on the Prevention and Management of Diabetic Foot Disease (2023)',
-        recommendation: 'Obtain deep wound tissue culture (by biopsy or curettage) rather than superficial wound swab.',
-        grade: 'Strong (Moderate quality evidence)'
-      },
-      {
-        id: 'IWGDF-OFF-01',
-        title: 'First-Line Plantar Neuropathic Offloading',
-        source: 'IWGDF Guidelines on Offloading Foot Ulcers in Persons with Diabetes (2023)',
-        recommendation: 'Use a non-removable knee-high offloading device (TCC or non-removable knee-high walker) as the first-choice biomechanical offloading treatment.',
-        grade: 'Strong (High quality evidence)'
-      },
-      {
-        id: 'IWGDF-WND-01',
-        title: 'Sharp Surgical Debridement Protocol',
-        source: 'IWGDF Guidelines on Wound Bed Preparation (2023)',
-        recommendation: 'Perform sharp debridement to remove slough, necrotic tissue and surrounding hyperkeratosis in people with diabetes-related foot ulceration.',
-        grade: 'Strong (Low quality evidence)'
-      }
-    ],
-    recommended_orders: {
-      dressings: ['Silver Calcium Alginate Ribbon', 'Sterile High-Absorption Secondary Pad'],
-      medications: ['Amoxicillin-Clavulanate 875/125 mg PO BID x 14 days'],
-      offloading: 'Non-removable Total Contact Cast (TCC) or Locked Knee-High Offloader',
-      follow_up: '7 days for re-volumetric spatial evaluation'
     }
   }
 }
@@ -630,11 +607,11 @@ export async function fetchFederatedStatus() {
           clipping_threshold: 1.0,
           status: 'OPTIMAL_GUARANTEE'
         },
-        privacy_compliance: {
-          hipaa_safe_harbor: true,
-          gdpr_article_9: true,
-          disha_india_compliant: true,
-          raw_phi_transmitted: false
+        privacy_architecture: {
+          raw_phi_transmitted: false,
+          gradient_clipping_enabled: true,
+          differential_privacy_simulation: true,
+          certification_status: 'Architecture simulation — independent regulatory audit pending'
         }
       },
       isLiveBackend: false
@@ -647,7 +624,7 @@ export async function fetchFederatedStatus() {
  */
 export async function fetchFederatedNodes() {
   try {
-    const response = await fetch(`${API_BASE_URL}/api/v1/federated/nodes`)
+    const response = await fetch(`${API_BASE_URL}/api/v1/federated/nodes`, { headers: getAuthHeaders() })
     if (!response.ok) throw new Error(`HTTP ${response.status}`)
     const data = await response.json()
     return { success: true, data: data.nodes || [], isLiveBackend: true }
@@ -746,7 +723,7 @@ export async function initiateFederatedRound() {
           consumed_epsilon: 0.72,
           target_delta: 1e-5,
           clipping_threshold: 1.0,
-          guarantee: 'Zero raw clinical image/EHR data transmission (HIPAA & DISHA Compliant)'
+          guarantee: 'Gradient-only aggregation simulation (no raw images exchanged)'
         },
         nodes_participated: ['NODE-APOLLO-CHE', 'NODE-AIIMS-DEL', 'NODE-CMC-VEL', 'NODE-FORTIS-BLR'],
         total_samples_trained: 1800
@@ -761,7 +738,7 @@ export async function initiateFederatedRound() {
  */
 export async function fetchFederatedTrajectory() {
   try {
-    const response = await fetch(`${API_BASE_URL}/api/v1/federated/trajectory`)
+    const response = await fetch(`${API_BASE_URL}/api/v1/federated/trajectory`, { headers: getAuthHeaders() })
     if (!response.ok) throw new Error(`HTTP ${response.status}`)
     const data = await response.json()
     return { success: true, data: data.trajectory || [], isLiveBackend: true }
@@ -784,11 +761,86 @@ export async function fetchFederatedTrajectory() {
  */
 export async function resetFederatedSimulation() {
   try {
-    const response = await fetch(`${API_BASE_URL}/api/v1/federated/reset`, { method: 'POST' })
+    const response = await fetch(`${API_BASE_URL}/api/v1/federated/reset`, { method: 'POST', headers: getAuthHeaders() })
     if (!response.ok) throw new Error(`HTTP ${response.status}`)
     return { success: true }
   } catch (error) {
     return { success: true }
   }
 }
+
+/**
+ * Live Vascular / Specialist Referral Dispatch & History
+ */
+export async function dispatchVascularReferral(patientId, payload) {
+  const headers = { 'Content-Type': 'application/json' }
+  const token = getAuthToken()
+  if (token) headers['Authorization'] = `Bearer ${token}`
+
+  const response = await fetch(
+    `${API_BASE_URL}/api/v1/patients/${encodeURIComponent(patientId)}/referrals`,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload)
+    }
+  )
+  if (!response.ok) {
+    const errText = await response.text().catch(() => '')
+    throw new Error(errText || `Referral dispatch failed (HTTP ${response.status})`)
+  }
+  return await response.json()
+}
+
+export async function fetchPatientReferrals(patientId) {
+  try {
+    const response = await fetch(
+      `${API_BASE_URL}/api/v1/patients/${encodeURIComponent(patientId)}/referrals`,
+      { headers: getAuthHeaders() }
+    )
+    if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    const data = await response.json()
+    return { success: true, referrals: data.referrals || [] }
+  } catch (error) {
+    return { success: false, referrals: [] }
+  }
+}
+
+/**
+ * Group B.1: Fetch multi-scan longitudinal history for a single patient
+ */
+export async function fetchPatientHistory(patientId, limit = 30) {
+  try {
+    const response = await fetch(
+      `${API_BASE_URL}/api/v1/patients/${encodeURIComponent(patientId)}/history?limit=${limit}`,
+      { headers: getAuthHeaders() }
+    )
+    if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    const data = await response.json()
+    return { success: true, assessments: data.assessments || [], count: data.count || 0 }
+  } catch (error) {
+    return { success: false, assessments: [], count: 0 }
+  }
+}
+
+/**
+ * Group B.3: Update or cancel a clinic appointment from the Doctor Portal
+ */
+export async function updateDoctorAppointment(appointmentId, payload) {
+  const headers = { 'Content-Type': 'application/json', ...getAuthHeaders() }
+  const response = await fetch(
+    `${API_BASE_URL}/api/v1/appointments/${encodeURIComponent(appointmentId)}`,
+    {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify(payload)
+    }
+  )
+  if (!response.ok) {
+    const errText = await response.text().catch(() => '')
+    throw new Error(errText || `Appointment update failed (HTTP ${response.status})`)
+  }
+  return await response.json()
+}
+
 

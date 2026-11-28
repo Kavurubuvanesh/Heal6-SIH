@@ -59,14 +59,14 @@ class SinbadEngine:
 
     def _determine_prognosis(self, score: int) -> Dict[str, Any]:
         """Maps standard SINBAD scores to clinical outcomes and triage codes."""
-        if score <= 2:
+        if score <= 1:
             return {
                 "triage": TriageLevel.ROUTINE,
                 "healing_probability": "85-95%",
                 "est_healing_time_weeks": "4-8",
                 "action": "Standard offloading and debridement."
             }
-        elif score <= 4:
+        elif score <= 3:
             return {
                 "triage": TriageLevel.URGENT,
                 "healing_probability": "50-60%",

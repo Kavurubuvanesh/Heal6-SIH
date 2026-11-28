@@ -129,7 +129,7 @@ def train_model(model, train_loader, val_loader, criterion, optimizer, scheduler
                 running_corrects += torch.sum(preds == labels.data)
 
             epoch_loss = running_loss / len(dataloader.dataset)
-            epoch_acc = running_corrects.double() / len(dataloader.dataset)
+            epoch_acc = running_corrects.float() / len(dataloader.dataset)
 
             current_lr = optimizer.param_groups[0]['lr']
             print(f"[{phase.upper()}] Loss: {epoch_loss:.4f} | Acc: {epoch_acc:.4f} | LR: {current_lr:.6f}")
@@ -160,11 +160,11 @@ if __name__ == "__main__":
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
     if os.path.basename(script_dir) == "data":
-        patches_path = os.path.join(script_dir, "data/task1_wound_detect", "Patches")
-        root_dir = os.path.abspath(os.path.join(script_dir, "../"))
+        patches_path = os.path.join(script_dir, "task1_wound_detect", "Patches")
+        root_dir = os.path.abspath(os.path.join(script_dir, "..", ".."))
     else:
-        patches_path = os.path.join(script_dir, "data", "data/task1_wound_detect", "Patches")
-        root_dir = os.path.abspath(os.path.join(script_dir, "/"))
+        patches_path = os.path.join(script_dir, "data", "task1_wound_detect", "Patches")
+        root_dir = os.path.abspath(os.path.join(script_dir, ".."))
 
     weights_dir = os.path.join(root_dir, "backend", "app", "ml_engine", "weights")
     os.makedirs(weights_dir, exist_ok=True)

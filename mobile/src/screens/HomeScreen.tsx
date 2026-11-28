@@ -1,6 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
+  Alert,
   Animated,
+  AppState,
+  AppStateStatus,
   Dimensions,
   Modal,
   RefreshControl,
@@ -10,34 +14,35 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import * as Haptics from 'expo-haptics';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { Ionicons } from '@expo/vector-icons';
+import { LinearGradient } from 'expo-linear-gradient';
+import { useIsFocused } from '@react-navigation/native';
+import type { BottomTabScreenProps } from '@react-navigation/bottom-tabs';
+import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
+import { RootStackParamList, MainTabParamList, ROUTES } from '../navigation/routes';
+import { Colors } from '../constants/colors';
+import { useApp } from '../context/AppContext';
+import { getDictionary } from '../constants/i18n';
+import { OfflineStorage } from '../services/offlineStorage';
+import { OfflineSyncQueue, PendingSyncCounts } from '../services/offlineSyncQueue';
+import { AppStorage, SavedAppointment } from '../services/appStorage';
+import { PatientRecord } from '../types/assessment.types';
+import { TutorialOverlay } from '../components/common/TutorialOverlay';
+import { ScreeningService, PatientReferral } from '../api/screeningService';
 
 const SCREEN_W = Dimensions.get('window').width;
 
 const SYMPTOM_DESC: Record<string, string> = {
-  ulcer:    'Sores or open wounds on your foot that are not healing.',
-  redness:  'Areas of red, dark, or unusual color on your foot.',
+  ulcer: 'Sores or open wounds on your foot that are not healing.',
+  redness: 'Areas of red, dark, or unusual color on your foot.',
   swelling: 'Noticeable swelling in your foot or ankle.',
-  warmth:   'Your foot feels warmer than usual to the touch.',
-  pain:     'Pain, soreness, or tenderness in your foot.',
+  warmth: 'Your foot feels warmer than usual to the touch.',
+  pain: 'Pain, soreness, or tenderness in your foot.',
   numbness: 'Difficulty feeling touch, temperature, or pain.',
   tingling: 'A tingling, pins-and-needles, or burning feeling.',
 };
-
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Ionicons } from '@expo/vector-icons';
-import { LinearGradient } from 'expo-linear-gradient';
-import type { BottomTabScreenProps } from '@react-navigation/bottom-tabs';
-import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
-import { RootStackParamList } from '../navigation/routes';
-import { Colors } from '../constants/colors';
-import { MainTabParamList, ROUTES } from '../navigation/routes';
-import { useApp } from '../context/AppContext';
-import { getDictionary } from '../constants/i18n';
-import { OfflineStorage } from '../services/offlineStorage';
-import { AppStorage, SavedAppointment } from '../services/appStorage';
-import { PatientRecord } from '../types/assessment.types';
-import { TutorialOverlay } from '../components/common/TutorialOverlay';
-import { ScreeningService } from '../api/screeningService';
 
 const symptomItems: {
   key: string;
@@ -45,19 +50,20 @@ const symptomItems: {
   sinbadImpact: string;
   sinbadPoints: number;
 }[] = [
-  { key: 'ulcer', icon: 'bandage-outline', sinbadImpact: '+1 Area', sinbadPoints: 1 },
-  { key: 'redness', icon: 'water-outline', sinbadImpact: '+1 Infection', sinbadPoints: 1 },
-  { key: 'swelling', icon: 'footsteps-outline', sinbadImpact: '+1 Inflam.', sinbadPoints: 1 },
-  { key: 'warmth', icon: 'thermometer-outline', sinbadImpact: '+1 Heat', sinbadPoints: 1 },
-  { key: 'pain', icon: 'flash-outline', sinbadImpact: 'Alert', sinbadPoints: 0 },
-  { key: 'numbness', icon: 'radio-outline', sinbadImpact: '+1 Neuropathy', sinbadPoints: 1 },
-  { key: 'tingling', icon: 'pulse-outline', sinbadImpact: '+1 Tingling', sinbadPoints: 1 },
-];
+    { key: 'ulcer', icon: 'bandage-outline', sinbadImpact: '+1 Area', sinbadPoints: 1 },
+    { key: 'redness', icon: 'water-outline', sinbadImpact: '+1 Infection', sinbadPoints: 1 },
+    { key: 'swelling', icon: 'footsteps-outline', sinbadImpact: '+1 Inflam.', sinbadPoints: 1 },
+    { key: 'warmth', icon: 'thermometer-outline', sinbadImpact: '+1 Heat', sinbadPoints: 1 },
+    { key: 'pain', icon: 'flash-outline', sinbadImpact: 'Alert', sinbadPoints: 0 },
+    { key: 'numbness', icon: 'radio-outline', sinbadImpact: '+1 Neuropathy', sinbadPoints: 1 },
+    { key: 'tingling', icon: 'pulse-outline', sinbadImpact: '+1 Tingling', sinbadPoints: 1 },
+  ];
 
 type Props = BottomTabScreenProps<MainTabParamList, 'Home'>;
 
 export const HomeScreen = ({ navigation }: Props) => {
   const insets = useSafeAreaInsets();
+  const isFocused = useIsFocused();
   const { language, profile, symptomFlags, toggleSymptomFlag } = useApp();
   const t = getDictionary(language);
   const [records, setRecords] = useState<PatientRecord[]>([]);
@@ -66,6 +72,12 @@ export const HomeScreen = ({ navigation }: Props) => {
   const [showTutorial, setShowTutorial] = useState(false);
   const [showNotifications, setShowNotifications] = useState(false);
   const [alertsRead, setAlertsRead] = useState(false);
+  const [referrals, setReferrals] = useState<PatientReferral[]>([]);
+  const [pendingSync, setPendingSync] = useState<PendingSyncCounts>({ scans: 0, appointments: 0, total: 0 });
+  const [syncingPending, setSyncingPending] = useState(false);
+  const [isAppActive, setIsAppActive] = useState(AppState.currentState === 'active');
+  const lastSeenReferralRef = useRef<string | null>(null);
+  const hasInitializedReferralsRef = useRef(false);
   const healthPulseAnim = useRef(new Animated.Value(1)).current;
 
   const [doctorReview, setDoctorReview] = useState<{
@@ -88,21 +100,52 @@ export const HomeScreen = ({ navigation }: Props) => {
   const load = useCallback(async () => {
     const userIdentifier = profile?.email || null;
     const local = await OfflineStorage.getAllAssessments(userIdentifier);
-    let doctorRev = null;
+    const queuedCounts = await OfflineSyncQueue.getPendingCounts(userIdentifier);
+    setPendingSync(queuedCounts);
+
+    // Opportunistically drain queued offline scans/appointments whenever server is reachable
+    if (queuedCounts.total > 0) {
+      try {
+        const syncRes = await OfflineSyncQueue.syncAllPending(userIdentifier);
+        setPendingSync(syncRes.remaining);
+      } catch {
+        // Still offline; retain queue safely
+      }
+    }
+
     try {
-      const [remoteReports, rev] = await Promise.all([
+      const [remoteReports, rev, remoteReferrals] = await Promise.all([
         ScreeningService.listReports(),
         ScreeningService.getLatestDoctorReview(),
+        ScreeningService.getMyReferrals(),
       ]);
-      doctorRev = rev;
+      // Only update doctorReview when remote fetch succeeds — never wipe it on transient poll errors
+      setDoctorReview(rev);
+      if (Array.isArray(remoteReferrals)) {
+        setReferrals(remoteReferrals);
+        const newestRef = remoteReferrals[0];
+        if (newestRef && newestRef.referralCode !== lastSeenReferralRef.current) {
+          const isLiveUpdate = hasInitializedReferralsRef.current;
+          lastSeenReferralRef.current = newestRef.referralCode;
+          setAlertsRead(false);
+          if (isLiveUpdate) {
+            try { Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning); } catch {}
+            Alert.alert(
+              'Specialist Vascular Directive',
+              `${newestRef.physicianName} dispatched an ${String(newestRef.priority || 'expedited').toUpperCase()} referral (${newestRef.referralCode}) to ${newestRef.departmentLabel}.\n\nTap OK to view details on your Home screen.`
+            );
+          }
+        }
+        hasInitializedReferralsRef.current = true;
+      }
       if (Array.isArray(remoteReports)) {
         if (remoteReports.length > 0) {
           const mapped: PatientRecord[] = remoteReports.map((r: any) => ({
             id: r.assessmentId,
             reportNumber: r.reportNumber,
-            patientIdentifier: r.patientIdentifier || userIdentifier || '',
+            patientIdentifier: r.patientIdentifier || r.patient_id || userIdentifier || '',
             timestamp: r.generatedAt,
-            imageUri: r.imageUri || '',
+            imageUri: r.imageUri || r.originalImage || '',
             clinicalData: r.clinicalData || {},
             screeningResult: r,
             triageStatus: r.triageCategory,
@@ -120,25 +163,71 @@ export const HomeScreen = ({ navigation }: Props) => {
         setRecords(local);
       }
     } catch {
-      // Backend unreachable / offline fallback
       setRecords(local);
     }
-    setDoctorReview(doctorRev);
     const appt = await AppStorage.getLastAppointment();
     setLastAppointment(appt);
   }, [profile?.email]);
 
-  useEffect(() => { load(); }, [load]);
+  const handleManualSyncPending = async () => {
+    if (syncingPending) return;
+    setSyncingPending(true);
+    try {
+      const res = await OfflineSyncQueue.syncAllPending(profile?.email || null);
+      setPendingSync(res.remaining);
+      const uploaded = res.syncedScans + res.syncedAppointments;
+      if (uploaded > 0) {
+        await load();
+        Alert.alert(
+          'Offline Queue Synced',
+          `Successfully transmitted ${res.syncedScans} scan(s) and ${res.syncedAppointments} appointment request(s) to the clinic.${res.remaining.total > 0 ? ` ${res.remaining.total} item(s) still waiting.` : ''}`
+        );
+      } else if (res.droppedInvalidScans > 0) {
+        Alert.alert(
+          'Photo Retake Needed',
+          `${res.droppedInvalidScans} queued scan(s) could not pass photo quality checks and were cleared. Please capture a clear foot photo.`
+        );
+      } else {
+        Alert.alert(
+          'Still Offline',
+          'Could not reach the Heal6 server yet. Your queued items remain safely stored and will auto-sync once connectivity returns.'
+        );
+      }
+    } finally {
+      setSyncingPending(false);
+    }
+  };
+
   useEffect(() => {
-    const unsub = navigation.addListener('focus', () => { load(); });
-    return unsub;
-  }, [navigation, load]);
+    const sub = AppState.addEventListener('change', (nextState: AppStateStatus) => {
+      const active = nextState === 'active';
+      setIsAppActive(active);
+      if (active && isFocused) {
+        load();
+      }
+    });
+    return () => sub.remove();
+  }, [isFocused, load]);
+
+  useEffect(() => {
+    if (isFocused && isAppActive) {
+      load();
+    }
+  }, [isFocused, isAppActive, load]);
+
+  // Foreground-only, focused-only clinical sync (15s interval — completely paused in background or other tabs)
+  useEffect(() => {
+    if (!isFocused || !isAppActive) return;
+    const timer = setInterval(() => {
+      load();
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [isFocused, isAppActive, load]);
 
   useEffect(() => {
     AppStorage.getTutorialComplete().then((done) => setShowTutorial(!done));
   }, []);
 
-  // Pulse animation for health ring
   useEffect(() => {
     Animated.loop(
       Animated.sequence([
@@ -149,40 +238,45 @@ export const HomeScreen = ({ navigation }: Props) => {
   }, []);
 
   const selectedCount = Object.values(symptomFlags).filter(Boolean).length;
-
   const latest = records[0];
 
   const category = latest?.triageStatus || 'LOW_CONCERN';
-  const sinbadScore = latest ? (latest?.screeningResult?.sinbadBreakdown?.totalScore ?? 0) : null;
+  const sinbadBreakdown = latest?.screeningResult?.sinbadBreakdown;
+  const sinbadScore = latest ? (sinbadBreakdown?.totalScore ?? 0) : null;
+  const isModerateCat = category === 'ATTENTION_RECOMMENDED' || (category as string) === 'MODERATE_CONCERN';
   const riskLabel = latest
-    ? (category === 'LOW_CONCERN' ? t.lowRisk : category === 'ATTENTION_RECOMMENDED' ? t.moderateRisk : t.highRisk)
+    ? (category === 'LOW_CONCERN' ? t.lowRisk : isModerateCat ? t.moderateRisk : t.highRisk)
     : 'Awaiting Initial Scan';
   const riskColor = !latest
     ? '#64748B'
-    : category === 'LOW_CONCERN' ? '#0D9488' : category === 'ATTENTION_RECOMMENDED' ? '#D97706' : '#DC2626';
+    : category === 'LOW_CONCERN' ? '#0D9488' : isModerateCat ? '#D97706' : '#DC2626';
   const riskBg = !latest
     ? '#F8FAFC'
-    : category === 'LOW_CONCERN' ? '#F0FDFA' : category === 'ATTENTION_RECOMMENDED' ? '#FFFBEB' : '#FEF2F2';
+    : category === 'LOW_CONCERN' ? '#F0FDFA' : isModerateCat ? '#FFFBEB' : '#FEF2F2';
   const riskBorder = !latest
     ? '#E2E8F0'
-    : category === 'LOW_CONCERN' ? '#CCFBF1' : category === 'ATTENTION_RECOMMENDED' ? '#FDE68A' : '#FECACA';
+    : category === 'LOW_CONCERN' ? '#CCFBF1' : isModerateCat ? '#FDE68A' : '#FECACA';
   const riskMessage = !latest
     ? 'Capture your first calibrated foot scan to compute SINBAD triage assessment.'
-    : category === 'LOW_CONCERN' ? t.keepRoutine : category === 'ATTENTION_RECOMMENDED' ? t.moderateRiskDesc : t.urgentRiskDesc;
+    : category === 'LOW_CONCERN' ? t.keepRoutine : isModerateCat ? t.moderateRiskDesc : t.urgentRiskDesc;
 
   const diag = latest?.screeningResult?.aiDiagnostics;
-  const isWoundDetected = Boolean(diag?.woundDetected);
-  const calculatedArea = diag?.calculatedAreaCm2 ?? 0;
+  const isWoundDetected = Boolean(diag?.woundDetected && (diag?.calculatedAreaCm2 ?? 0) > 0);
+  const calculatedArea = isWoundDetected ? (diag?.calculatedAreaCm2 ?? 0) : 0;
   const infectionRisk = diag?.infectionRiskPercent ?? 0;
+
+  // If intact skin (no ulcer detected), show 100% on the first bar ("Intact Skin") instead of 0% across all bars
   const tissueBreakdown = latest
-    ? { granulation: diag?.tissueBreakdown?.granulation ?? 80, slough: diag?.tissueBreakdown?.slough ?? 20, necrotic: diag?.tissueBreakdown?.necrotic ?? 0 }
+    ? {
+      granulation: isWoundDetected ? (diag?.tissueBreakdown?.granulation ?? 65) : 100,
+      slough: isWoundDetected ? (diag?.tissueBreakdown?.slough ?? 25) : 0,
+      necrotic: isWoundDetected ? (diag?.tissueBreakdown?.necrotic ?? 10) : 0,
+    }
     : { granulation: 0, slough: 0, necrotic: 0 };
 
-  // ── Foot Health DNA Score: Inverse of pathology ──────────────────────
   const dnaScore = latest
     ? Math.max(0, 100 - Math.round(((sinbadScore ?? 0) / 6) * 60 + (infectionRisk / 100) * 40))
     : null;
-  const dnaRing = dnaScore !== null ? dnaScore / 100 : 0;
   const dnaColor = dnaScore === null ? '#64748B' : dnaScore >= 75 ? '#10B981' : dnaScore >= 45 ? '#F59E0B' : '#EF4444';
   const dnaLabel = dnaScore === null ? 'Awaiting Scan' : dnaScore >= 75 ? 'Excellent' : dnaScore >= 45 ? 'At Risk' : 'Critical';
 
@@ -221,7 +315,7 @@ export const HomeScreen = ({ navigation }: Props) => {
           <View style={styles.topIcons}>
             <TouchableOpacity style={styles.iconCircle} onPress={() => setShowNotifications(true)}>
               <Ionicons name="notifications-outline" size={23} color={Colors.primaryTeal} />
-              {!alertsRead && <View style={styles.redDot} />}
+              {(!alertsRead || referrals.length > 0) && !alertsRead && <View style={styles.redDot} />}
             </TouchableOpacity>
             <TouchableOpacity onPress={() => navigation.navigate(ROUTES.PROFILE)} style={[styles.iconCircle, { marginLeft: 8 }]}>
               <Ionicons name="person-outline" size={23} color={Colors.primaryTeal} />
@@ -229,11 +323,84 @@ export const HomeScreen = ({ navigation }: Props) => {
           </View>
         </View>
 
-        {/* ════════════════════════════════════════════════════════════════
-            PILLAR 1 — FOOT HEALTH DNA ENGINE
-            Dark glassmorphic immersive card: physical tissue integrity
-            Radial health score ring + tissue composition bars
-        ════════════════════════════════════════════════════════════════ */}
+        {/* PENDING OFFLINE UPLOAD QUEUE BANNER */}
+        {pendingSync.total > 0 && (
+          <View style={styles.pendingSyncCard}>
+            <View style={styles.pendingSyncIcon}>
+              <Ionicons name="cloud-upload-outline" size={20} color="#B45309" />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.pendingSyncTitle}>
+                {pendingSync.total} Item{pendingSync.total > 1 ? 's' : ''} Waiting to Sync
+              </Text>
+              <Text style={styles.pendingSyncSub}>
+                {[
+                  pendingSync.scans > 0 ? `${pendingSync.scans} scan${pendingSync.scans > 1 ? 's' : ''}` : null,
+                  pendingSync.appointments > 0 ? `${pendingSync.appointments} appointment${pendingSync.appointments > 1 ? 's' : ''}` : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}{' '}
+                queued securely on this device.
+              </Text>
+            </View>
+            <TouchableOpacity
+              style={styles.pendingSyncBtn}
+              onPress={handleManualSyncPending}
+              disabled={syncingPending}
+              activeOpacity={0.85}
+            >
+              {syncingPending ? (
+                <ActivityIndicator size="small" color={Colors.white} />
+              ) : (
+                <Text style={styles.pendingSyncBtnText}>Sync Now</Text>
+              )}
+            </TouchableOpacity>
+          </View>
+        )}
+
+        {/* ACTIVE VASCULAR / SPECIALIST DIRECTIVE ALERT CARD */}
+        {referrals.length > 0 && (() => {
+          const ref = referrals[0];
+          const isStat = String(ref.priority || '').toLowerCase() === 'stat';
+          return (
+            <View style={[styles.referralCard, isStat && styles.referralCardStat]}>
+              <View style={styles.referralHeader}>
+                <View style={[styles.referralBadge, isStat && styles.referralBadgeStat]}>
+                  <Ionicons name="medkit" size={13} color={isStat ? '#DC2626' : '#B45309'} />
+                  <Text style={[styles.referralBadgeText, isStat && { color: '#DC2626' }]}>
+                    VASCULAR DIRECTIVE · {String(ref.priority || 'EXPEDITED').toUpperCase()}
+                  </Text>
+                </View>
+                <Text style={styles.referralCode}>{ref.referralCode}</Text>
+              </View>
+
+              <Text style={styles.referralDept}>{ref.departmentLabel}</Text>
+              <Text style={styles.referralMeta}>
+                Ordered by {ref.physicianName} · {new Date(ref.createdAt).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+              </Text>
+              {!!ref.clinicalNotes && (
+                <Text style={styles.referralNotes} numberOfLines={4}>{ref.clinicalNotes}</Text>
+              )}
+
+              <TouchableOpacity
+                style={[styles.referralActionBtn, isStat && { backgroundColor: '#DC2626' }]}
+                onPress={() =>
+                  rootNavigation?.navigate(ROUTES.APPOINTMENT, {
+                    isPriority: true,
+                    patientIdentifier: latest?.patientIdentifier || ref.patientId,
+                  })
+                }
+                activeOpacity={0.85}
+              >
+                <Ionicons name="calendar-outline" size={15} color={Colors.white} />
+                <Text style={styles.referralActionText}>Request Priority Consultation</Text>
+                <Ionicons name="chevron-forward" size={14} color={Colors.white} />
+              </TouchableOpacity>
+            </View>
+          );
+        })()}
+
+        {/* PILLAR 1 — FOOT HEALTH DNA ENGINE */}
         <TouchableOpacity
           activeOpacity={0.95}
           onPress={() => navigation.navigate(ROUTES.HISTORY)}
@@ -244,7 +411,6 @@ export const HomeScreen = ({ navigation }: Props) => {
             end={{ x: 1, y: 1 }}
             style={styles.dnaCard}
           >
-            {/* Header */}
             <View style={styles.dnaCardHeader}>
               <View style={styles.dnaHeaderLeft}>
                 <View style={styles.dnaIconBadge}>
@@ -263,9 +429,7 @@ export const HomeScreen = ({ navigation }: Props) => {
               </View>
             </View>
 
-            {/* Central Score Ring + Metrics */}
             <View style={styles.dnaMainRow}>
-              {/* Radial Health Score */}
               <Animated.View style={[styles.dnaRingWrap, { transform: [{ scale: healthPulseAnim }] }]}>
                 <View style={[styles.dnaRingOuter, { borderColor: dnaColor }]}>
                   <View style={[styles.dnaRingInner, { borderColor: dnaColor + '44' }]}>
@@ -278,11 +442,10 @@ export const HomeScreen = ({ navigation }: Props) => {
                 <Text style={styles.dnaRingLabel}>Health Score</Text>
               </Animated.View>
 
-              {/* Tissue Composition Breakdown */}
               <View style={styles.dnaTissueWrap}>
                 <Text style={styles.dnaTissueTitle}>TISSUE COMPOSITION</Text>
                 {[
-                  { label: 'Granulation', value: tissueBreakdown.granulation, color: '#10B981' },
+                  { label: latest && !isWoundDetected ? 'Intact Skin' : 'Granulation', value: tissueBreakdown.granulation, color: '#10B981' },
                   { label: 'Slough', value: tissueBreakdown.slough, color: '#F59E0B' },
                   { label: 'Necrotic', value: tissueBreakdown.necrotic, color: '#EF4444' },
                 ].map((row) => (
@@ -297,7 +460,6 @@ export const HomeScreen = ({ navigation }: Props) => {
               </View>
             </View>
 
-            {/* Bottom Metrics Row */}
             <View style={styles.dnaBottomRow}>
               <View style={styles.dnaMetric}>
                 <Text style={styles.dnaMetricLabel}>Wound Area</Text>
@@ -323,13 +485,8 @@ export const HomeScreen = ({ navigation }: Props) => {
           </LinearGradient>
         </TouchableOpacity>
 
-        {/* ════════════════════════════════════════════════════════════════
-            PILLAR 2 — CLINICAL RISK ENGINE
-            Bright clean card: SINBAD score pillar breakdown + triage
-            Completely different visual language from DNA card above
-        ════════════════════════════════════════════════════════════════ */}
+        {/* PILLAR 2 — CLINICAL RISK ENGINE */}
         <View style={[styles.riskEngineCard, { borderColor: riskBorder }]}>
-          {/* Category Label */}
           <View style={styles.riskEngineHeader}>
             <View style={[styles.riskEngineTitleBadge, { backgroundColor: riskBg, borderColor: riskBorder }]}>
               <Ionicons
@@ -342,7 +499,6 @@ export const HomeScreen = ({ navigation }: Props) => {
             <Text style={styles.riskEngineProtocol}>SINBAD Protocol v2.1</Text>
           </View>
 
-          {/* Big Score + Urgency */}
           <View style={styles.riskScoreRow}>
             <View>
               <Text style={[styles.riskBigScore, { color: riskColor }]}>{sinbadScore !== null ? sinbadScore : '—'}</Text>
@@ -353,36 +509,88 @@ export const HomeScreen = ({ navigation }: Props) => {
                 {riskLabel}
               </Text>
               <Text style={styles.riskUrgencyDesc}>
-                {!latest ? 'No active screening on file. Capture a calibrated foot scan to determine objective SINBAD risk staging.' :
-                 sinbadScore === 0 ? 'Routine surveillance. Continue daily foot care protocol.' :
-                 (sinbadScore ?? 0) <= 2 ? 'Elevated markers detected. Physician monitoring advised.' :
-                 'Urgent clinical review required. Escalate immediately.'}
+                {!latest
+                  ? 'No active screening on file. Capture a calibrated foot scan to determine objective SINBAD risk staging.'
+                  : sinbadScore === 0
+                    ? 'Routine surveillance. Continue daily foot care protocol.'
+                    : (sinbadScore ?? 0) <= 2
+                      ? 'Elevated markers detected. Physician monitoring advised.'
+                      : 'Urgent clinical review required. Escalate immediately.'}
               </Text>
             </View>
           </View>
 
-          {/* SINBAD Pillar Breakdown — Fire-bar style */}
+          {/* SINBAD Pillar Breakdown — Mapped to Actual Clinical Factor Sub-Scores */}
           <View style={styles.sinbadPillarBlock}>
-            {['S','I','N','B','A','D'].map((letter, idx) => {
-              const labels = ['Site', 'Ischaemia', 'Neuropathy', 'Bacterial Inf.', 'Area', 'Depth'];
-              const filled = sinbadScore !== null && idx < sinbadScore;
-              const pillarColor = !filled ? '#CBD5E1' :
-                idx < 2 ? '#10B981' :
-                idx < 4 ? '#F59E0B' : '#EF4444';
-              return (
-                <View key={letter} style={styles.sinbadPillar}>
-                  <View style={[styles.sinbadPillarBar, { backgroundColor: filled ? pillarColor : '#F1F5F9', shadowColor: pillarColor, shadowOpacity: filled ? 0.35 : 0, shadowRadius: 4 }]}>
-                    <Text style={[styles.sinbadPillarLetter, { color: filled ? Colors.white : '#94A3B8' }]}>{letter}</Text>
+            {(() => {
+              const hasBreakdown = sinbadBreakdown && typeof sinbadBreakdown.siteScore === 'number';
+              const pillarDefs = [
+                {
+                  letter: 'S',
+                  label: 'Site',
+                  active: hasBreakdown ? Boolean(sinbadBreakdown?.siteScore) : (sinbadScore !== null && 0 < sinbadScore),
+                  color: '#10B981',
+                },
+                {
+                  letter: 'I',
+                  label: 'Ischaemia',
+                  active: hasBreakdown ? Boolean(sinbadBreakdown?.ischemiaScore) : (sinbadScore !== null && 1 < sinbadScore),
+                  color: '#EF4444',
+                },
+                {
+                  letter: 'N',
+                  label: 'Neuropathy',
+                  active: hasBreakdown ? Boolean(sinbadBreakdown?.neuropathyScore) : (sinbadScore !== null && 2 < sinbadScore),
+                  color: '#10B981',
+                },
+                {
+                  letter: 'B',
+                  label: 'Bacterial Inf.',
+                  active: hasBreakdown ? Boolean(sinbadBreakdown?.infectionScore) : (sinbadScore !== null && 3 < sinbadScore),
+                  color: '#EF4444',
+                },
+                {
+                  letter: 'A',
+                  label: 'Area',
+                  active: hasBreakdown ? Boolean(sinbadBreakdown?.areaScore) : (sinbadScore !== null && 4 < sinbadScore),
+                  color: '#F59E0B',
+                },
+                {
+                  letter: 'D',
+                  label: 'Depth',
+                  active: hasBreakdown ? Boolean(sinbadBreakdown?.depthScore) : (sinbadScore !== null && 5 < sinbadScore),
+                  color: '#EF4444',
+                },
+              ];
+
+              return pillarDefs.map((p) => (
+                <View key={p.letter} style={styles.sinbadPillar}>
+                  <View
+                    style={[
+                      styles.sinbadPillarBar,
+                      {
+                        backgroundColor: p.active ? p.color : '#F1F5F9',
+                        shadowColor: p.color,
+                        shadowOpacity: p.active ? 0.35 : 0,
+                        shadowRadius: 4,
+                      },
+                    ]}
+                  >
+                    <Text style={[styles.sinbadPillarLetter, { color: p.active ? Colors.white : '#94A3B8' }]}>
+                      {p.letter}
+                    </Text>
                   </View>
-                  <Text style={[styles.sinbadPillarSubLabel, { color: filled ? pillarColor : '#94A3B8' }]} numberOfLines={2}>
-                    {labels[idx]}
+                  <Text
+                    style={[styles.sinbadPillarSubLabel, { color: p.active ? p.color : '#94A3B8' }]}
+                    numberOfLines={2}
+                  >
+                    {p.label}
                   </Text>
                 </View>
-              );
-            })}
+              ));
+            })()}
           </View>
 
-          {/* Progress Track */}
           <View style={styles.riskProgressTrack}>
             <View style={[styles.riskProgressFill, { width: `${sinbadScore !== null ? ((sinbadScore / 6) * 100) : 0}%` as any, backgroundColor: riskColor }]} />
           </View>
@@ -392,7 +600,7 @@ export const HomeScreen = ({ navigation }: Props) => {
           </View>
         </View>
 
-        {/* Doctor Clinical Assessment & Prescriptions (ONLY when verified review exists) */}
+        {/* Doctor Clinical Assessment & Prescriptions (when verified review exists) */}
         {doctorReview?.hasReview && (
           <LinearGradient
             colors={['#FFFFFF', '#F0FDFA']}
@@ -417,7 +625,6 @@ export const HomeScreen = ({ navigation }: Props) => {
               <Text style={styles.doctorCardNotes}>{doctorReview.doctorNotes}</Text>
             )}
 
-            {/* Prescriptions */}
             {doctorReview.prescriptions && doctorReview.prescriptions.length > 0 && (
               <View style={styles.doctorSection}>
                 <Text style={styles.doctorSectionLabel}>
@@ -434,7 +641,6 @@ export const HomeScreen = ({ navigation }: Props) => {
               </View>
             )}
 
-            {/* Precautions */}
             {doctorReview.precautions && doctorReview.precautions.length > 0 && (
               <View style={styles.doctorSection}>
                 <Text style={styles.doctorSectionLabel}>
@@ -449,7 +655,6 @@ export const HomeScreen = ({ navigation }: Props) => {
               </View>
             )}
 
-            {/* Follow-Up Scheduled Date */}
             {!!doctorReview.followUpDate && (
               <View style={styles.doctorFollowUpBox}>
                 <Ionicons name="calendar-outline" size={15} color={Colors.primaryTeal} />
@@ -484,7 +689,6 @@ export const HomeScreen = ({ navigation }: Props) => {
               Your foot scan & SINBAD telemetry have been forwarded to the hospital clinical queue. An attending physician will review your biomarkers and issue verified directives.
             </Text>
 
-            {/* 3-Step Milestone Tracker */}
             <View style={styles.queueTimelineRow}>
               <View style={styles.queueStep}>
                 <View style={[styles.queueStepCircle, styles.queueStepComplete]}>
@@ -510,7 +714,12 @@ export const HomeScreen = ({ navigation }: Props) => {
 
             <TouchableOpacity
               style={styles.queueConsultBtn}
-              onPress={() => rootNavigation?.navigate(ROUTES.APPOINTMENT as any)}
+              onPress={() =>
+                rootNavigation?.navigate(ROUTES.APPOINTMENT, {
+                  isPriority: true,
+                  patientIdentifier: latest?.patientIdentifier || '',
+                })
+              }
               activeOpacity={0.85}
             >
               <Ionicons name="calendar-outline" size={15} color={Colors.primaryTeal} />
@@ -539,7 +748,7 @@ export const HomeScreen = ({ navigation }: Props) => {
           </View>
         </TouchableOpacity>
 
-        {/* Horizontal Quick Actions Carousel (Zero Vertical Waste, Clears Triage Tool Above Fold) */}
+        {/* Horizontal Quick Actions Carousel */}
         <View style={styles.quickSectionHeader}>
           <Text style={styles.sectionTitle}>{t.quickActions}</Text>
           <Text style={styles.quickSwipeHint}>{t.swipeForShortcuts || 'Swipe for shortcuts →'}</Text>
@@ -563,10 +772,10 @@ export const HomeScreen = ({ navigation }: Props) => {
                 item.target === 'reports'
                   ? navigation.navigate(ROUTES.HISTORY)
                   : item.target === 'guide'
-                  ? navigation.navigate(ROUTES.GUIDE)
-                  : item.target === 'doctor'
-                  ? rootNavigation?.navigate(ROUTES.APPOINTMENT)
-                  : null
+                    ? navigation.navigate(ROUTES.GUIDE)
+                    : item.target === 'doctor'
+                      ? rootNavigation?.navigate(ROUTES.APPOINTMENT)
+                      : null
               }
               activeOpacity={0.8}
             >
@@ -626,7 +835,6 @@ export const HomeScreen = ({ navigation }: Props) => {
                 onPress={() => toggleSymptomFlag(item.key)}
                 activeOpacity={0.7}
               >
-                {/* Active Checkbox / Toggle (Not a passive chevron) */}
                 <View style={[styles.activeCheckbox, isSelected && styles.activeCheckboxSelected]}>
                   {isSelected ? (
                     <Ionicons name="checkmark" size={14} color={Colors.white} />
@@ -721,7 +929,39 @@ export const HomeScreen = ({ navigation }: Props) => {
             ) : (
               <>
                 <ScrollView contentContainerStyle={styles.notificationsList}>
-                  {/* Dynamic Alert 1: Screening Status */}
+                  {referrals.map((ref) => {
+                    const isStat = String(ref.priority || '').toLowerCase() === 'stat';
+                    return (
+                      <TouchableOpacity
+                        key={ref.referralCode}
+                        style={[styles.notificationCard, { borderColor: isStat ? '#FECACA' : '#FDE68A', backgroundColor: isStat ? '#FEF2F2' : '#FFFBEB' }]}
+                        activeOpacity={0.75}
+                        onPress={() => {
+                          setShowNotifications(false);
+                          rootNavigation?.navigate(ROUTES.APPOINTMENT, {
+                            isPriority: true,
+                            patientIdentifier: latest?.patientIdentifier || ref.patientId,
+                          });
+                        }}
+                      >
+                        <View style={[styles.notifIcon, { backgroundColor: isStat ? '#FEE2E2' : '#FEF3C7' }]}>
+                          <Ionicons name="medkit-outline" size={20} color={isStat ? '#DC2626' : '#D97706'} />
+                        </View>
+                        <View style={{ flex: 1 }}>
+                          <Text style={styles.notifTitle}>
+                            Vascular Directive ({String(ref.priority || 'EXPEDITED').toUpperCase()}) · {ref.referralCode}
+                          </Text>
+                          <Text style={styles.notifBody}>
+                            {ref.physicianName} referred you to {ref.departmentLabel}. {ref.clinicalNotes}
+                          </Text>
+                          <Text style={styles.notifTime}>
+                            {new Date(ref.createdAt).toLocaleString()} · Tap to request priority consult
+                          </Text>
+                        </View>
+                      </TouchableOpacity>
+                    );
+                  })}
+
                   <TouchableOpacity
                     style={styles.notificationCard}
                     activeOpacity={0.75}
@@ -742,8 +982,8 @@ export const HomeScreen = ({ navigation }: Props) => {
                             category === 'LOW_CONCERN'
                               ? '#E7F7EE'
                               : category === 'ATTENTION_RECOMMENDED'
-                              ? '#FFF5DE'
-                              : '#FDEAEA',
+                                ? '#FFF5DE'
+                                : '#FDEAEA',
                         },
                       ]}
                     >
@@ -752,8 +992,8 @@ export const HomeScreen = ({ navigation }: Props) => {
                           category === 'LOW_CONCERN'
                             ? 'shield-checkmark-outline'
                             : category === 'ATTENTION_RECOMMENDED'
-                            ? 'alert-circle-outline'
-                            : 'warning-outline'
+                              ? 'alert-circle-outline'
+                              : 'warning-outline'
                         }
                         size={20}
                         color={riskColor}
@@ -776,7 +1016,6 @@ export const HomeScreen = ({ navigation }: Props) => {
                     </View>
                   </TouchableOpacity>
 
-                  {/* Dynamic Alert 2: Clinical Guidance Alert */}
                   <TouchableOpacity
                     style={styles.notificationCard}
                     activeOpacity={0.75}
@@ -797,7 +1036,6 @@ export const HomeScreen = ({ navigation }: Props) => {
                     </View>
                   </TouchableOpacity>
 
-                  {/* Dynamic Alert 3: Appointment Booking Option */}
                   <TouchableOpacity
                     style={styles.notificationCard}
                     activeOpacity={0.75}
@@ -832,19 +1070,29 @@ export const HomeScreen = ({ navigation }: Props) => {
                     </View>
                   </TouchableOpacity>
 
-                  {/* Dynamic Alert 4: Offline Synchronization */}
-                  <View style={styles.notificationCard}>
-                    <View style={[styles.notifIcon, { backgroundColor: '#F1F5F9' }]}>
-                      <Ionicons name="cloud-done-outline" size={20} color={Colors.textSecondary} />
-                    </View>
-                    <View style={{ flex: 1 }}>
-                      <Text style={styles.notifTitle}>{t.syncAlert || 'Offline Sync Complete'}</Text>
-                      <Text style={styles.notifBody}>
-                        All local triage logs and SINBAD assessments are securely encrypted and synchronized.
-                      </Text>
-                      <Text style={styles.notifTime}>Continuous background sync</Text>
-                    </View>
-                  </View>
+                  {pendingSync.total > 0 && (
+                    <TouchableOpacity
+                      style={styles.notificationCard}
+                      onPress={() => {
+                        setShowNotifications(false);
+                        handleManualSyncPending();
+                      }}
+                      activeOpacity={0.8}
+                    >
+                      <View style={[styles.notifIcon, { backgroundColor: '#FEF3C7' }]}>
+                        <Ionicons name="cloud-upload-outline" size={20} color="#D97706" />
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.notifTitle}>
+                          {pendingSync.total} Queued Item{pendingSync.total === 1 ? '' : 's'} Pending Sync
+                        </Text>
+                        <Text style={styles.notifBody}>
+                          Stored safely on this device and waiting to upload to your clinic when online. Tap to sync now.
+                        </Text>
+                        <Text style={styles.notifTime}>Waiting for connection</Text>
+                      </View>
+                    </TouchableOpacity>
+                  )}
                 </ScrollView>
 
                 <TouchableOpacity
@@ -890,7 +1138,6 @@ const styles = StyleSheet.create({
     borderRadius: 4,
     backgroundColor: Colors.accentCoral,
   },
-  // ── Foot Health DNA Card ───────────────────────────────────────
   dnaCard: {
     borderRadius: 22,
     padding: 18,
@@ -972,7 +1219,6 @@ const styles = StyleSheet.create({
   dnaMetricDivider: { width: 1, backgroundColor: 'rgba(255,255,255,0.08)' },
   dnaMetricLabel: { fontSize: 9, fontWeight: '800', color: '#475569', letterSpacing: 0.5, marginBottom: 4 },
   dnaMetricVal: { fontSize: 13, fontWeight: '900' },
-  // ── Clinical Risk Engine Card ─────────────────────────────────
   riskEngineCard: {
     backgroundColor: Colors.white,
     borderRadius: 20,
@@ -1024,149 +1270,6 @@ const styles = StyleSheet.create({
   riskProgressFill: { height: 6, borderRadius: 3 },
   riskProgressLabels: { flexDirection: 'row', justifyContent: 'space-between' },
   riskProgressLabelText: { fontSize: 9, fontWeight: '700', color: '#94A3B8' },
-  // ── (Legacy telemetry styles retained for other components) ────
-  telemetryRow: {
-    flexDirection: 'row',
-    gap: 12,
-    alignItems: 'stretch',
-    marginBottom: 14,
-  },
-  telemetryCard: {
-    flex: 1,
-    borderRadius: 18,
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
-    padding: 14,
-    justifyContent: 'space-between',
-    shadowColor: '#0F172A',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.04,
-    shadowRadius: 10,
-    elevation: 2,
-  },
-  cardHeaderArea: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    marginBottom: 10,
-  },
-  cardHeaderIcon: {
-    width: 34,
-    height: 34,
-    borderRadius: 10,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  telemetryCategoryLabel: {
-    fontSize: 9.5,
-    fontWeight: '800',
-    color: Colors.textMuted,
-    letterSpacing: 0.6,
-  },
-  telemetryPrimaryVal: {
-    fontSize: 14,
-    fontWeight: '900',
-    color: Colors.textPrimary,
-    marginTop: 1,
-  },
-  tissueMetricGrid: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#F8FAFC',
-    borderRadius: 10,
-    paddingVertical: 8,
-    paddingHorizontal: 10,
-    borderWidth: 1,
-    borderColor: '#F1F5F9',
-    marginBottom: 8,
-  },
-  tissueMetricCell: {
-    flex: 1,
-    alignItems: 'center',
-  },
-  tissueMetricDivider: {
-    width: 1,
-    height: 22,
-    backgroundColor: '#E2E8F0',
-  },
-  tissueMetricLabel: {
-    fontSize: 9,
-    fontWeight: '700',
-    color: Colors.textSecondary,
-    marginBottom: 2,
-  },
-  tissueMetricVal: {
-    fontSize: 12,
-    fontWeight: '900',
-    color: Colors.textPrimary,
-  },
-  telemetryFooter: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    marginTop: 2,
-  },
-  statusPulseDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-  },
-  telemetryFooterText: {
-    fontSize: 10,
-    fontWeight: '700',
-    color: Colors.textSecondary,
-    flex: 1,
-  },
-  sinbadPillarWrap: {
-    backgroundColor: '#F8FAFC',
-    borderRadius: 10,
-    paddingVertical: 8,
-    paddingHorizontal: 8,
-    borderWidth: 1,
-    borderColor: '#F1F5F9',
-    marginBottom: 8,
-  },
-  sinbadBarRow: {
-    flexDirection: 'row',
-    gap: 4,
-    justifyContent: 'space-between',
-    marginBottom: 4,
-  },
-  sinbadSegment: {
-    flex: 1,
-    height: 6,
-    borderRadius: 3,
-  },
-  sinbadSegmentMuted: {
-    backgroundColor: '#E2E8F0',
-  },
-  sinbadLabelsRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    paddingHorizontal: 2,
-  },
-  sinbadLetter: {
-    fontSize: 8.5,
-    fontWeight: '800',
-    color: Colors.textMuted,
-    width: 14,
-    textAlign: 'center',
-  },
-  triageUrgencyBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    borderRadius: 8,
-    paddingVertical: 4,
-    paddingHorizontal: 7,
-    borderWidth: 1,
-    alignSelf: 'stretch',
-    justifyContent: 'center',
-  },
-  triageUrgencyText: {
-    fontSize: 10.5,
-    fontWeight: '800',
-  },
   scanBanner: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1530,8 +1633,6 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     color: Colors.textPrimary,
   },
-
-  /* Clinical Triage Queue Card Styles */
   triageQueueCard: {
     borderRadius: 18,
     padding: 16,
@@ -1660,4 +1761,126 @@ const styles = StyleSheet.create({
     flex: 1,
     marginLeft: 6,
   },
+  referralCard: {
+    backgroundColor: '#FFFBEB',
+    borderWidth: 1.5,
+    borderColor: '#F59E0B',
+    borderRadius: 16,
+    padding: 14,
+    marginBottom: 14,
+  },
+  referralCardStat: {
+    backgroundColor: '#FEF2F2',
+    borderColor: '#EF4444',
+  },
+  referralHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    marginBottom: 6,
+  },
+  referralBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: '#FEF3C7',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 8,
+  },
+  referralBadgeStat: {
+    backgroundColor: '#FEE2E2',
+  },
+  referralBadgeText: {
+    fontSize: 10,
+    fontWeight: '900',
+    color: '#B45309',
+    letterSpacing: 0.4,
+  },
+  referralCode: {
+    fontSize: 10.5,
+    fontWeight: '800',
+    color: '#64748B',
+  },
+  referralDept: {
+    fontSize: 14,
+    fontWeight: '900',
+    color: '#0F172A',
+    marginBottom: 2,
+  },
+  referralMeta: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: '#64748B',
+    marginBottom: 6,
+  },
+  referralNotes: {
+    fontSize: 12,
+    lineHeight: 17,
+    color: '#334155',
+    marginBottom: 10,
+  },
+  referralActionBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    backgroundColor: '#D97706',
+    borderRadius: 10,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+  },
+  referralActionText: {
+    color: Colors.white,
+    fontSize: 12,
+    fontWeight: '800',
+    flex: 1,
+    textAlign: 'center',
+  },
+  pendingSyncCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: '#FFFBEB',
+    borderWidth: 1.5,
+    borderColor: '#F59E0B',
+    borderRadius: 14,
+    padding: 12,
+    marginBottom: 14,
+  },
+  pendingSyncIcon: {
+    width: 36,
+    height: 36,
+    borderRadius: 10,
+    backgroundColor: '#FEF3C7',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  pendingSyncTitle: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: '#92400E',
+  },
+  pendingSyncSub: {
+    fontSize: 11,
+    color: '#B45309',
+    marginTop: 2,
+  },
+  pendingSyncBtn: {
+    backgroundColor: '#D97706',
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 10,
+    minWidth: 78,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  pendingSyncBtnText: {
+    color: Colors.white,
+    fontSize: 11.5,
+    fontWeight: '800',
+  },
 });
+
+export default HomeScreen;

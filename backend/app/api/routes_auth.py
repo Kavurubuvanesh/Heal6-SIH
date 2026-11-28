@@ -1,33 +1,60 @@
 """
-Heal6 Authentication & Physician Access Management Routes
-==========================================================
-End-to-end endpoints for:
-1. Physician credential validation with bcrypt password verification.
-2. Cryptographic JWT HS256 issuance with 24-hour validity.
-3. Live session verification and profile retrieval.
+Heal6 Authentication, Access Management, Consent & Audit Routes
+===============================================================
+1. Invite-code gated clinician registration & bcrypt login with HS256 JWT issuance.
+2. Authenticated doctor session verification, profile, staff directory, and audit log inspection.
+3. Mobile patient email/Google login, consent recording, and full account/data deletion.
 """
 
-from fastapi import APIRouter, HTTPException, Depends, status
-from pydantic import BaseModel, EmailStr
-from typing import Optional, Dict, Any, List
+import hmac
+from fastapi import APIRouter, HTTPException, Depends, Request, status
+from fastapi.concurrency import run_in_threadpool
+from pydantic import BaseModel
+from typing import Optional, Dict, Any
 from datetime import datetime, timedelta, timezone
 
 from app.core.security import (
+    hash_password,
     verify_password,
     create_access_token,
-    decode_access_token,
     get_current_doctor,
     VERIFIED_STAFF_REGISTRY,
-    oauth2_scheme
 )
+from app.core.patient_auth import get_current_patient_id
 from app.core.config import settings
+from app.db.patient_db import (
+    record_audit_event,
+    list_audit_events,
+    delete_patient_account_data,
+)
 
 router = APIRouter()
+
+
+def _req_ip(request: Optional[Request]) -> str:
+    if not request:
+        return ""
+    fwd = request.headers.get("x-forwarded-for", "")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else ""
+
 
 class DoctorLoginRequest(BaseModel):
     email: str
     password: str
     department: Optional[str] = None
+
+
+class DoctorRegisterRequest(BaseModel):
+    name: str
+    email: str
+    password: str
+    invite_code: str = ""
+    department: Optional[str] = "Endocrinology & DFU Specialist"
+    license: Optional[str] = None
+    facility: Optional[str] = "Heal6 Podiatric & Limb Preservation Center"
+
 
 class DoctorProfile(BaseModel):
     name: str
@@ -37,50 +64,222 @@ class DoctorProfile(BaseModel):
     license: Optional[str] = None
     facility: Optional[str] = None
 
+
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     expires_in_hours: int
     doctor: DoctorProfile
 
+
+def _sync_persisted_doctors_from_db():
+    """Loads any custom registered doctors from SQLite into VERIFIED_STAFF_REGISTRY."""
+    try:
+        from app.db.patient_db import init_patient_db, fetchall
+        init_patient_db()
+        rows = fetchall("SELECT * FROM users WHERE auth_provider = 'doctor'")
+        for r in rows:
+            email_key = (r["email"] or "").strip().lower()
+            if email_key and email_key not in VERIFIED_STAFF_REGISTRY:
+                VERIFIED_STAFF_REGISTRY[email_key] = {
+                    "name": r["name"],
+                    "email": email_key,
+                    "password_hash": r["password_hash"] or "",
+                    "role": "Attending Podiatric & DFU Specialist",
+                    "department": "Endocrinology & Diabetic Foot Unit",
+                    "license": f"MED-IND-2026-{10000 + int(r['id'])}",
+                    "facility": "Heal6 Podiatric & Limb Preservation Center"
+                }
+    except Exception:
+        pass
+
+
+@router.post("/doctor-register", response_model=TokenResponse, summary="Invite-Code Gated Clinician Registration")
+async def register_doctor(payload: DoctorRegisterRequest, request: Request):
+    """
+    Registers a new medical clinician ONLY when a valid clinic administrator invitation code
+    and medical registration/license identifier are presented.
+    """
+    from app.db.patient_db import init_patient_db, execute, fetchone
+    await run_in_threadpool(init_patient_db)
+    await run_in_threadpool(_sync_persisted_doctors_from_db)
+
+    expected_invite = (settings.DOCTOR_INVITE_CODE or "").strip()
+    supplied_invite = (payload.invite_code or "").strip()
+    if not expected_invite or not supplied_invite or not hmac.compare_digest(supplied_invite, expected_invite):
+        await run_in_threadpool(
+            record_audit_event,
+            "anonymous", payload.email.strip().lower(), payload.name.strip(),
+            "DOCTOR_REGISTER_REJECTED", "clinician", payload.email.strip().lower(),
+            {"reason": "invalid_or_missing_invite_code"}, _req_ip(request),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Valid clinic administrator invitation code is required to register a clinician account."
+        )
+
+    email_clean = payload.email.strip().lower()
+    name_clean = payload.name.strip()
+    license_clean = (payload.license or "").strip()
+
+    if not name_clean:
+        raise HTTPException(status_code=400, detail="Please enter your full name.")
+    if not email_clean or "@" not in email_clean:
+        raise HTTPException(status_code=400, detail="Please enter a valid clinical email address.")
+    if len(payload.password) < 8:
+        raise HTTPException(status_code=400, detail="Clinician password must be at least 8 characters long.")
+    if len(license_clean) < 5:
+        raise HTTPException(status_code=400, detail="Please enter a valid Medical License / Registration number.")
+
+    if email_clean in VERIFIED_STAFF_REGISTRY:
+        raise HTTPException(
+            status_code=400,
+            detail="A clinician account with this email already exists. Please sign in."
+        )
+
+    existing_user = await run_in_threadpool(fetchone, "SELECT id FROM users WHERE LOWER(email) = ?", (email_clean,))
+    if existing_user:
+        raise HTTPException(
+            status_code=400,
+            detail="An account with this email already exists. Please sign in or use a different clinical email."
+        )
+
+    pw_hash = await run_in_threadpool(hash_password, payload.password)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    await run_in_threadpool(
+        execute,
+        "INSERT INTO users(email, name, password_hash, auth_provider, created_at) VALUES(?, ?, ?, 'doctor', ?)",
+        (email_clean, name_clean, pw_hash, now_iso)
+    )
+
+    dept = (payload.department or "").strip() or "Endocrinology & Diabetic Foot Unit"
+    fac = (payload.facility or "").strip() or "Heal6 Podiatric & Limb Preservation Center"
+
+    VERIFIED_STAFF_REGISTRY[email_clean] = {
+        "name": name_clean,
+        "email": email_clean,
+        "password_hash": pw_hash,
+        "role": "Attending Podiatric & DFU Specialist",
+        "department": dept,
+        "license": license_clean,
+        "facility": fac
+    }
+
+    token_data = {
+        "sub": email_clean,
+        "name": name_clean,
+        "role": "Attending Podiatric & DFU Specialist",
+        "department": dept,
+        "license": license_clean
+    }
+    access_token = create_access_token(
+        data=token_data,
+        expires_delta=timedelta(hours=settings.JWT_EXPIRATION_HOURS)
+    )
+
+    await run_in_threadpool(
+        record_audit_event,
+        "doctor", email_clean, name_clean,
+        "DOCTOR_REGISTERED", "clinician", email_clean,
+        {"department": dept, "license": license_clean}, _req_ip(request),
+    )
+
+    return TokenResponse(
+        access_token=access_token,
+        token_type="bearer",
+        expires_in_hours=settings.JWT_EXPIRATION_HOURS,
+        doctor=DoctorProfile(
+            name=name_clean,
+            email=email_clean,
+            role="Attending Podiatric & DFU Specialist",
+            department=dept,
+            license=license_clean,
+            facility=fac
+        )
+    )
+
+
 @router.post("/login", response_model=TokenResponse, summary="Physician Login & JWT Token Issuance")
-async def login_doctor(payload: DoctorLoginRequest):
+async def login_doctor(payload: DoctorLoginRequest, request: Request):
     """
     Authenticates a medical clinician against verified staff credentials.
     Returns a cryptographically signed HS256 JWT access token.
     """
+    await run_in_threadpool(_sync_persisted_doctors_from_db)
     email_clean = payload.email.strip().lower()
-    
+
     if email_clean not in VERIFIED_STAFF_REGISTRY:
-        # Check registered mobile patient credentials
         from app.db.patient_db import fetchone
-        p_row = fetchone('SELECT * FROM users WHERE email = ?', (email_clean,))
-        if p_row and p_row['password_hash'] and verify_password(payload.password, p_row['password_hash']):
-            p_token_data = {'sub': str(p_row['id']), 'email': p_row['email'], 'name': p_row['name'], 'role': 'patient'}
-            p_token = create_access_token(data=p_token_data, expires_delta=timedelta(hours=settings.JWT_EXPIRATION_HOURS))
-            return TokenResponse(
-                access_token=p_token,
-                token_type="bearer",
-                expires_in_hours=settings.JWT_EXPIRATION_HOURS,
-                doctor=DoctorProfile(
-                    name=p_row["name"],
-                    email=p_row["email"],
-                    role="patient",
-                    department=payload.department or "Patient Portal",
-                    license=None,
-                    facility="Heal6 Mobile"
+        p_row = await run_in_threadpool(fetchone, 'SELECT * FROM users WHERE LOWER(email) = ?', (email_clean,))
+        if p_row and p_row['auth_provider'] == 'doctor' and p_row['password_hash']:
+            is_valid_doc = await run_in_threadpool(verify_password, payload.password, p_row['password_hash'])
+            if is_valid_doc:
+                role_label = "Attending Podiatric & DFU Specialist"
+                dept_label = payload.department or "Endocrinology & Diabetic Foot Unit"
+                lic_label = f"MED-IND-2026-{10000 + int(p_row['id'])}"
+
+                VERIFIED_STAFF_REGISTRY[email_clean] = {
+                    "name": p_row["name"],
+                    "email": email_clean,
+                    "password_hash": p_row["password_hash"],
+                    "role": role_label,
+                    "department": dept_label,
+                    "license": lic_label,
+                    "facility": "Heal6 Podiatric & Limb Preservation Center"
+                }
+
+                p_token_data = {
+                    'sub': email_clean,
+                    'email': p_row['email'],
+                    'name': p_row['name'],
+                    'role': role_label,
+                    'department': dept_label,
+                    'license': lic_label
+                }
+                p_token = create_access_token(data=p_token_data, expires_delta=timedelta(hours=settings.JWT_EXPIRATION_HOURS))
+                await run_in_threadpool(
+                    record_audit_event,
+                    "doctor", email_clean, p_row["name"],
+                    "DOCTOR_LOGIN_SUCCESS", "session", email_clean, {}, _req_ip(request),
                 )
+                return TokenResponse(
+                    access_token=p_token,
+                    token_type="bearer",
+                    expires_in_hours=settings.JWT_EXPIRATION_HOURS,
+                    doctor=DoctorProfile(
+                        name=p_row["name"],
+                        email=p_row["email"],
+                        role=role_label,
+                        department=dept_label,
+                        license=lic_label,
+                        facility="Heal6 Podiatric & Limb Preservation Center"
+                    )
+                )
+        await run_in_threadpool(
+            record_audit_event,
+            "anonymous", email_clean, "",
+            "DOCTOR_LOGIN_FAILED", "session", email_clean, {}, _req_ip(request),
+        )
+        if p_row and p_row['auth_provider'] != 'doctor':
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This email belongs to a patient account. Please sign in via the Patient Mobile App."
             )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid email or password. Please check your credentials or register a new account.",
+            detail="Invalid email or password. Please check your clinical credentials.",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
     staff = VERIFIED_STAFF_REGISTRY[email_clean]
-    is_valid = verify_password(payload.password, staff["password_hash"])
-    
+    is_valid = await run_in_threadpool(verify_password, payload.password, staff["password_hash"])
+
     if not is_valid:
+        await run_in_threadpool(
+            record_audit_event,
+            "anonymous", email_clean, "",
+            "DOCTOR_LOGIN_FAILED", "session", email_clean, {}, _req_ip(request),
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid clinical authentication password.",
@@ -88,8 +287,7 @@ async def login_doctor(payload: DoctorLoginRequest):
         )
 
     dept = payload.department or staff["department"]
-    
-    # Issue signed JWT token
+
     token_data = {
         "sub": staff["email"],
         "name": staff["name"],
@@ -97,10 +295,16 @@ async def login_doctor(payload: DoctorLoginRequest):
         "department": dept,
         "license": staff.get("license", "")
     }
-    
+
     access_token = create_access_token(
         data=token_data,
         expires_delta=timedelta(hours=settings.JWT_EXPIRATION_HOURS)
+    )
+
+    await run_in_threadpool(
+        record_audit_event,
+        "doctor", staff["email"], staff["name"],
+        "DOCTOR_LOGIN_SUCCESS", "session", staff["email"], {"department": dept}, _req_ip(request),
     )
 
     return TokenResponse(
@@ -117,48 +321,20 @@ async def login_doctor(payload: DoctorLoginRequest):
         )
     )
 
+
 @router.get("/verify", response_model=DoctorProfile, summary="Verify Active Physician JWT Session")
 async def verify_session(doctor: Dict[str, Any] = Depends(get_current_doctor)):
-    """
-    Validates incoming Bearer token and returns authenticated doctor profile.
-    """
     return DoctorProfile(**doctor)
 
-@router.get("/me", response_model=DoctorProfile, summary="Get Current Logged-in Doctor Profile")
-async def get_doctor_profile(token: Optional[str] = Depends(oauth2_scheme)):
-    """
-    Returns authenticated doctor if Bearer token is provided;
-    otherwise gracefully returns the primary clinic lead (Dr. Sharma) for UI compatibility.
-    """
-    if token:
-        payload = decode_access_token(token)
-        if payload and payload.get("sub") in VERIFIED_STAFF_REGISTRY:
-            staff = VERIFIED_STAFF_REGISTRY[payload["sub"]]
-            return DoctorProfile(
-                name=staff["name"],
-                email=staff["email"],
-                role=staff["role"],
-                department=payload.get("department", staff["department"]),
-                license=staff.get("license"),
-                facility=staff.get("facility")
-            )
 
-    # Fallback to default lead physician
-    lead = VERIFIED_STAFF_REGISTRY["dr.sharma@heal6.health"]
-    return DoctorProfile(
-        name=lead["name"],
-        email=lead["email"],
-        role=lead["role"],
-        department=lead["department"],
-        license=lead.get("license"),
-        facility=lead.get("facility")
-    )
+@router.get("/me", response_model=DoctorProfile, summary="Get Current Logged-in Doctor Profile")
+async def get_doctor_profile(doctor: Dict[str, Any] = Depends(get_current_doctor)):
+    return DoctorProfile(**doctor)
+
 
 @router.get("/staff-directory", summary="List Available Verified Clinical Staff Profiles")
-async def get_staff_directory():
-    """
-    Returns public verified doctor listings for departmental staff rosters.
-    """
+async def get_staff_directory(doctor: Dict[str, Any] = Depends(get_current_doctor)):
+    await run_in_threadpool(_sync_persisted_doctors_from_db)
     roster = []
     for staff in VERIFIED_STAFF_REGISTRY.values():
         roster.append({
@@ -171,45 +347,71 @@ async def get_staff_directory():
         })
     return {"staff": roster}
 
-# --- Mobile Patient Authentication Endpoints ---
+
+@router.get("/audit-logs", summary="Inspect Clinical Security Audit Trail (Clinician Only)")
+async def get_audit_logs(limit: int = 100, doctor: Dict[str, Any] = Depends(get_current_doctor)):
+    events = await run_in_threadpool(list_audit_events, limit)
+    return {"success": True, "count": len(events), "events": events}
+
+
+# --- Mobile Patient Authentication, Consent & Account Deletion Endpoints ---
 
 class PatientLoginRequest(BaseModel):
     email: str
     password: str
 
+
 TestLoginRequest = PatientLoginRequest
+
 
 class RegisterRequest(BaseModel):
     email: str
     password: str
     name: Optional[str] = None
+    consent_accepted: bool = True
+
 
 class GoogleLoginRequest(BaseModel):
     id_token: str
 
+
+class ConsentRequest(BaseModel):
+    accepted: bool = True
+    version: str = "2026.1"
+
+
 @router.post('/register', summary="Mobile Patient Registration")
-async def register_patient(body: RegisterRequest):
+async def register_patient(body: RegisterRequest, request: Request):
     from app.db.patient_db import init_patient_db, execute, fetchone
-    from app.core.security import hash_password
-    init_patient_db()
+    await run_in_threadpool(init_patient_db)
     email_clean = body.email.strip().lower()
     if not email_clean or '@' not in email_clean:
         raise HTTPException(status_code=400, detail="Please enter a valid email address.")
     if len(body.password) < 6:
         raise HTTPException(status_code=400, detail="Password must be at least 6 characters long.")
-    existing = fetchone('SELECT * FROM users WHERE email = ?', (email_clean,))
+    if not body.consent_accepted:
+        raise HTTPException(status_code=400, detail="You must review and accept the Privacy Policy and Screening Consent to create an account.")
+    existing = await run_in_threadpool(fetchone, 'SELECT id FROM users WHERE LOWER(email) = ?', (email_clean,))
     if existing:
         raise HTTPException(status_code=400, detail="An account with this email already exists. Please sign in.")
     now = datetime.now(timezone.utc).isoformat()
     name = body.name.strip() if body.name and body.name.strip() else email_clean.split('@')[0].capitalize()
-    user_id = execute(
-        'INSERT INTO users(email, name, password_hash, auth_provider, created_at) VALUES(?, ?, ?, ?, ?)',
-        (email_clean, name, hash_password(body.password), 'email', now)
+    pw_hash = await run_in_threadpool(hash_password, body.password)
+    user_id = await run_in_threadpool(
+        execute,
+        'INSERT INTO users(email, name, password_hash, auth_provider, consent_accepted_at, created_at) VALUES(?, ?, ?, ?, ?, ?)',
+        (email_clean, name, pw_hash, 'email', now, now)
     )
-    # Seed initial profile row
-    execute(
+    await run_in_threadpool(
+        execute,
         'INSERT OR IGNORE INTO profiles(user_id, name, updated_at) VALUES(?, ?, ?)',
         (user_id, name, now)
+    )
+    await run_in_threadpool(
+        record_audit_event,
+        "patient", str(user_id), name,
+        "PATIENT_REGISTERED", "account", str(user_id),
+        {"consentAcceptedAt": now}, _req_ip(request),
     )
     token_data = {'sub': str(user_id), 'email': email_clean, 'name': name, 'role': 'patient'}
     token = create_access_token(data=token_data)
@@ -219,21 +421,44 @@ async def register_patient(body: RegisterRequest):
             'id': user_id,
             'email': email_clean,
             'name': name,
-            'authProvider': 'email'
+            'authProvider': 'email',
+            'consentAcceptedAt': now,
         }
     }
 
+
 @router.post('/patient-login', summary="Mobile Patient Login")
 @router.post('/test-login', summary="Mobile Patient Login (Legacy Endpoint)", deprecated=True)
-async def patient_login(body: PatientLoginRequest):
+async def patient_login(body: PatientLoginRequest, request: Request):
     from app.db.patient_db import fetchone
     email_clean = body.email.lower().strip()
-    row = fetchone('SELECT * FROM users WHERE email = ?', (email_clean,))
-    if not row or not row['password_hash'] or not verify_password(body.password, row['password_hash']):
+    row = await run_in_threadpool(fetchone, 'SELECT * FROM users WHERE LOWER(email) = ?', (email_clean,))
+    if not row or not row['password_hash'] or row['auth_provider'] == 'doctor':
+        await run_in_threadpool(
+            record_audit_event,
+            "anonymous", email_clean, "",
+            "PATIENT_LOGIN_FAILED", "session", email_clean, {}, _req_ip(request),
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password. Please check your credentials or register a new account."
         )
+    valid = await run_in_threadpool(verify_password, body.password, row['password_hash'])
+    if not valid:
+        await run_in_threadpool(
+            record_audit_event,
+            "anonymous", email_clean, "",
+            "PATIENT_LOGIN_FAILED", "session", email_clean, {}, _req_ip(request),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password. Please check your credentials or register a new account."
+        )
+    await run_in_threadpool(
+        record_audit_event,
+        "patient", str(row['id']), row['name'],
+        "PATIENT_LOGIN_SUCCESS", "session", str(row['id']), {}, _req_ip(request),
+    )
     token_data = {'sub': str(row['id']), 'email': row['email'], 'name': row['name'], 'role': 'patient'}
     token = create_access_token(data=token_data)
     return {
@@ -246,35 +471,83 @@ async def patient_login(body: PatientLoginRequest):
         }
     }
 
+
 @router.post('/google', summary="Mobile Patient Google OAuth Login")
-async def google_login(body: GoogleLoginRequest):
-    import os, httpx
+async def google_login(body: GoogleLoginRequest, request: Request):
+    import os
+    import httpx
     from app.db.patient_db import execute, fetchone
-    allowed = {x.strip() for x in os.getenv('HEAL6_GOOGLE_CLIENT_IDS', '').split(',') if x.strip()}
-    # If no client IDs restricted, verify against Google tokeninfo
+    raw_ids = os.getenv('HEAL6_GOOGLE_CLIENT_IDS', '')
+    allowed = {
+        x.strip()
+        for x in raw_ids.split(',')
+        if x.strip() and not x.strip().upper().startswith('YOUR_')
+    }
+    if not allowed and settings.IS_PRODUCTION:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Google Sign-In is not enabled on this server (HEAL6_GOOGLE_CLIENT_IDS is not configured)."
+        )
+    if not body.id_token or not body.id_token.strip():
+        raise HTTPException(status_code=400, detail='Google ID token is required.')
     try:
         async with httpx.AsyncClient(timeout=10) as client:
             resp = await client.get('https://oauth2.googleapis.com/tokeninfo', params={'id_token': body.id_token})
         if resp.status_code != 200:
             raise ValueError('Google tokeninfo rejected token')
         info = resp.json()
-        if allowed and info.get('aud') not in allowed:
+        if info.get('iss') not in ('accounts.google.com', 'https://accounts.google.com'):
+            raise ValueError('Unexpected Google token issuer')
+        if not allowed:
+            raise ValueError('HEAL6_GOOGLE_CLIENT_IDS must be configured to verify Google token audience')
+        if info.get('aud') not in allowed:
             raise ValueError('Unexpected Google client ID audience')
+        if str(info.get('email_verified', '')).lower() not in ('true', '1'):
+            raise ValueError('Google account email is not verified')
         email = info.get('email')
         sub = info.get('sub')
         name = info.get('name') or email
         if not email or not sub:
             raise ValueError('Missing Google identity claims')
-    except Exception as exc:
-        raise HTTPException(status_code=401, detail=f'Google token verification failed: {exc}')
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=401, detail='Google token verification failed.')
 
-    row = fetchone('SELECT * FROM users WHERE google_sub = ?', (sub,)) or fetchone('SELECT * FROM users WHERE email = ?', (email.lower(),))
+    email_lower = email.lower()
+    row = await run_in_threadpool(fetchone, 'SELECT * FROM users WHERE google_sub = ?', (sub,))
+    if not row:
+        row = await run_in_threadpool(fetchone, 'SELECT * FROM users WHERE LOWER(email) = ?', (email_lower,))
     now = datetime.now(timezone.utc).isoformat()
     if row:
-        execute('UPDATE users SET name = ?, google_sub = ?, auth_provider = ? WHERE id = ?', (name, sub, 'google', row['id']))
+        if (row['auth_provider'] or '').strip().lower() == 'doctor':
+            raise HTTPException(
+                status_code=403,
+                detail='This email belongs to a clinician account. Please sign in through the Doctor Portal.'
+            )
+        await run_in_threadpool(
+            execute,
+            'UPDATE users SET name = ?, google_sub = ?, auth_provider = ? WHERE id = ?',
+            (name, sub, 'google', row['id'])
+        )
+        user_id = row['id']
     else:
-        execute('INSERT INTO users(email, name, auth_provider, google_sub, created_at) VALUES(?, ?, ?, ?, ?)', (email.lower(), name, 'google', sub, now))
-    row = fetchone('SELECT * FROM users WHERE email = ?', (email.lower(),))
+        user_id = await run_in_threadpool(
+            execute,
+            'INSERT INTO users(email, name, auth_provider, google_sub, consent_accepted_at, created_at) VALUES(?, ?, ?, ?, ?, ?)',
+            (email_lower, name, 'google', sub, now, now)
+        )
+    await run_in_threadpool(
+        execute,
+        'INSERT OR IGNORE INTO profiles(user_id, name, updated_at) VALUES(?, ?, ?)',
+        (user_id, name, now)
+    )
+    row = await run_in_threadpool(fetchone, 'SELECT * FROM users WHERE id = ?', (user_id,))
+    await run_in_threadpool(
+        record_audit_event,
+        "patient", str(user_id), name,
+        "PATIENT_GOOGLE_LOGIN", "session", str(user_id), {}, _req_ip(request),
+    )
 
     token_data = {'sub': str(row['id']), 'email': row['email'], 'name': row['name'], 'role': 'patient'}
     token = create_access_token(data=token_data)
@@ -286,4 +559,253 @@ async def google_login(body: GoogleLoginRequest):
             'name': row['name'],
             'authProvider': row['auth_provider']
         }
+    }
+
+
+class PasswordResetRequestBody(BaseModel):
+    email: str
+
+
+class PasswordResetConfirmBody(BaseModel):
+    email: str
+    code: str
+    new_password: str
+
+
+def _send_reset_email_if_configured(recipient_email: str, code: str) -> bool:
+    import os
+    import smtplib
+    from email.message import EmailMessage
+
+    host = (os.getenv("SMTP_HOST") or "").strip()
+    user = (os.getenv("SMTP_USER") or "").strip()
+    password = (os.getenv("SMTP_PASS") or "").strip()
+    if not host or not user or not password:
+        return False
+
+    port = int(os.getenv("SMTP_PORT", "587"))
+    sender = (os.getenv("SMTP_FROM") or user).strip()
+    msg = EmailMessage()
+    msg["Subject"] = "Heal6 Password Reset Verification Code"
+    msg["From"] = sender
+    msg["To"] = recipient_email
+    msg.set_content(
+        f"Your Heal6 password reset code is: {code}\n\n"
+        "This code expires in 15 minutes. If you did not request a password reset, you can safely ignore this email."
+    )
+    try:
+        with smtplib.SMTP(host, port, timeout=10) as server:
+            server.starttls()
+            server.login(user, password)
+            server.send_message(msg)
+        return True
+    except Exception:
+        return False
+
+
+@router.post('/password-reset-request', summary="Request Mobile Patient Password Reset Code")
+async def request_password_reset(body: PasswordResetRequestBody, request: Request):
+    import hashlib
+    import secrets
+    from app.db.patient_db import init_patient_db, execute, fetchone
+
+    await run_in_threadpool(init_patient_db)
+    email_clean = (body.email or "").strip().lower()
+    if not email_clean or "@" not in email_clean:
+        raise HTTPException(status_code=400, detail="Please enter a valid email address.")
+
+    generic_response: Dict[str, Any] = {
+        "success": True,
+        "message": "If an account exists for this email, a 6-digit verification code has been issued (valid for 15 minutes).",
+    }
+
+    row = await run_in_threadpool(fetchone, "SELECT id, email, name, auth_provider FROM users WHERE LOWER(email) = ?", (email_clean,))
+    if not row or row["auth_provider"] == "doctor":
+        return generic_response
+
+    code = f"{secrets.randbelow(900000) + 100000:06d}"
+    code_hash = hashlib.sha256(f"{email_clean}:{code}".encode("utf-8")).hexdigest()
+    now_dt = datetime.now(timezone.utc)
+    expires_iso = (now_dt + timedelta(minutes=15)).isoformat()
+
+    await run_in_threadpool(
+        execute,
+        "UPDATE password_reset_codes SET used = 1 WHERE user_id = ? AND used = 0",
+        (row["id"],),
+    )
+    await run_in_threadpool(
+        execute,
+        "INSERT INTO password_reset_codes(user_id, email, code_hash, expires_at, used, created_at) VALUES(?, ?, ?, ?, 0, ?)",
+        (row["id"], email_clean, code_hash, expires_iso, now_dt.isoformat()),
+    )
+    email_sent = await run_in_threadpool(_send_reset_email_if_configured, email_clean, code)
+    await run_in_threadpool(
+        record_audit_event,
+        "patient", str(row["id"]), row["name"],
+        "PASSWORD_RESET_REQUESTED", "account", str(row["id"]),
+        {"emailSent": email_sent}, _req_ip(request),
+    )
+
+    if email_sent:
+        return generic_response
+    if not settings.IS_PRODUCTION:
+        return {
+            **generic_response,
+            "deliveryMode": "local_dev_preview",
+            "devResetCode": code,
+            "message": f"Local dev mode (no SMTP configured): use verification code {code} within 15 minutes.",
+        }
+    return {
+        **generic_response,
+        "message": "Password reset requested. Please check your email or contact your clinic administrator if SMTP is not configured.",
+    }
+
+
+_RESET_CODE_ATTEMPTS: Dict[int, int] = {}
+_MAX_RESET_CODE_ATTEMPTS = 5
+
+
+@router.post('/password-reset-confirm', summary="Confirm Mobile Patient Password Reset")
+async def confirm_password_reset(body: PasswordResetConfirmBody, request: Request):
+    import hashlib
+    from app.db.patient_db import init_patient_db, execute, fetchone
+
+    await run_in_threadpool(init_patient_db)
+    email_clean = (body.email or "").strip().lower()
+    code_clean = (body.code or "").strip()
+    if not email_clean or "@" not in email_clean:
+        raise HTTPException(status_code=400, detail="Please enter a valid email address.")
+    if len(code_clean) != 6 or not code_clean.isdigit():
+        raise HTTPException(status_code=400, detail="Please enter the 6-digit verification code.")
+    if len(body.new_password or "") < 6:
+        raise HTTPException(status_code=400, detail="New password must be at least 6 characters long.")
+
+    rec = await run_in_threadpool(
+        fetchone,
+        "SELECT * FROM password_reset_codes WHERE LOWER(email) = ? AND used = 0 ORDER BY id DESC LIMIT 1",
+        (email_clean,),
+    )
+    if not rec:
+        raise HTTPException(status_code=400, detail="Invalid or expired reset code. Please request a new code.")
+
+    now_dt = datetime.now(timezone.utc)
+    try:
+        exp_dt = datetime.fromisoformat(rec["expires_at"])
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        exp_dt = now_dt - timedelta(seconds=1)
+
+    if exp_dt < now_dt:
+        await run_in_threadpool(execute, "UPDATE password_reset_codes SET used = 1 WHERE id = ?", (rec["id"],))
+        _RESET_CODE_ATTEMPTS.pop(rec["id"], None)
+        raise HTTPException(status_code=400, detail="This verification code has expired. Please request a new code.")
+
+    expected_hash = hashlib.sha256(f"{email_clean}:{code_clean}".encode("utf-8")).hexdigest()
+    if not hmac.compare_digest(expected_hash, rec["code_hash"]):
+        rec_id = int(rec["id"])
+        attempts = _RESET_CODE_ATTEMPTS.get(rec_id, 0) + 1
+        _RESET_CODE_ATTEMPTS[rec_id] = attempts
+        if attempts >= _MAX_RESET_CODE_ATTEMPTS:
+            await run_in_threadpool(execute, "UPDATE password_reset_codes SET used = 1 WHERE id = ?", (rec_id,))
+            _RESET_CODE_ATTEMPTS.pop(rec_id, None)
+            raise HTTPException(
+                status_code=429,
+                detail="Too many incorrect verification attempts. This reset code has been locked; please request a new code.",
+            )
+        raise HTTPException(status_code=400, detail="Invalid verification code. Please check the 6 digits and try again.")
+
+    _RESET_CODE_ATTEMPTS.pop(int(rec["id"]), None)
+
+    new_hash = await run_in_threadpool(hash_password, body.new_password)
+    await run_in_threadpool(
+        execute,
+        "UPDATE users SET password_hash = ? WHERE id = ?",
+        (new_hash, rec["user_id"]),
+    )
+    await run_in_threadpool(
+        execute,
+        "UPDATE password_reset_codes SET used = 1 WHERE user_id = ? AND used = 0",
+        (rec["user_id"],),
+    )
+    await run_in_threadpool(
+        record_audit_event,
+        "patient", str(rec["user_id"]), "",
+        "PASSWORD_RESET_COMPLETED", "account", str(rec["user_id"]),
+        {}, _req_ip(request),
+    )
+    return {
+        "success": True,
+        "message": "Your password has been updated. Please sign in with your new password.",
+    }
+
+
+@router.post('/consent', summary="Record Patient Privacy & Screening Consent")
+async def accept_patient_consent(
+    body: ConsentRequest,
+    request: Request,
+    user_id: int = Depends(get_current_patient_id),
+):
+    from app.db.patient_db import execute
+    if not body.accepted:
+        raise HTTPException(status_code=400, detail="Consent must be accepted to continue.")
+    now = datetime.now(timezone.utc).isoformat()
+    await run_in_threadpool(
+        execute,
+        "UPDATE users SET consent_accepted_at = ? WHERE id = ?",
+        (now, user_id),
+    )
+    await run_in_threadpool(
+        record_audit_event,
+        "patient", str(user_id), "",
+        "PATIENT_CONSENT_ACCEPTED", "consent", str(user_id),
+        {"version": body.version}, _req_ip(request),
+    )
+    return {"success": True, "consentAcceptedAt": now, "version": body.version}
+
+
+@router.delete('/account', summary="Permanently Delete Authenticated Patient Account & Personal Data")
+async def delete_patient_account(
+    request: Request,
+    user_id: int = Depends(get_current_patient_id),
+):
+    from sqlalchemy import select
+    from app.core.database import AsyncSessionLocal
+    from app.db.models.patient import Patient
+
+    summary = await run_in_threadpool(delete_patient_account_data, user_id)
+
+    # Also cascade-delete SQLAlchemy clinical chart rows (patients -> wound_assessments -> physician_validations -> reverification_requests)
+    deleted_clinical_charts = 0
+    pids = summary.get("patientIdentifiers") or []
+    canonical_pids = {f"PT-{user_id}", f"PT-U{user_id:05d}", *pids}
+    try:
+        async with AsyncSessionLocal() as session:
+            for pid in canonical_pids:
+                res = await session.execute(select(Patient).where(Patient.id == pid))
+                pat_obj = res.scalar_one_or_none()
+                if pat_obj is not None:
+                    await session.delete(pat_obj)
+                    deleted_clinical_charts += 1
+            await session.commit()
+    except Exception as sa_del_err:
+        print(f"⚠️ [ACCOUNT DELETE] Clinical chart cascade notice: {sa_del_err}")
+
+    summary["deletedClinicalCharts"] = deleted_clinical_charts
+    await run_in_threadpool(
+        record_audit_event,
+        "patient", f"deleted-user-{user_id}", "",
+        "PATIENT_ACCOUNT_DELETED", "account", f"user:{user_id}",
+        {
+            "deletedReports": summary["deletedReports"],
+            "deletedAppointments": summary["deletedAppointments"],
+            "deletedFiles": summary["deletedFiles"],
+            "deletedClinicalCharts": deleted_clinical_charts,
+        },
+        _req_ip(request),
+    )
+    return {
+        "success": True,
+        "message": "Your account, profile, screening history, clinical records, and stored files have been permanently deleted.",
+        **summary,
     }

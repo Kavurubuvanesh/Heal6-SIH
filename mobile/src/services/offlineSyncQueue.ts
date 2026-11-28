@@ -1,0 +1,342 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { Platform } from 'react-native';
+import * as ImageManipulator from 'expo-image-manipulator';
+import { apiClient } from '../api/client';
+import { ScreeningService } from '../api/screeningService';
+import { OfflineStorage } from './offlineStorage';
+import { AppStorage } from './appStorage';
+import { PatientRecord } from '../types/assessment.types';
+
+type QueuedClinicalData = PatientRecord['clinicalData'];
+
+const PENDING_SCANS_PREFIX = '@heal6/pending_scans_';
+const PENDING_APPTS_PREFIX = '@heal6/pending_appointments_';
+const MAX_SYNC_ATTEMPTS = 5;
+const MAX_QUEUED_SCANS = 5;
+
+export interface PendingScanItem {
+  id: string;
+  userEmail: string;
+  patientIdentifier: string;
+  imageUri: string;
+  fallbackBase64?: string;
+  clinicalData: QueuedClinicalData;
+  latitude?: number;
+  longitude?: number;
+  queuedAt: string;
+  attempts: number;
+  lastError?: string;
+}
+
+export interface PendingAppointmentItem {
+  id: string;
+  userEmail: string;
+  patientIdentifier?: string;
+  patientName?: string;
+  reason: string;
+  preferredDate: string;
+  notes: string;
+  queuedAt: string;
+  attempts: number;
+  lastError?: string;
+}
+
+export interface PendingSyncCounts {
+  scans: number;
+  appointments: number;
+  total: number;
+}
+
+export interface SyncRunResult {
+  syncedScans: number;
+  syncedAppointments: number;
+  droppedInvalidScans: number;
+  remaining: PendingSyncCounts;
+}
+
+let syncInFlight: Promise<SyncRunResult> | null = null;
+
+async function resolveScope(userEmail?: string | null): Promise<string> {
+  if (userEmail && userEmail.trim().length > 0) {
+    return userEmail.trim().toLowerCase().replace(/[^a-z0-9]/g, '_');
+  }
+  try {
+    const profile = await AppStorage.getProfile();
+    if (profile?.email) {
+      return profile.email.trim().toLowerCase().replace(/[^a-z0-9]/g, '_');
+    }
+  } catch {
+    // ignore
+  }
+  return 'guest';
+}
+
+async function readList<T>(key: string): Promise<T[]> {
+  try {
+    const raw = await AsyncStorage.getItem(key);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+async function writeList<T>(key: string, items: T[]): Promise<void> {
+  try {
+    if (items.length === 0) {
+      await AsyncStorage.removeItem(key);
+    } else {
+      await AsyncStorage.setItem(key, JSON.stringify(items));
+    }
+  } catch (err) {
+    console.warn('[OfflineSyncQueue] Storage write warning:', err);
+  }
+}
+
+export const OfflineSyncQueue = {
+  async enqueueScan(input: {
+    userEmail?: string | null;
+    patientIdentifier: string;
+    imageUri: string;
+    clinicalData: QueuedClinicalData;
+    latitude?: number | null;
+    longitude?: number | null;
+  }): Promise<PendingScanItem> {
+    const scope = await resolveScope(input.userEmail);
+    const key = `${PENDING_SCANS_PREFIX}${scope}`;
+    const existing = await readList<PendingScanItem>(key);
+
+    // Snapshot a compact compressed JPEG fallback so OS cache purging never loses a queued photo
+    let fallbackBase64: string | undefined;
+    if (Platform.OS !== 'web' && input.imageUri && !input.imageUri.startsWith('data:')) {
+      try {
+        const snap = await ImageManipulator.manipulateAsync(
+          input.imageUri,
+          [{ resize: { width: 1024 } }],
+          { compress: 0.7, format: ImageManipulator.SaveFormat.JPEG, base64: true }
+        );
+        if (snap.base64 && snap.base64.length < 250000) {
+          fallbackBase64 = `data:image/jpeg;base64,${snap.base64}`;
+        }
+      } catch {
+        // non-fatal; keep original imageUri
+      }
+    }
+
+    const item: PendingScanItem = {
+      id: `scan_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      userEmail: input.userEmail || '',
+      patientIdentifier: input.patientIdentifier,
+      imageUri: input.imageUri,
+      fallbackBase64,
+      clinicalData: input.clinicalData,
+      latitude: typeof input.latitude === 'number' ? input.latitude : undefined,
+      longitude: typeof input.longitude === 'number' ? input.longitude : undefined,
+      queuedAt: new Date().toISOString(),
+      attempts: 0,
+    };
+
+    const next = [item, ...existing].slice(0, MAX_QUEUED_SCANS);
+    await writeList(key, next);
+    return item;
+  },
+
+  async enqueueAppointment(input: {
+    userEmail?: string | null;
+    patientIdentifier?: string;
+    patientName?: string;
+    reason: string;
+    preferredDate: string;
+    notes: string;
+  }): Promise<PendingAppointmentItem> {
+    const scope = await resolveScope(input.userEmail);
+    const key = `${PENDING_APPTS_PREFIX}${scope}`;
+    const existing = await readList<PendingAppointmentItem>(key);
+
+    const item: PendingAppointmentItem = {
+      id: `appt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      userEmail: input.userEmail || '',
+      patientIdentifier: input.patientIdentifier,
+      patientName: input.patientName,
+      reason: input.reason,
+      preferredDate: input.preferredDate,
+      notes: input.notes,
+      queuedAt: new Date().toISOString(),
+      attempts: 0,
+    };
+
+    const next = [item, ...existing].slice(0, 20);
+    await writeList(key, next);
+    return item;
+  },
+
+  async getPendingScans(userEmail?: string | null): Promise<PendingScanItem[]> {
+    const scope = await resolveScope(userEmail);
+    return readList<PendingScanItem>(`${PENDING_SCANS_PREFIX}${scope}`);
+  },
+
+  async getPendingAppointments(userEmail?: string | null): Promise<PendingAppointmentItem[]> {
+    const scope = await resolveScope(userEmail);
+    return readList<PendingAppointmentItem>(`${PENDING_APPTS_PREFIX}${scope}`);
+  },
+
+  async getPendingCounts(userEmail?: string | null): Promise<PendingSyncCounts> {
+    const [scans, appts] = await Promise.all([
+      this.getPendingScans(userEmail),
+      this.getPendingAppointments(userEmail),
+    ]);
+    return {
+      scans: scans.length,
+      appointments: appts.length,
+      total: scans.length + appts.length,
+    };
+  },
+
+  async clearAllForUser(userEmail?: string | null): Promise<void> {
+    const scope = await resolveScope(userEmail);
+    await Promise.all([
+      AsyncStorage.removeItem(`${PENDING_SCANS_PREFIX}${scope}`).catch(() => {}),
+      AsyncStorage.removeItem(`${PENDING_APPTS_PREFIX}${scope}`).catch(() => {}),
+    ]);
+  },
+
+  async syncAllPending(userEmail?: string | null): Promise<SyncRunResult> {
+    if (syncInFlight) return syncInFlight;
+
+    syncInFlight = (async (): Promise<SyncRunResult> => {
+      const scope = await resolveScope(userEmail);
+      const scansKey = `${PENDING_SCANS_PREFIX}${scope}`;
+      const apptsKey = `${PENDING_APPTS_PREFIX}${scope}`;
+
+      const [pendingScans, pendingAppts] = await Promise.all([
+        readList<PendingScanItem>(scansKey),
+        readList<PendingAppointmentItem>(apptsKey),
+      ]);
+
+      let syncedScans = 0;
+      let droppedInvalidScans = 0;
+      let syncedAppointments = 0;
+
+      const remainingScans: PendingScanItem[] = [];
+      for (const scan of pendingScans) {
+        if ((scan.attempts || 0) >= MAX_SYNC_ATTEMPTS) {
+          droppedInvalidScans += 1;
+          continue;
+        }
+        try {
+          let result;
+          try {
+            result = await ScreeningService.submit({
+              patientIdentifier: scan.patientIdentifier,
+              image: { uri: scan.imageUri, type: 'image/jpeg', name: 'foot_scan.jpg' },
+              clinicalData: scan.clinicalData,
+              latitude: scan.latitude,
+              longitude: scan.longitude,
+            });
+          } catch (primaryErr: any) {
+            // If ephemeral camera cache URI was evicted by the OS and we saved a fallback snapshot, retry with it
+            const primaryStatus = primaryErr?.response?.status;
+            if (!primaryStatus && scan.fallbackBase64) {
+              result = await ScreeningService.submit({
+                patientIdentifier: scan.patientIdentifier,
+                image: { uri: scan.fallbackBase64, type: 'image/jpeg', name: 'foot_scan.jpg' },
+                clinicalData: scan.clinicalData,
+                latitude: scan.latitude,
+                longitude: scan.longitude,
+              });
+            } else {
+              throw primaryErr;
+            }
+          }
+          const record: PatientRecord = {
+            id: result.assessmentId,
+            reportNumber: result.reportNumber,
+            patientIdentifier: scan.patientIdentifier,
+            timestamp: result.generatedAt,
+            imageUri: (result as any).originalImage || scan.imageUri,
+            clinicalData: scan.clinicalData,
+            screeningResult: result,
+            triageStatus: result.triageCategory,
+            location: { latitude: scan.latitude ?? null, longitude: scan.longitude ?? null },
+            syncStatus: 'synced',
+          };
+          await OfflineStorage.saveAssessment(record, userEmail || scan.userEmail || null);
+          syncedScans += 1;
+        } catch (err: any) {
+          const status = err?.response?.status;
+          // 400/403/413/422 means server permanently rejected this item — stop retrying forever
+          if (status === 400 || status === 403 || status === 413 || status === 422) {
+            droppedInvalidScans += 1;
+            continue;
+          }
+          // Stop early on 401 so user can sign back in without losing queued items
+          if (status === 401) {
+            remainingScans.push(scan);
+            continue;
+          }
+          const nextAttempts = (scan.attempts || 0) + 1;
+          if (nextAttempts >= MAX_SYNC_ATTEMPTS) {
+            droppedInvalidScans += 1;
+            continue;
+          }
+          remainingScans.push({
+            ...scan,
+            attempts: nextAttempts,
+            lastError: err?.response?.data?.detail || err?.message || 'Network unavailable',
+          });
+        }
+      }
+      await writeList(scansKey, remainingScans);
+
+      const remainingAppts: PendingAppointmentItem[] = [];
+      for (const appt of pendingAppts) {
+        if ((appt.attempts || 0) >= MAX_SYNC_ATTEMPTS) {
+          continue;
+        }
+        try {
+          await apiClient.post('/api/v1/appointments', {
+            reason: appt.reason,
+            preferred_date: appt.preferredDate,
+            notes: appt.notes,
+            patient_identifier: appt.patientIdentifier || undefined,
+            patient_name: appt.patientName || undefined,
+          });
+          syncedAppointments += 1;
+        } catch (err: any) {
+          const status = err?.response?.status;
+          if (status === 400 || status === 403 || status === 422) {
+            continue;
+          }
+          const nextAttempts = (appt.attempts || 0) + 1;
+          if (nextAttempts >= MAX_SYNC_ATTEMPTS) {
+            continue;
+          }
+          remainingAppts.push({
+            ...appt,
+            attempts: nextAttempts,
+            lastError: err?.response?.data?.detail || err?.message || 'Network unavailable',
+          });
+        }
+      }
+      await writeList(apptsKey, remainingAppts);
+
+      return {
+        syncedScans,
+        syncedAppointments,
+        droppedInvalidScans,
+        remaining: {
+          scans: remainingScans.length,
+          appointments: remainingAppts.length,
+          total: remainingScans.length + remainingAppts.length,
+        },
+      };
+    })();
+
+    try {
+      return await syncInFlight;
+    } finally {
+      syncInFlight = null;
+    }
+  },
+};

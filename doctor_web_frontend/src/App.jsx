@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
+import { Menu, AlertCircle } from 'lucide-react'
 import CustomCursor from './components/CustomCursor'
 import LandingPage from './components/LandingPage'
 import Sidebar from './components/Sidebar'
@@ -10,41 +11,33 @@ import AiResultsColumn from './components/AiResultsColumn'
 import ReportModal from './components/ReportModal'
 import ReferralModal from './components/ReferralModal'
 import FhirExportModal from './components/FhirExportModal'
-import ArchitectureHubModal from './components/ArchitectureHubModal'
 import MasterTriageQueue from './components/MasterTriageQueue'
 import PatientCommandCenter from './components/PatientCommandCenter'
 import AnalyticsView from './components/AnalyticsView'
 import WoundRegistryView from './components/WoundRegistryView'
-import CalibrationView from './components/CalibrationView'
-import SinbadTrajectoryCard from './components/SinbadTrajectoryCard'
 import DoctorAuthModal from './components/DoctorAuthModal'
 import ClinicalRAGScribeModal from './components/ClinicalRAGScribeModal'
-import ClinicalRAGWorkspace from './components/ClinicalRAGWorkspace'
-import FederatedLearningModal from './components/FederatedLearningModal'
-import { PATIENT_CASES } from './data/clinicalCases'
-import { SCHEDULE_DAYS, SCHEDULE_CASES_BY_DATE, getCasesForDate, getWoundsForDate } from './data/scheduleData'
-import { generateClinicalWoundDataUrl } from './data/clinicalImages'
+import ClinicalErrorBoundary from './components/ClinicalErrorBoundary'
+import Heal6Logo from './components/Heal6Logo'
 import {
   analyzeWoundWithBackend,
   calculateLocalSinbadScore,
   fetchPatientQueue,
   fetchDoctorAppointments,
+  updateDoctorAppointment,
   verifyPatientReport,
   checkBackendStatus,
-  verifyDoctorSession
+  verifyDoctorSession,
+  getAuthToken,
+  logoutDoctor
 } from './services/api'
 import { triageStream } from './services/websocket'
 import CriticalAlertBanner from './components/CriticalAlertBanner'
 
 export default function App() {
-  // Top-level View Mode: 'landing' | 'workstation'
+  // Top-level View Mode: 'landing' | 'workstation' (null doctor until authenticated)
   const [viewMode, setViewMode] = useState('landing')
-  const [loggedInDoctor, setLoggedInDoctor] = useState({
-    name: 'Dr. Sharma',
-    email: 'dr.sharma@heal6.health',
-    role: 'Endocrinology & DFU Specialist',
-    department: 'Endocrinology & DFU Specialist'
-  })
+  const [loggedInDoctor, setLoggedInDoctor] = useState(null)
 
   // Live Backend status
   const [isLiveBackend, setIsLiveBackend] = useState(false)
@@ -52,123 +45,229 @@ export default function App() {
   // Clinical Schedule Selected Date
   const [selectedDate, setSelectedDate] = useState('ALL')
 
-  // Dynamic Patient Queue from Schedule / Backend
+  // Dynamic Patient Queue & Appointments from Backend
   const [allLiveCases, setAllLiveCases] = useState([])
   const [patientCases, setPatientCases] = useState([])
+  const [doctorAppointments, setDoctorAppointments] = useState([])
 
-  // Navigation active tab in workstation
+  // Navigation active tab & responsive mobile drawer state
   const [activeTab, setActiveTab] = useState('queue')
+  const [mobileNavOpen, setMobileNavOpen] = useState(false)
+  const [intakeError, setIntakeError] = useState('')
+  const [queueNotice, setQueueNotice] = useState(null)
 
-  // Selected Patient Case
-  const [currentCaseIndex, setCurrentCaseIndex] = useState(0)
-  const patient = patientCases[currentCaseIndex] || allLiveCases[0] || null
+  // Selected Patient Case — tracked by immutable patient ID (never numeric index, so live WebSocket re-sorts never swap the open patient!)
+  const [selectedPatientId, setSelectedPatientId] = useState(null)
+  const patient =
+    (selectedPatientId &&
+      (patientCases.find((p) => p.id === selectedPatientId) ||
+        allLiveCases.find((p) => p.id === selectedPatientId))) ||
+    patientCases[0] ||
+    allLiveCases[0] ||
+    null
+  const currentCaseIndex = patient ? Math.max(0, patientCases.findIndex((p) => p.id === patient.id)) : 0
 
-  // Clinical Form Doctor Inputs & Demographics
-  const [intakePatientName, setIntakePatientName] = useState(patient?.name || 'Rajesh Verma')
-  const [intakePatientAge, setIntakePatientAge] = useState(patient?.age || 64)
-  const [intakePatientGender, setIntakePatientGender] = useState(patient?.gender || 'Male')
-  const [intakeDiabetesType, setIntakeDiabetesType] = useState(patient?.diabetesType || 'Type 2 DM (14 yrs)')
-  const [intakeLocationLabel, setIntakeLocationLabel] = useState(patient?.locationLabel || 'Right Plantar Hindfoot Ulcer')
+  // Clinic Intake state — STRICTLY decoupled from Queue / Command Center selection so viewing a patient NEVER leaks their photo or demographics into a new intake!
+  const [intakeLinkedPatientId, setIntakeLinkedPatientId] = useState(null)
+  const [intakePatientName, setIntakePatientName] = useState('')
+  const [intakePatientAge, setIntakePatientAge] = useState('')
+  const [intakePatientGender, setIntakePatientGender] = useState('Male')
+  const [intakeDiabetesType, setIntakeDiabetesType] = useState('Type 2 DM')
+  const [intakeLocationLabel, setIntakeLocationLabel] = useState('')
 
-  const [siteHindfoot, setSiteHindfoot] = useState(patient?.siteScore === 1)
-  const [ischemia, setIschemia] = useState(patient?.ischemiaScore === 1)
-  const [neuropathy, setNeuropathy] = useState(patient?.neuropathyScore === 1)
-  const [depthDeep, setDepthDeep] = useState(patient?.depthScore === 1)
+  const [siteHindfoot, setSiteHindfoot] = useState(false)
+  const [ischemia, setIschemia] = useState(false)
+  const [neuropathy, setNeuropathy] = useState(false)
+  const [depthDeep, setDepthDeep] = useState(false)
 
-  // Image & AI State
+  // Clinic Intake Image & AI State
   const [imageSrc, setImageSrc] = useState(null)
   const [imageFile, setImageFile] = useState(null)
   const [isAnalyzing, setIsAnalyzing] = useState(false)
   const [analysisStep, setAnalysisStep] = useState('')
-  const [hasAnalyzed, setHasAnalyzed] = useState(true)
+  const [hasAnalyzed, setHasAnalyzed] = useState(false)
 
-  // AI Telemetry Outputs
-  const [woundArea, setWoundArea] = useState(patient?.woundAreaCm2 || 2.45)
-  const [arucoScale, setArucoScale] = useState(patient?.arucoCalibration || 42)
-  const [infectionRisk, setInfectionRisk] = useState(patient?.infectionRiskPercent || 78.4)
-  const [convnextConfidence, setConvnextConfidence] = useState(patient?.convnextConfidence || 89.5)
-  const [tissueBreakdown, setTissueBreakdown] = useState(patient?.tissueBreakdown || { granulation: 45, slough: 35, necrotic: 20 })
-  const [healingTime, setHealingTime] = useState(patient?.healingEstimateWeeks || '12 - 16 Weeks')
-  const [triageLabel, setTriageLabel] = useState(patient?.triageLevel || 'URGENT TRIAGE')
-  const [triageColor, setTriageColor] = useState(patient?.triageColor || '#f43f5e')
+  // Clinic Intake AI Telemetry Outputs
+  const [woundArea, setWoundArea] = useState(0)
+  const [arucoScale, setArucoScale] = useState(42)
+  const [infectionRisk, setInfectionRisk] = useState(0)
+  const [convnextConfidence, setConvnextConfidence] = useState(0)
+  const [tissueBreakdown, setTissueBreakdown] = useState({ granulation: 0, slough: 0, necrotic: 0 })
+  const [healingTime, setHealingTime] = useState('Pending Analysis')
+  const [triageLabel, setTriageLabel] = useState('AWAITING SCAN')
+  const [triageColor, setTriageColor] = useState('#64748b')
 
   // Modals
   const [isReportModalOpen, setIsReportModalOpen] = useState(false)
   const [isReferralModalOpen, setIsReferralModalOpen] = useState(false)
   const [isFhirModalOpen, setIsFhirModalOpen] = useState(false)
-  const [isArchitectureModalOpen, setIsArchitectureModalOpen] = useState(false)
   const [isDoctorAuthModalOpen, setIsDoctorAuthModalOpen] = useState(false)
   const [isScribeModalOpen, setIsScribeModalOpen] = useState(false)
-  const [isFederatedModalOpen, setIsFederatedModalOpen] = useState(false)
 
   // Real-Time Streaming & Emergency Alerting State
   const [activeAlert, setActiveAlert] = useState(null)
   const [streamStatus, setStreamStatus] = useState({ isConnected: false, protocol: 'DISCONNECTED', latencyMs: 0 })
 
   const activePatientRef = useRef(null)
+  const allLiveCasesRef = useRef([])
 
-  const syncPatientFields = (selected) => {
-    if (!selected) return
-    setIntakePatientName(selected.name || 'Patient')
-    setIntakePatientAge(selected.age || 55)
-    setIntakePatientGender(selected.gender || 'Male')
-    setIntakeDiabetesType(selected.diabetesType || 'Type 2 DM')
-    setIntakeLocationLabel(selected.locationLabel || 'Plantar Foot Ulcer')
+  useEffect(() => {
+    allLiveCasesRef.current = allLiveCases
+  }, [allLiveCases])
 
-    setSiteHindfoot(selected.siteScore === 1)
-    setIschemia(selected.ischemiaScore === 1)
-    setNeuropathy(selected.neuropathyScore === 1)
-    setDepthDeep(selected.depthScore === 1)
-    setWoundArea(selected.woundAreaCm2 ?? 0)
-    setArucoScale(selected.arucoCalibration || 42)
-    setInfectionRisk(selected.infectionRiskPercent ?? 0)
-    setConvnextConfidence(selected.convnextConfidence || 75)
-    setTissueBreakdown(selected.tissueBreakdown || { granulation: 0, slough: 0, necrotic: 0 })
-    setHealingTime(selected.healingEstimateWeeks || '4 - 8 Weeks')
-    setTriageLabel(selected.triageLevel || 'ASSESSED')
-    setTriageColor(selected.triageColor || '#10b981')
-    setImageSrc(selected.originalImage || null)
+  // Clear Clinic Intake completely for a fresh walk-in or newly opened Intake screen
+  const clearIntakeForm = (prefill = null) => {
+    setIntakeLinkedPatientId(null)
+    setIntakePatientName(prefill?.name || '')
+    setIntakePatientAge(prefill?.age ?? '')
+    setIntakePatientGender(prefill?.gender || 'Male')
+    setIntakeDiabetesType(prefill?.diabetesType || 'Type 2 DM')
+    setIntakeLocationLabel(prefill?.locationLabel || '')
+
+    setSiteHindfoot(false)
+    setIschemia(false)
+    setNeuropathy(false)
+    setDepthDeep(false)
+
+    setImageSrc(null)
     setImageFile(null)
+    setIntakeError('')
+    setHasAnalyzed(false)
+
+    setWoundArea(0)
+    setArucoScale(42)
+    setInfectionRisk(0)
+    setConvnextConfidence(0)
+    setTissueBreakdown({ granulation: 0, slough: 0, necrotic: 0 })
+    setHealingTime('Pending Analysis')
+    setTriageLabel('AWAITING SCAN')
+    setTriageColor('#64748b')
   }
 
-  // Keep activePatientRef updated and auto-sync fields when patient object changes
+  // Link Clinic Intake to an existing patient for a follow-up visit — ALWAYS clears the photo slot so a fresh photo is required!
+  const handleLinkExistingIntakePatient = (existingId) => {
+    if (!existingId) {
+      clearIntakeForm()
+      return
+    }
+    const found =
+      allLiveCases.find((p) => p.id === existingId) ||
+      patientCases.find((p) => p.id === existingId)
+    if (!found) {
+      clearIntakeForm()
+      return
+    }
+    setIntakeLinkedPatientId(found.id)
+    setIntakePatientName(found.name || '')
+    setIntakePatientAge(found.age ?? '')
+    setIntakePatientGender(found.gender || 'Male')
+    setIntakeDiabetesType(found.diabetesType || 'Type 2 DM')
+    setIntakeLocationLabel(found.locationLabel || '')
+    setSiteHindfoot(found.siteScore === 1)
+    setIschemia(found.ischemiaScore === 1)
+    setNeuropathy(found.neuropathyScore === 1)
+    setDepthDeep(found.depthScore === 1)
+    // Explicitly clear prior wound image & analysis so today's fresh foot photograph must be uploaded
+    setImageSrc(null)
+    setImageFile(null)
+    setIntakeError('')
+    setHasAnalyzed(false)
+    setWoundArea(0)
+    setArucoScale(42)
+    setInfectionRisk(0)
+    setConvnextConfidence(0)
+    setTissueBreakdown({ granulation: 0, slough: 0, necrotic: 0 })
+    setHealingTime('Pending Analysis')
+    setTriageLabel('AWAITING SCAN')
+    setTriageColor('#64748b')
+  }
+
+  const handleTabChange = (nextTab) => {
+    if (nextTab === 'assessment' && activeTab !== 'assessment') {
+      clearIntakeForm()
+    }
+    if (nextTab !== 'queue') {
+      setQueueNotice(null)
+    }
+    setActiveTab(nextTab)
+  }
+
+  // Keep activePatientRef updated when selected patient changes (NEVER overwrite Clinic Intake form/photo!)
   useEffect(() => {
     if (patient) {
       activePatientRef.current = patient
-      syncPatientFields(patient)
     }
   }, [patient?.id, patient?.generatedAt])
 
   // ----------------------------------------------------------------
-  // Real-Time Queue Synchronization via WebSocket & Fallback Polling
+  // 1. Restore Authenticated Clinician Session (ZERO patient fetches before login)
   // ----------------------------------------------------------------
   useEffect(() => {
     let isMounted = true
-
-    // Check active cryptographic doctor session from localStorage/sessionStorage
-    const checkActiveDoctorSession = async () => {
-      try {
-        const verifyRes = await verifyDoctorSession()
-        if (isMounted && verifyRes.success && verifyRes.doctor) {
-          setLoggedInDoctor(verifyRes.doctor)
-        }
-      } catch (err) {
-        // Fallback default maintained
+    const restoreSession = async () => {
+      const token = getAuthToken()
+      if (!token) return
+      const verifyRes = await verifyDoctorSession()
+      if (!isMounted) return
+      if (verifyRes.success && verifyRes.doctor) {
+        setLoggedInDoctor(verifyRes.doctor)
+        setViewMode('workstation')
+      } else {
+        logoutDoctor()
+        setLoggedInDoctor(null)
+        setViewMode('landing')
       }
     }
-    checkActiveDoctorSession()
+    restoreSession()
+    return () => {
+      isMounted = false
+    }
+  }, [])
 
-    // 1. Initial snapshot fetch from relational database
+  // Sign out cleanly: erase session JWT, disconnect stream, and purge patient PHI from React memory
+  const handleSignOut = () => {
+    logoutDoctor()
+    triageStream.disconnect()
+    setAllLiveCases([])
+    setPatientCases([])
+    setDoctorAppointments([])
+    setSelectedPatientId(null)
+    setActiveAlert(null)
+    setLoggedInDoctor(null)
+    setViewMode('landing')
+  }
+
+  // ----------------------------------------------------------------
+  // 2. Real-Time Queue Synchronization (ONLY runs while a doctor is authenticated)
+  // ----------------------------------------------------------------
+  useEffect(() => {
+    if (!loggedInDoctor || !getAuthToken()) {
+      triageStream.disconnect()
+      return
+    }
+    let isMounted = true
+
+    // Initial snapshot fetch from relational database
     const syncInitialQueue = async () => {
       try {
         const isOnline = await checkBackendStatus()
         if (isMounted) setIsLiveBackend(isOnline)
 
         if (isOnline) {
-          const queueRes = await fetchPatientQueue()
+          const [queueRes, apptsRes] = await Promise.all([
+            fetchPatientQueue(),
+            fetchDoctorAppointments()
+          ])
           if (isMounted && queueRes.success && Array.isArray(queueRes.data)) {
             setAllLiveCases(queueRes.data)
             setPatientCases(queueRes.data)
+            if (queueRes.data.length > 0) {
+              setSelectedPatientId((prev) => prev || queueRes.data[0].id)
+            }
+          }
+          const apptList = Array.isArray(apptsRes) ? apptsRes : (apptsRes?.success && Array.isArray(apptsRes.data) ? apptsRes.data : [])
+          if (isMounted && apptList.length > 0) {
+            setDoctorAppointments(apptList)
           }
         }
       } catch (err) {
@@ -177,7 +276,7 @@ export default function App() {
     }
     syncInitialQueue()
 
-    // 2. Initialize Real-Time WebSocket Connection
+    // Initialize Authenticated Real-Time WebSocket Connection
     triageStream.connect()
 
     const unsubStatus = triageStream.on('status', (status) => {
@@ -187,28 +286,39 @@ export default function App() {
       }
     })
 
-    // Sub-50ms Patient Intake Push Event
+    // Sub-50ms Patient Intake Push Event (never dump raw patient PHI to browser console)
     const unsubIntake = triageStream.on('intake', (newPatient) => {
-      console.log('⚡ [STREAM EVENT] New patient intake received via WebSocket:', newPatient)
       if (!isMounted) return
 
+      const isNewPatient =
+        typeof newPatient.isNewPatient === 'boolean'
+          ? newPatient.isNewPatient
+          : !allLiveCasesRef.current.some((p) => p.id === newPatient.id)
+      const sinbadScore = newPatient.calculatedSinbad ?? (newPatient.sinbadBreakdown?.totalScore ?? 0)
+      const triageRaw = String(newPatient.triageLevel || newPatient.triageCategory || '').toUpperCase()
       const isCritical = Boolean(
-        (newPatient.calculatedSinbad || 0) >= 4 ||
-        (newPatient.sinbadScore || 0) >= 4 ||
-        newPatient.triageCategory === 'URGENT_ATTENTION'
+        sinbadScore >= 4 ||
+        triageRaw.includes('CRITICAL') ||
+        triageRaw.includes('EMERGENCY') ||
+        triageRaw.includes('SURGICAL')
       )
 
-      // 1. Immediately pop up notification alert banner
+      // 1. Queue/show notification alert popup (rendered once inside logged-in workstation)
       setActiveAlert({
+        id: `${newPatient.id}-${Date.now()}`,
         patientId: newPatient.id,
         patientName: newPatient.name,
         age: newPatient.age,
-        sinbadScore: newPatient.calculatedSinbad ?? (newPatient.sinbadBreakdown?.totalScore ?? 0),
+        sinbadScore,
+        infectionRiskPercent: newPatient.infectionRiskPercent ?? null,
         triageLevel: newPatient.triageLevel || (isCritical ? 'CRITICAL SURGICAL EMERGENCY' : 'NEW SCREENING REPORT'),
         woundAreaCm2: newPatient.woundAreaCm2 ?? 0,
         locationLabel: newPatient.locationLabel,
         reportNumber: newPatient.reportNumber || newPatient.id,
         isCritical,
+        isNewPatient,
+        eventKind: 'intake',
+        receivedAt: new Date().toISOString(),
         patientData: newPatient
       })
 
@@ -222,45 +332,131 @@ export default function App() {
       }
       setAllLiveCases(updateList)
       setPatientCases(updateList)
-
-      // 3. Live on-the-spot sync: if doctor is currently viewing this case, sync immediately!
-      if (activePatientRef.current?.id === newPatient.id || !activePatientRef.current) {
-        syncPatientFields(newPatient)
-      }
     })
 
-    // Emergency Critical Alert (SINBAD >= 4)
+    // Emergency Critical Alert (SINBAD >= 4) — merge to preserve isNewPatient & full patientData
     const unsubCritical = triageStream.on('critical', (alertData) => {
       console.warn('🚨 [STREAM CRITICAL ALERT]', alertData)
-      if (isMounted) {
-        setActiveAlert(alertData)
-      }
+      if (!isMounted) return
+      setActiveAlert((prev) => {
+        if (prev && prev.patientId === alertData.patientId) {
+          return { ...prev, ...alertData, isCritical: true }
+        }
+        const isNewPatient = !allLiveCasesRef.current.some((p) => p.id === alertData.patientId)
+        return {
+          ...alertData,
+          id: `${alertData.patientId}-${Date.now()}`,
+          isCritical: true,
+          isNewPatient,
+          eventKind: 'critical',
+          receivedAt: new Date().toISOString()
+        }
+      })
     })
 
-    // Patient Verified Event
-    const unsubVerified = triageStream.on('verified', ({ patientId }) => {
+    // Patient Verified Event — update both allLiveCases & patientCases with full verified metadata
+    const unsubVerified = triageStream.on('verified', ({ patientId, verification }) => {
       if (!isMounted) return
-      setPatientCases((prev) =>
-        prev.map((p) => (p.id === patientId ? { ...p, verifiedByDoctor: true } : p))
-      )
-    })
-
-    // Patient Reverify Request Event
-    const unsubReverify = triageStream.on('reverify', ({ patientId, patientNotes }) => {
-      if (!isMounted) return
-      setPatientCases((prev) =>
+      const applyVerified = (prev) =>
         prev.map((p) =>
           p.id === patientId
             ? {
-              ...p,
-              reverificationRequested: true,
-              patientNotes,
-              triageLevel: 'MANUAL RE-VERIFY REQUESTED',
-              triageColor: '#e11d48'
-            }
+                ...p,
+                verifiedByDoctor: true,
+                verifiedStatus: 'Physician Verified',
+                reverificationRequested: false,
+                calculatedSinbad: verification?.finalScore ?? p.calculatedSinbad,
+                sinbadScore: verification?.finalScore ?? p.sinbadScore,
+                triageLevel: verification?.triageLevel || p.triageLevel,
+                triageColor: verification?.triageColor || p.triageColor,
+                doctorVerificationNotes: verification?.doctorNotes ?? p.doctorVerificationNotes,
+                prescriptions: verification?.prescriptions ?? p.prescriptions,
+                precautions: verification?.precautions ?? p.precautions,
+                followUpDate: verification?.followUpDate ?? p.followUpDate,
+                reviewStatus: verification?.reviewStatus ?? p.reviewStatus
+              }
             : p
         )
+      setAllLiveCases(applyVerified)
+      setPatientCases(applyVerified)
+    })
+
+    // Patient Reverify Request Event — update both lists, reset verifiedByDoctor, and pop up notification
+    const unsubReverify = triageStream.on('reverify', ({ patientId, patientNotes }) => {
+      if (!isMounted) return
+      const existing = allLiveCasesRef.current.find((p) => p.id === patientId)
+      const applyReverify = (prev) =>
+        prev.map((p) =>
+          p.id === patientId
+            ? {
+                ...p,
+                verifiedByDoctor: false,
+                verifiedStatus: 'Pending Review',
+                reverificationRequested: true,
+                patientNotes,
+                triageLevel: 'MANUAL RE-VERIFY REQUESTED',
+                triageColor: '#e11d48'
+              }
+            : p
+        )
+      setAllLiveCases(applyReverify)
+      setPatientCases(applyReverify)
+      setActiveAlert({
+        id: `reverify-${patientId}-${Date.now()}`,
+        patientId,
+        patientName: existing?.name || `Patient ${patientId}`,
+        age: existing?.age,
+        sinbadScore: existing?.calculatedSinbad ?? 0,
+        infectionRiskPercent: existing?.infectionRiskPercent ?? null,
+        triageLevel: 'MANUAL RE-VERIFY REQUESTED',
+        woundAreaCm2: existing?.woundAreaCm2 ?? 0,
+        locationLabel: existing?.locationLabel,
+        reportNumber: existing?.reportNumber || patientId,
+        patientNotes,
+        isCritical: (existing?.calculatedSinbad ?? 0) >= 4,
+        isNewPatient: false,
+        eventKind: 'reverify',
+        receivedAt: new Date().toISOString(),
+        patientData: existing || null
+      })
+    })
+
+    // Patient Priority / Consultation Request Event — live prepend to appointments + chime popup!
+    const unsubAppointment = triageStream.on('appointment', (appt) => {
+      if (!isMounted || !appt) return
+      setDoctorAppointments((prev) => [appt, ...prev.filter((a) => a.id !== appt.id)])
+
+      const existing = allLiveCasesRef.current.find(
+        (p) =>
+          (appt.patientId && String(p.id).toLowerCase() === String(appt.patientId).toLowerCase()) ||
+          (appt.name && String(p.name || '').trim().toLowerCase() === String(appt.name).trim().toLowerCase())
       )
+      const isPriority = Boolean(appt.isPriority)
+      const noteBits = [
+        appt.reason || 'Clinical Consultation',
+        appt.preferredDate ? `Preferred: ${appt.preferredDate}${appt.preferredTime ? ' ' + appt.preferredTime : ''}` : null,
+        appt.notes ? appt.notes : null
+      ].filter(Boolean)
+
+      setActiveAlert({
+        id: `appt-${appt.id}-${Date.now()}`,
+        patientId: existing?.id || appt.patientId || `PT-${appt.userId || appt.id}`,
+        patientName: existing?.name || appt.name || 'Patient',
+        age: existing?.age || appt.age,
+        sinbadScore: existing?.calculatedSinbad ?? 0,
+        infectionRiskPercent: existing?.infectionRiskPercent ?? null,
+        triageLevel: isPriority ? 'PRIORITY CONSULTATION REQUEST' : 'CONSULTATION REQUEST',
+        woundAreaCm2: existing?.woundAreaCm2 ?? 0,
+        locationLabel: existing?.locationLabel || 'Clinic Consultation',
+        reportNumber: existing?.reportNumber || appt.patientId || `APPT-${appt.id}`,
+        patientNotes: noteBits.join(' • '),
+        isCritical: isPriority && (existing?.calculatedSinbad ?? 0) >= 4,
+        isPriority,
+        isNewPatient: !existing,
+        eventKind: 'appointment',
+        receivedAt: appt.createdAt || new Date().toISOString(),
+        patientData: existing || null
+      })
     })
 
     // 3. Fallback Heartbeat (every 15s, only active if WebSocket stream drops)
@@ -284,11 +480,13 @@ export default function App() {
       unsubCritical()
       unsubVerified()
       unsubReverify()
+      unsubAppointment()
       clearInterval(fallbackInterval)
+      triageStream.disconnect()
     }
-  }, [])
+  }, [loggedInDoctor?.email])
 
-  // Clinical Schedule Date Selector Handler
+  // Clinical Schedule Date Selector Handler (strictly live backend cases)
   const handleSelectDate = (dateKey) => {
     setSelectedDate(dateKey)
     let selectedCases = []
@@ -300,61 +498,108 @@ export default function App() {
         selectedCases = matching.length > 0 ? matching : allLiveCases
       }
       setPatientCases(selectedCases)
-    } else {
-      selectedCases = getCasesForDate(dateKey)
-      setPatientCases(selectedCases)
     }
 
     if (selectedCases && selectedCases.length > 0) {
-      setCurrentCaseIndex(0)
-      syncPatientFields(selectedCases[0])
+      setSelectedPatientId(selectedCases[0].id)
     }
   }
 
-  // Sync state when switching cases
+  // Select case for Command Center (never mutates Clinic Intake)
   const handleSelectCase = (index) => {
-    const selected = patientCases[index] || allLiveCases[index] || PATIENT_CASES[0]
-    setCurrentCaseIndex(index)
-    syncPatientFields(selected)
+    const selected = patientCases[index] || allLiveCases[index] || null
+    if (selected?.id) {
+      setSelectedPatientId(selected.id)
+    }
   }
 
-  // Calculate dynamic SINBAD score (Total 0 to 6 points)
+  // Guarded patient chart opener: NEVER opens Command Center with a different patient if ID has no scan yet
+  const openPatientChartById = (targetId, fallbackPatientObj = null) => {
+    const norm = String(targetId || '').trim().toLowerCase()
+    const match =
+      (fallbackPatientObj?.id &&
+        (patientCases.find((p) => String(p.id || '').trim().toLowerCase() === String(fallbackPatientObj.id).trim().toLowerCase()) ||
+          allLiveCases.find((p) => String(p.id || '').trim().toLowerCase() === String(fallbackPatientObj.id).trim().toLowerCase()))) ||
+      (norm &&
+        (patientCases.find((p) => String(p.id || '').trim().toLowerCase() === norm) ||
+          allLiveCases.find((p) => String(p.id || '').trim().toLowerCase() === norm))) ||
+      null
+
+    if (match) {
+      setQueueNotice(null)
+      setSelectedPatientId(match.id)
+      setActiveTab('command_center')
+      return true
+    }
+
+    // No screening scan on file yet (e.g., patient booked a clinic consultation before uploading a foot photo)
+    const aptMatch = doctorAppointments.find(
+      (a) => String(a.patientId || a.patient_identifier || '').trim().toLowerCase() === norm
+    )
+    const displayName = fallbackPatientObj?.name || aptMatch?.name || aptMatch?.patient_name || 'this patient'
+    const displayId = targetId || aptMatch?.patientId || ''
+    setQueueNotice({
+      message: `No wound screening scan is on file yet for ${displayName}${displayId ? ` (${displayId})` : ''}. Start a Clinic Intake scan to create their wound chart.`,
+      prefill: {
+        name: aptMatch?.name || fallbackPatientObj?.name || '',
+        age: aptMatch?.age || fallbackPatientObj?.age || '',
+        gender: aptMatch?.gender || fallbackPatientObj?.gender || 'Male',
+        diabetesType: aptMatch?.diabetesType || fallbackPatientObj?.diabetesType || 'Type 2 DM'
+      }
+    })
+    setActiveTab('queue')
+    return false
+  }
+
+  // Calculate dynamic SINBAD score (Total 0 to 6 points) — unified >=60% bacterial cutoff
   const calculatedSinbadScore =
     (siteHindfoot ? 1 : 0) +
     (ischemia ? 1 : 0) +
     (neuropathy ? 1 : 0) +
     (depthDeep ? 1 : 0) +
-    (infectionRisk > 50 ? 1 : 0) +
+    (infectionRisk >= 60 ? 1 : 0) +
     (woundArea >= 1.0 ? 1 : 0)
 
-  // Trigger AI analysis with live backend call and multi-step telemetry
+  // Trigger AI analysis with live backend call (REQUIRES a freshly uploaded or captured photograph on Clinic Intake)
   const handleRunAnalysis = async () => {
+    setIntakeError('')
+    let fileToUpload = imageFile
+    if (!fileToUpload && imageSrc && imageSrc.startsWith('data:image/')) {
+      try {
+        const res = await fetch(imageSrc)
+        if (res.ok) {
+          const blob = await res.blob()
+          if (blob.size > 0) {
+            fileToUpload = new File([blob], 'clinical_assessment_scan.jpg', { type: blob.type || 'image/jpeg' })
+          }
+        }
+      } catch {
+        fileToUpload = null
+      }
+    }
+
+    if (!fileToUpload) {
+      setIntakeError('Please upload or capture a fresh clinical foot photograph before running AI analysis.')
+      return
+    }
+
     setIsAnalyzing(true)
-    setAnalysisStep('1/4: ArUco Metric Homography (0.1 mm calibration)...')
+    setAnalysisStep('1/4: Checking image quality & 25mm ArUco calibration marker...')
 
     setTimeout(() => {
       setAnalysisStep('2/4: ConvNeXt Gatekeeper (Abnormality Triage)...')
     }, 400)
 
     setTimeout(() => {
-      setAnalysisStep('3/4: Industrial AI Brain (UNet++ 4-Class Pixel Triage)...')
+      setAnalysisStep('3/4: UNet++ 4-Class Wound Margin & Tissue Segmentation...')
     }, 800)
 
     setTimeout(() => {
-      setAnalysisStep('4/4: Computing Composite SINBAD Index & Triage Risk...')
+      setAnalysisStep('4/4: Computing Composite SINBAD Index & Syncing Queue...')
     }, 1200)
 
     try {
-      let fileToUpload = imageFile
-      // If no file was directly dropped, generate a high-res clinical sample JPEG blob
-      if (!fileToUpload) {
-        const sampleUrl = imageSrc || generateClinicalWoundDataUrl(siteHindfoot ? 'hindfoot' : 'forefoot')
-        if (sampleUrl && sampleUrl.startsWith('data:')) {
-          const res = await fetch(sampleUrl)
-          const blob = await res.blob()
-          fileToUpload = new File([blob], 'clinical_assessment_scan.jpg', { type: 'image/jpeg' })
-        }
-      }
+      const resolvedIntakeName = (intakePatientName || '').trim()
 
       const backendResult = await analyzeWoundWithBackend({
         imageFile: fileToUpload,
@@ -362,46 +607,57 @@ export default function App() {
         hasIschemia: ischemia,
         hasNeuropathy: neuropathy,
         isDeep: depthDeep,
-        patientName: intakePatientName || patient?.name || 'Rajesh Verma',
-        patientAge: String(intakePatientAge || patient?.age || 64),
-        patientGender: intakePatientGender || patient?.gender || 'Male',
-        diabetesType: intakeDiabetesType || patient?.diabetesType || 'Type 2 DM (14 yrs)',
-        patientId: patient?.id,
-        locationLabel: intakeLocationLabel || patient?.locationLabel || 'Right Plantar Hindfoot Ulcer'
+        patientName: resolvedIntakeName || 'Walk-In Patient',
+        patientAge: String(intakePatientAge || ''),
+        patientGender: intakePatientGender || 'Male',
+        diabetesType: intakeDiabetesType || 'Type 2 DM',
+        patientId: intakeLinkedPatientId || null,
+        locationLabel: intakeLocationLabel || 'Plantar Foot'
       })
 
-      if (backendResult.success && backendResult.data) {
-        const d = backendResult.data
-        if (d.ai_diagnostics?.calculated_area_cm2 !== undefined) {
-          setWoundArea(d.ai_diagnostics.calculated_area_cm2)
-        }
-        if (d.ai_diagnostics?.pixels_per_cm) {
-          setArucoScale(d.ai_diagnostics.pixels_per_cm)
-        }
-        if (d.ai_diagnostics?.convnext_confidence) {
-          setConvnextConfidence(d.ai_diagnostics.convnext_confidence)
-          setInfectionRisk(d.ai_diagnostics.infection_risk_percent)
-        }
-        if (d.ai_diagnostics?.tissue_breakdown) {
-          setTissueBreakdown(d.ai_diagnostics.tissue_breakdown)
-        }
-        if (d.triage_label) setTriageLabel(d.triage_label)
-        if (d.triage_color) setTriageColor(d.triage_color)
-        if (d.healing_time) setHealingTime(d.healing_time)
+      if (!backendResult.success || !backendResult.data) {
+        setIntakeError(backendResult.error || 'AI wound analysis failed. Please verify the image and try again.')
+        return
+      }
 
-        // Immediately refresh live queue
-        const q = await fetchPatientQueue()
-        if (q.success && q.data) {
-          setPatientCases(q.data)
-          setCurrentCaseIndex(0) // Select newly created case at top
+      const d = backendResult.data
+      if (d.ai_diagnostics?.calculated_area_cm2 !== undefined) {
+        setWoundArea(d.ai_diagnostics.calculated_area_cm2)
+      }
+      if (d.ai_diagnostics?.pixels_per_cm) {
+        setArucoScale(d.ai_diagnostics.pixels_per_cm)
+      }
+      if (d.ai_diagnostics?.convnext_confidence !== undefined) {
+        setConvnextConfidence(d.ai_diagnostics.convnext_confidence)
+        setInfectionRisk(d.ai_diagnostics.infection_risk_percent ?? 0)
+      }
+      if (d.ai_diagnostics?.tissue_breakdown) {
+        setTissueBreakdown(d.ai_diagnostics.tissue_breakdown)
+      }
+      if (d.triage_label) setTriageLabel(d.triage_label)
+      if (d.triage_color) setTriageColor(d.triage_color)
+      if (d.healing_time) setHealingTime(d.healing_time)
+      setHasAnalyzed(true)
+
+      const targetPatientId = d.patient_id || d.patient_record?.id || intakeLinkedPatientId || null
+      const q = await fetchPatientQueue()
+      if (q.success && q.data) {
+        setAllLiveCases(q.data)
+        setPatientCases(q.data)
+        const updatedTarget =
+          (targetPatientId && q.data.find((p) => p.id === targetPatientId)) ||
+          d.patient_record ||
+          q.data[0]
+        if (updatedTarget?.id) {
+          setSelectedPatientId(updatedTarget.id)
+          setIntakeLinkedPatientId(updatedTarget.id)
         }
       }
     } catch (err) {
-      console.warn('[Heal6] Analysis completed in offline telemetry mode:', err)
+      setIntakeError(err?.message || 'Unable to reach clinical analysis backend.')
     } finally {
       setIsAnalyzing(false)
       setAnalysisStep('')
-      setHasAnalyzed(true)
     }
   }
 
@@ -410,48 +666,51 @@ export default function App() {
   }
 
   const handleVerifyPatient = async (patientId, payload) => {
+    // Let errors propagate to PatientCommandCenter so failed sign-offs NEVER fake success
     await verifyPatientReport(patientId, payload)
     const q = await fetchPatientQueue()
     if (q.success && q.data) {
+      setAllLiveCases(q.data)
       setPatientCases(q.data)
-      const updatedIdx = q.data.findIndex(p => p.id === patientId)
-      if (updatedIdx !== -1) {
-        setCurrentCaseIndex(updatedIdx)
-      }
-    } else {
-      setPatientCases(prev => prev.map(p => p.id === patientId ? {
-        ...p,
-        doctorVerificationNotes: payload.doctorNotes,
-        reviewStatus: payload.reviewStatus,
-        prescriptions: payload.prescriptions,
-        precautions: payload.precautions,
-        followUpDate: payload.followUpDate,
-        verifiedStatus: 'Physician Verified'
-      } : p))
+      setSelectedPatientId(patientId)
     }
   }
+
+  const handleUpdateAppointmentStatus = async (appointmentId, nextStatus) => {
+    await updateDoctorAppointment(appointmentId, { status: nextStatus })
+    const appts = await fetchDoctorAppointments()
+    if (appts.success && Array.isArray(appts.data)) {
+      setDoctorAppointments(appts.data)
+    } else {
+      setDoctorAppointments((prev) =>
+        prev.map((a) => (a.id === appointmentId ? { ...a, status: nextStatus } : a))
+      )
+    }
+  }
+
+  const modalSinbadScore = activeTab === 'assessment' && hasAnalyzed ? calculatedSinbadScore : (patient?.calculatedSinbad ?? 0)
+  const modalWoundArea = activeTab === 'assessment' && hasAnalyzed ? woundArea : Number(patient?.woundAreaCm2 ?? 0)
+  const modalInfectionRisk = activeTab === 'assessment' && hasAnalyzed ? infectionRisk : Number(patient?.infectionRiskPercent ?? 0)
+  const modalTriageLabel = activeTab === 'assessment' && hasAnalyzed ? triageLabel : (patient?.triageLevel || 'ASSESSED')
+  const modalHealingTime = activeTab === 'assessment' && hasAnalyzed ? healingTime : (patient?.healingEstimateWeeks || 'Pending Assessment')
 
   return (
     <>
       {/* Smooth Fluid Medical Custom Cursor */}
       <CustomCursor />
 
-      {/* Real-Time Patient Intake & Critical Emergency Alert Banner */}
-      <CriticalAlertBanner
-        alert={activeAlert}
-        onReview={(patientId, patientData) => {
-          const target = patientData || patientCases.find((p) => p.id === patientId) || allLiveCases.find((p) => p.id === patientId)
-          if (target) {
-            syncPatientFields(target)
-            const idx = patientCases.findIndex((p) => p.id === target.id)
-            if (idx !== -1) setCurrentCaseIndex(idx)
-          }
-          setViewMode('workstation')
-          setActiveTab('command_center')
-          setActiveAlert(null)
-        }}
-        onDismiss={() => setActiveAlert(null)}
-      />
+      {/* Real-Time Patient Intake & Priority Notification Popup — ONLY inside logged-in doctor portal */}
+      {viewMode === 'workstation' && (
+        <CriticalAlertBanner
+          alert={activeAlert}
+          onReview={(patientId, patientData) => {
+            setViewMode('workstation')
+            openPatientChartById(patientId, patientData)
+            setActiveAlert(null)
+          }}
+          onDismiss={() => setActiveAlert(null)}
+        />
+      )}
 
       <AnimatePresence mode="wait">
         {viewMode === 'landing' ? (
@@ -486,80 +745,108 @@ export default function App() {
               <div className="absolute bottom-0 left-1/2 -translate-x-1/2 w-[900px] h-[500px] bg-slate-200/20 dark:bg-[#aceba7]/[0.03] rounded-full blur-[160px]" />
             </div>
 
-            {/* 1. Left-Hand Clinical Sidebar */}
+            {/* 1. Left-Hand Clinical Sidebar (responsive mobile drawer on < md) */}
             <Sidebar
               activeTab={activeTab}
-              setActiveTab={setActiveTab}
+              setActiveTab={handleTabChange}
               currentCaseIndex={currentCaseIndex}
               onSelectCase={handleSelectCase}
               cases={patientCases}
               loggedInDoctor={loggedInDoctor}
               isAnalyzing={isAnalyzing}
-              onExitToLanding={() => setViewMode('landing')}
-              onOpenArchitectureModal={() => setIsArchitectureModalOpen(true)}
+              onExitToLanding={handleSignOut}
+              mobileOpen={mobileNavOpen}
+              onCloseMobile={() => setMobileNavOpen(false)}
             />
 
             {/* 2. Main Workstation Area */}
             <div className="flex-1 flex flex-col min-w-0 overflow-y-auto overflow-x-hidden z-10">
-              {/* Sticky Header */}
-              <Header
-                patient={patient}
-                loggedInDoctor={loggedInDoctor}
-                onOpenAuthModal={() => setIsDoctorAuthModalOpen(true)}
-                onReset={handleReset}
-                onOpenReportModal={() => setIsReportModalOpen(true)}
-                onOpenReferralModal={() => setIsReferralModalOpen(true)}
-                onOpenArchitectureModal={() => setIsArchitectureModalOpen(true)}
-                onOpenFhirModal={() => setIsFhirModalOpen(true)}
-                onOpenScribeModal={() => setIsScribeModalOpen(true)}
-                onOpenFederatedModal={() => setIsFederatedModalOpen(true)}
-                isAnalyzing={isAnalyzing}
-                isLiveBackend={isLiveBackend}
-                streamStatus={streamStatus}
-              />
+              {/* Compact Mobile Top Bar (< md) */}
+              <div className="md:hidden sticky top-0 z-30 flex items-center justify-between px-4 py-3 bg-white/95 dark:bg-[#0d1310]/95 backdrop-blur-md border-b border-[#12464e]/10 dark:border-[#223229]">
+                <button
+                  onClick={() => setMobileNavOpen(true)}
+                  className="p-2 rounded-xl bg-[#12464e]/10 dark:bg-[#15221b] text-[#12464e] dark:text-[#aceba7] cursor-pointer"
+                  aria-label="Open Clinical Navigation"
+                >
+                  <Menu className="w-5 h-5" />
+                </button>
+                <Heal6Logo size="small" />
+                <span className="text-[10px] font-mono font-bold px-2 py-1 rounded-full bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300">
+                  {patientCases.length} cases
+                </span>
+              </div>
 
-              {/* View Switcher based on Active Tab */}
+              {/* Sticky Patient Header — shown only inside Patient Command Center */}
+              {activeTab === 'command_center' && patient && (
+                <Header
+                  patient={patient}
+                  loggedInDoctor={loggedInDoctor}
+                  onOpenAuthModal={() => setIsDoctorAuthModalOpen(true)}
+                  onReset={handleReset}
+                  onOpenReportModal={() => setIsReportModalOpen(true)}
+                  onOpenReferralModal={() => setIsReferralModalOpen(true)}
+                  onOpenFhirModal={() => setIsFhirModalOpen(true)}
+                  onOpenScribeModal={() => setIsScribeModalOpen(true)}
+                  isAnalyzing={isAnalyzing}
+                  isLiveBackend={isLiveBackend}
+                  streamStatus={streamStatus}
+                />
+              )}
+
+              {/* View Switcher wrapped in ClinicalErrorBoundary so render bugs never white-screen */}
               <main className="flex-1 min-w-0">
+                <ClinicalErrorBoundary onReset={() => setActiveTab('queue')}>
                 {/* Screen 1: The Master Triage Queue */}
                 {activeTab === 'queue' && (
-                  <MasterTriageQueue
-                    cases={patientCases}
-                    selectedDate={selectedDate}
-                    onSelectDate={handleSelectDate}
-                    streamStatus={streamStatus}
-                    onSelectPatient={(id) => {
-                      const idx = patientCases.findIndex((p) => p.id === id)
-                      if (idx !== -1) {
-                        handleSelectCase(idx)
-                      } else {
-                        const allWounds = Object.values(SCHEDULE_CASES_BY_DATE).flat()
-                        const found = allWounds.find(p => p.id === id)
-                        if (found) {
-                          setPatientCases(prev => [found, ...prev.filter(p => p.id !== id)])
-                          setCurrentCaseIndex(0)
-                        }
-                      }
-                      setActiveTab('command_center')
-                    }}
-                    onNewAssessment={() => setActiveTab('assessment')}
-                    onOpenArchitectureModal={() => setIsArchitectureModalOpen(true)}
-                  />
-                )}
-
-                {/* First-Class Clinical RAG Copilot Workspace */}
-                {activeTab === 'rag_workspace' && (
-                  <ClinicalRAGWorkspace
-                    cases={patientCases.length > 0 ? patientCases : allLiveCases}
-                    activePatientIndex={currentCaseIndex}
-                    onSelectPatient={handleSelectCase}
-                    isLiveBackend={isLiveBackend}
-                  />
+                  <>
+                    {queueNotice && (
+                      <div className="mx-4 sm:mx-6 mt-4 p-3.5 rounded-2xl bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-xs font-semibold flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <AlertCircle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                          <span>{queueNotice.message}</span>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const pre = queueNotice.prefill
+                              setQueueNotice(null)
+                              clearIntakeForm(pre)
+                              setActiveTab('assessment')
+                            }}
+                            className="px-3 py-1.5 rounded-xl bg-[#12464e] text-white text-[11px] font-bold hover:opacity-90 cursor-pointer"
+                          >
+                            Start Clinic Intake
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setQueueNotice(null)}
+                            className="px-2.5 py-1.5 rounded-xl bg-amber-200/70 dark:bg-amber-900/50 text-amber-900 dark:text-amber-200 text-[11px] font-bold cursor-pointer"
+                          >
+                            Dismiss
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    <MasterTriageQueue
+                      cases={patientCases}
+                      appointments={doctorAppointments}
+                      loggedInDoctor={loggedInDoctor}
+                      selectedDate={selectedDate}
+                      onSelectDate={handleSelectDate}
+                      streamStatus={streamStatus}
+                      onSelectPatient={(id) => openPatientChartById(id)}
+                      onNewAssessment={() => handleTabChange('assessment')}
+                      onUpdateAppointmentStatus={handleUpdateAppointmentStatus}
+                    />
+                  </>
                 )}
 
                 {/* Screen 2, 3, 4: The Patient Command Center */}
                 {activeTab === 'command_center' && (
                   <PatientCommandCenter
                     patient={patient}
+                    loggedInDoctor={loggedInDoctor}
                     onOpenReportModal={() => setIsReportModalOpen(true)}
                     onOpenReferralModal={() => setIsReferralModalOpen(true)}
                     onOpenFhirModal={() => setIsFhirModalOpen(true)}
@@ -574,51 +861,47 @@ export default function App() {
                 {activeTab === 'registry' && (
                   <WoundRegistryView
                     cases={patientCases}
-                    selectedDate={selectedDate}
-                    onSelectDate={handleSelectDate}
-                    onSelectPatientWound={(mrn) => {
-                      const idx = patientCases.findIndex((p) => p.id === mrn)
-                      if (idx !== -1) {
-                        handleSelectCase(idx)
-                      } else {
-                        const allWounds = Object.values(SCHEDULE_CASES_BY_DATE).flat()
-                        const found = allWounds.find(p => p.id === mrn)
-                        if (found) {
-                          setPatientCases(prev => [found, ...prev.filter(p => p.id !== mrn)])
-                          setCurrentCaseIndex(0)
-                        } else {
-                          handleSelectCase(0)
-                        }
-                      }
-                      setActiveTab('command_center')
-                    }}
-                    onNewAssessment={() => setActiveTab('assessment')}
+                    onSelectPatientWound={(mrn) => openPatientChartById(mrn)}
                   />
                 )}
-
-                {activeTab === 'calibration' && <CalibrationView streamStatus={streamStatus} arucoScale={arucoScale} />}
 
                 {activeTab === 'assessment' && (
                   <motion.div
                     initial={{ opacity: 0, y: 15 }}
                     animate={{ opacity: 1, y: 0 }}
                     transition={{ duration: 0.4 }}
-                    className="p-6 max-w-7xl mx-auto w-full"
+                    className="p-4 sm:p-6 max-w-7xl mx-auto w-full"
                   >
+                    {intakeError && (
+                      <div className="mb-4 p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs font-bold flex items-center gap-2">
+                        <AlertCircle className="w-4 h-4 shrink-0" />
+                        <span>{intakeError}</span>
+                      </div>
+                    )}
                     {/* 2-Row Layout: Top (Image Intake Left + Physician Parameters Right) & Bottom (Full-Width AI Telemetry) */}
                     <div className="flex flex-col gap-6 w-full">
                       {/* Top Row: Clinical Image Intake (Left) & Physician Clinical Parameters (Right) */}
                       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-stretch w-full">
                         <ImageUploaderCard
                           imageSrc={imageSrc}
-                          setImageSrc={setImageSrc}
-                          onImageFileSelect={(file) => setImageFile(file)}
+                          setImageSrc={(val) => {
+                            setImageSrc(val)
+                            setIntakeError('')
+                          }}
+                          onImageFileSelect={(file) => {
+                            setImageFile(file)
+                            setIntakeError('')
+                          }}
                           isAnalyzing={isAnalyzing}
                           arucoScale={arucoScale}
                           woundArea={woundArea}
                         />
 
                         <ClinicalFormCard
+                          existingPatients={allLiveCases}
+                          linkedPatientId={intakeLinkedPatientId}
+                          onSelectExistingPatient={handleLinkExistingIntakePatient}
+                          onClearIntake={() => clearIntakeForm()}
                           patientName={intakePatientName}
                           setPatientName={setIntakePatientName}
                           patientAge={intakePatientAge}
@@ -656,6 +939,10 @@ export default function App() {
                           healingTime={healingTime}
                           triageLabel={triageLabel}
                           triageColor={triageColor}
+                          siteHindfoot={siteHindfoot}
+                          ischemia={ischemia}
+                          neuropathy={neuropathy}
+                          depthDeep={depthDeep}
                           isAnalyzing={isAnalyzing}
                           hasAnalyzed={hasAnalyzed}
                           onGenerateReport={() => setIsReportModalOpen(true)}
@@ -665,6 +952,7 @@ export default function App() {
                     </div>
                   </motion.div>
                 )}
+                </ClinicalErrorBoundary>
               </main>
             </div>
 
@@ -673,23 +961,25 @@ export default function App() {
               isOpen={isReportModalOpen}
               onClose={() => setIsReportModalOpen(false)}
               patient={patient}
-              sinbadScore={calculatedSinbadScore}
-              woundArea={woundArea}
-              infectionRisk={infectionRisk}
-              triageLabel={triageLabel}
-              healingTime={healingTime}
+              loggedInDoctor={loggedInDoctor}
+              sinbadScore={modalSinbadScore}
+              woundArea={modalWoundArea}
+              infectionRisk={modalInfectionRisk}
+              triageLabel={modalTriageLabel}
+              healingTime={modalHealingTime}
             />
 
             <ReferralModal
               isOpen={isReferralModalOpen}
               onClose={() => setIsReferralModalOpen(false)}
               patient={patient}
-              sinbadScore={calculatedSinbadScore}
-              woundArea={woundArea}
-              infectionRisk={infectionRisk}
+              loggedInDoctor={loggedInDoctor}
+              sinbadScore={modalSinbadScore}
+              woundArea={modalWoundArea}
+              infectionRisk={modalInfectionRisk}
             />
 
-            {/* Pillar 3: HL7 / FHIR Release 4 Document Bundle Modal */}
+            {/* HL7 / FHIR Release 4 Document Bundle Modal */}
             <FhirExportModal
               isOpen={isFhirModalOpen}
               onClose={() => setIsFhirModalOpen(false)}
@@ -699,17 +989,7 @@ export default function App() {
               infectionRisk={infectionRisk}
             />
 
-            {/* Pillar 1-5: Enterprise Architecture & Cluster Telemetry Hub */}
-            <ArchitectureHubModal
-              isOpen={isArchitectureModalOpen}
-              onClose={() => setIsArchitectureModalOpen(false)}
-              onOpenFhirModal={() => setIsFhirModalOpen(true)}
-              streamStatus={streamStatus}
-              isLiveBackend={isLiveBackend}
-              patientCases={patientCases}
-            />
-
-            {/* Phase 4: Cryptographic Security & Doctor Authentication Modal */}
+            {/* Cryptographic Security & Doctor Authentication Modal */}
             <DoctorAuthModal
               isOpen={isDoctorAuthModalOpen}
               onClose={() => setIsDoctorAuthModalOpen(false)}
@@ -719,18 +999,11 @@ export default function App() {
               }}
             />
 
-            {/* Phase 9: Autonomous Clinical RAG Agent & IWGDF Scribe Note Generator */}
+            {/* Clinical RAG Agent & IWGDF Scribe Note Generator */}
             <ClinicalRAGScribeModal
               isOpen={isScribeModalOpen}
               onClose={() => setIsScribeModalOpen(false)}
               activePatient={patient}
-              isLiveBackend={isLiveBackend}
-            />
-
-            {/* Phase 10: Federated Learning Consortium & Topology Hub */}
-            <FederatedLearningModal
-              isOpen={isFederatedModalOpen}
-              onClose={() => setIsFederatedModalOpen(false)}
               isLiveBackend={isLiveBackend}
             />
           </motion.div>

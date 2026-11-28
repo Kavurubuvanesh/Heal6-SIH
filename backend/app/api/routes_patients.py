@@ -1,12 +1,21 @@
-from fastapi import APIRouter, HTTPException, status, Depends
+import json
+import re
+import uuid
+from datetime import datetime, timezone
+from fastapi import APIRouter, HTTPException, Request, status, Depends
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 from typing import List, Optional, Dict, Any
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.core.event_bus import event_bus
+from app.core.security import get_current_doctor, authorize_doctor_or_patient_access
+from app.db.patient_db import record_audit_event
 from app.crud import (
+    get_patient_by_id as fetch_patient_record,
     get_active_triage_queue,
     get_patient_latest_assessment,
+    get_patient_assessment_history,
     upsert_patient,
     create_wound_assessment,
     flag_patient_reverify,
@@ -15,13 +24,13 @@ from app.crud import (
 
 router = APIRouter()
 
-# ---------------------------------------------------------
-# PYDANTIC SCHEMAS
-# ---------------------------------------------------------
+
 class VerificationPayload(BaseModel):
-    finalScore: Optional[int] = 2
-    verifiedIschemia: Optional[bool] = False
-    verifiedDepth: Optional[bool] = False
+    finalScore: Optional[int] = None
+    verifiedSite: Optional[bool] = None
+    verifiedIschemia: Optional[bool] = None
+    verifiedNeuropathy: Optional[bool] = None
+    verifiedDepth: Optional[bool] = None
     physicianName: Optional[str] = "Dr. Sharma, MD"
     doctorNotes: Optional[str] = None
     reviewStatus: Optional[str] = "Reviewed & Prescribed"
@@ -33,19 +42,31 @@ class VerificationPayload(BaseModel):
 
 class ReverifyPayload(BaseModel):
     patientNotes: Optional[str] = None
+    extraPhotos: Optional[List[str]] = None
+    reportNumber: Optional[str] = None
+    assessmentId: Optional[str] = None
+
+
+def _parse_safe_age(raw_age, default: int = 58) -> int:
+    if raw_age is None or raw_age == "":
+        return default
+    try:
+        return max(1, min(120, int(raw_age)))
+    except (ValueError, TypeError):
+        m = re.search(r"\d+", str(raw_age))
+        return max(1, min(120, int(m.group(0)))) if m else default
 
 
 async def add_or_update_patient_in_db(db: AsyncSession, patient_data: dict) -> dict:
-    """
-    Persists patient and clinical wound assessment to relational database.
-    Returns the unified telemetry dictionary contract.
-    """
-    p_id = patient_data.get("id") or f"DFU-{abs(hash(patient_data.get('name', 'Patient')))%9000 + 1000}"
+    p_id = str(patient_data.get("id") or f"DFU-{uuid.uuid4().hex[:6].upper()}")[:32]
     name = patient_data.get("name", "New Patient")
-    age = int(patient_data.get("age", 58))
+    age = _parse_safe_age(patient_data.get("age", 58))
     gender = patient_data.get("gender", "Male")
     diabetes_type = patient_data.get("diabetesType", "Type 2 DM")
     hba1c = patient_data.get("hba1c", "8.5%")
+
+    existing_patient = await fetch_patient_record(db, p_id)
+    is_new_patient = existing_patient is None
 
     patient = await upsert_patient(
         db=db,
@@ -59,33 +80,89 @@ async def add_or_update_patient_in_db(db: AsyncSession, patient_data: dict) -> d
 
     assessment = await create_wound_assessment(db=db, patient=patient, data=patient_data)
     await db.commit()
-    return assessment.to_dict()
+    record = assessment.to_dict()
+    record["isNewPatient"] = is_new_patient
+    return record
 
 
-# ---------------------------------------------------------
-# API ENDPOINTS
-# ---------------------------------------------------------
 @router.get("/queue", summary="Fetch active patient triage queue from Relational DB")
-async def get_patient_queue(db: AsyncSession = Depends(get_db)):
-    """Returns the current list of patients awaiting physician review, sorted by SINBAD severity."""
-    queue = await get_active_triage_queue(db)
-    return queue
+async def get_patient_queue(
+    db: AsyncSession = Depends(get_db),
+    doctor: Dict[str, Any] = Depends(get_current_doctor),
+):
+    return await get_active_triage_queue(db)
+
+
+@router.get("/{patient_id}/history", summary="Fetch full multi-scan longitudinal history for a patient")
+async def get_patient_history(
+    patient_id: str,
+    limit: int = 30,
+    db: AsyncSession = Depends(get_db),
+    actor: Dict[str, Any] = Depends(authorize_doctor_or_patient_access),
+):
+    history = await get_patient_assessment_history(db, patient_id, limit=limit)
+    return {
+        "success": True,
+        "patientId": patient_id,
+        "count": len(history),
+        "assessments": history,
+    }
+
+
+@router.get("/{patient_id}/reverify-photos/{filename}", summary="Fetch a patient's uploaded re-verification photo angle")
+async def get_reverify_photo(
+    patient_id: str,
+    filename: str,
+    actor: Dict[str, Any] = Depends(authorize_doctor_or_patient_access),
+):
+    from fastapi.responses import Response
+    from app.services.object_storage import object_storage
+
+    if not re.fullmatch(r"reverify_[A-Za-z0-9_-]+\.jpg", filename or ""):
+        raise HTTPException(status_code=400, detail="Invalid re-verification photo filename.")
+    safe_pid = re.sub(r"[^\w\-]", "_", patient_id).strip("_") or "patient"
+    data = await run_in_threadpool(object_storage.get_bytes, f"uploads/{safe_pid}/{filename}")
+    if data is None:
+        raise HTTPException(status_code=404, detail="Re-verification photo not found.")
+    return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=300"})
 
 
 @router.get("/{patient_id}", summary="Get specific patient telemetry by ID")
-async def get_patient_by_id(patient_id: str, db: AsyncSession = Depends(get_db)):
-    """Returns telemetry data for a specific patient."""
+async def get_patient_by_id(
+    patient_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    actor: Dict[str, Any] = Depends(authorize_doctor_or_patient_access),
+):
     assessment = await get_patient_latest_assessment(db, patient_id)
     if not assessment:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Patient {patient_id} not found.")
+    if actor.get("actor_role") == "doctor":
+        doc = actor["doctor"]
+        await run_in_threadpool(
+            record_audit_event,
+            "doctor", doc["email"], doc["name"],
+            "PATIENT_CHART_VIEWED", "patient", patient_id, {},
+            request.client.host if request.client else "",
+        )
     return assessment.to_dict()
 
 
 @router.post("/intake", summary="Add or update a patient in the database triage queue")
-async def intake_patient(patient_data: dict, db: AsyncSession = Depends(get_db)):
-    """Directly inserts/updates patient clinical case into the relational database."""
+async def intake_patient(
+    patient_data: dict,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    doctor: Dict[str, Any] = Depends(get_current_doctor),
+):
     updated = await add_or_update_patient_in_db(db, patient_data)
     await event_bus.broadcast_patient_intake(updated)
+    await run_in_threadpool(
+        record_audit_event,
+        "doctor", doctor["email"], doctor["name"],
+        "DOCTOR_PATIENT_INTAKE", "patient", str(updated.get("id") or ""), {},
+        request.client.host if request.client else "",
+    )
     return {"status": "success", "patient": updated}
 
 
@@ -93,22 +170,130 @@ async def intake_patient(patient_data: dict, db: AsyncSession = Depends(get_db))
 async def request_patient_reverify(
     patient_id: str,
     payload: ReverifyPayload,
-    db: AsyncSession = Depends(get_db)
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    actor: Dict[str, Any] = Depends(authorize_doctor_or_patient_access),
 ):
-    """
-    Flags the patient in the relational database as requesting manual physician re-verification
-    and attaches any additional patient clinical notes.
-    """
-    patient = await flag_patient_reverify(db, patient_id, payload.patientNotes)
+    import base64
+    import io
+    from pathlib import Path
+    from PIL import Image
+    from app.db.patient_db import execute, fetchone
+    from app.services.object_storage import object_storage, make_db_thumbnail_data_url
+    from app.services.report_service import build_pdf
+
+    # Persist any extra photo angles into portable object storage + compact clinician thumbnails
+    saved_photo_entries: List[Dict[str, Any]] = []
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if payload.extraPhotos:
+        safe_pid = re.sub(r"[^\w\-]", "_", patient_id).strip("_") or "patient"
+        for idx, raw_photo in enumerate(payload.extraPhotos[:4]):
+            if not isinstance(raw_photo, str) or not raw_photo.strip():
+                continue
+            try:
+                b64_data = raw_photo.split(",", 1)[1] if "," in raw_photo else raw_photo
+                photo_bytes = base64.b64decode(b64_data)
+                if len(photo_bytes) > 10 * 1024 * 1024 or len(photo_bytes) == 0:
+                    continue
+                fname = f"reverify_{uuid.uuid4().hex[:8]}_{idx}.jpg"
+                rel_key = f"uploads/{safe_pid}/{fname}"
+                await run_in_threadpool(object_storage.put_bytes, rel_key, photo_bytes, "image/jpeg")
+                thumb_url = ""
+                try:
+                    pil_img = Image.open(io.BytesIO(photo_bytes)).convert("RGB")
+                    thumb_url = make_db_thumbnail_data_url(pil_img, max_dim=480, quality=72)
+                except Exception:
+                    thumb_url = ""
+                saved_photo_entries.append({
+                    "filename": fname,
+                    "storageKey": rel_key,
+                    "thumbnail": thumb_url,
+                    "uploadedAt": now_iso,
+                })
+            except Exception:
+                continue
+
+    patient = await flag_patient_reverify(
+        db,
+        patient_id,
+        payload.patientNotes,
+        assessment_id=payload.assessmentId,
+        reverify_photos=saved_photo_entries,
+    )
     if not patient:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Patient not found.")
+
     await db.commit()
-    
+
+    # Target exact reportNumber if specified (validating ownership by patient_id), else latest report
+    rep_row = None
+    if payload.reportNumber:
+        rep_row = await run_in_threadpool(
+            fetchone,
+            "SELECT report_number, image_path, payload_json FROM mobile_reports WHERE report_number = ? AND LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?)) LIMIT 1",
+            (payload.reportNumber.strip(), patient_id)
+        )
+    if not rep_row:
+        rep_row = await run_in_threadpool(
+            fetchone,
+            "SELECT report_number, image_path, payload_json FROM mobile_reports WHERE LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?)) ORDER BY id DESC LIMIT 1",
+            (patient_id,)
+        )
+
+    if rep_row:
+        rep_num = rep_row["report_number"]
+        await run_in_threadpool(
+            execute,
+            "DELETE FROM doctor_reviews WHERE report_number = ?",
+            (rep_num,)
+        )
+        try:
+            rep_payload = json.loads(rep_row["payload_json"] or "{}")
+            rep_payload["verifiedByDoctor"] = False
+            rep_payload["reverificationRequested"] = True
+            rep_payload["reverifyNotes"] = payload.patientNotes or ""
+            rep_payload.pop("doctorReview", None)
+            if saved_photo_entries:
+                rep_payload["reverifyPhotoCount"] = len(saved_photo_entries)
+            await run_in_threadpool(
+                execute,
+                "UPDATE mobile_reports SET payload_json = ? WHERE report_number = ?",
+                (json.dumps(rep_payload), rep_num)
+            )
+
+            # Rebuild PDF on disk & object storage so downloading PDF never shows a stale "Physician Verified" badge
+            base_dir = Path(__file__).resolve().parents[2]
+            pdf_path = base_dir / "storage" / "reports" / f"{rep_num}.pdf"
+            local_img_path = rep_row["image_path"]
+            temp_img_path = None
+            if local_img_path and not Path(local_img_path).exists():
+                raw_img = await run_in_threadpool(object_storage.get_bytes, local_img_path)
+                if raw_img:
+                    temp_img_path = base_dir / "storage" / "uploads" / f"_tmp_rev_{rep_num}.jpg"
+                    temp_img_path.parent.mkdir(parents=True, exist_ok=True)
+                    await run_in_threadpool(temp_img_path.write_bytes, raw_img)
+                    local_img_path = str(temp_img_path)
+            await run_in_threadpool(build_pdf, str(pdf_path), rep_payload, local_img_path)
+            if pdf_path.exists():
+                pdf_bytes = await run_in_threadpool(pdf_path.read_bytes)
+                await run_in_threadpool(
+                    object_storage.put_bytes,
+                    f"reports/{rep_num}.pdf",
+                    pdf_bytes,
+                    "application/pdf",
+                )
+            if temp_img_path and temp_img_path.exists():
+                temp_img_path.unlink(missing_ok=True)
+        except Exception as rev_pdf_err:
+            print(f"⚠️ [REVERIFY PDF WARNING] Could not rebuild PDF: {rev_pdf_err}")
+
     latest_assessment = await get_patient_latest_assessment(db, patient_id)
     await event_bus.broadcast_reverify_requested(patient_id, payload.patientNotes or "")
     return {
         "status": "success",
-        "message": f"Patient {patient_id} flagged for physician re-verification in relational database.",
+        "message": f"Patient {patient_id} flagged for physician re-verification.",
+        "extraPhotosSaved": len(saved_photo_entries),
+        "reverifyPhotos": saved_photo_entries,
         "patient": latest_assessment.to_dict() if latest_assessment else patient.to_dict()
     }
 
@@ -117,24 +302,25 @@ async def request_patient_reverify(
 async def verify_patient_report(
     patient_id: str,
     payload: VerificationPayload,
-    db: AsyncSession = Depends(get_db)
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    doctor: Dict[str, Any] = Depends(get_current_doctor),
 ):
-    """
-    Accepts final physician validation of AI parameters and persists the digital signature,
-    prescriptions, precautions, and follow-up appointment in the relational and clinical databases.
-    """
-    import json
-    from datetime import datetime, timezone
-    from app.db.patient_db import execute
+    from app.db.patient_db import execute, fetchone
+    from app.services.report_service import build_pdf
+    from pathlib import Path
 
+    signing_physician = doctor.get("name") or payload.physicianName or "Attending Physician"
     assessment = await verify_patient_assessment(
         db=db,
         patient_id=patient_id,
         final_score=payload.finalScore,
+        verified_site=payload.verifiedSite,
         verified_ischemia=payload.verifiedIschemia,
+        verified_neuropathy=payload.verifiedNeuropathy,
         verified_depth=payload.verifiedDepth,
         doctor_notes=payload.doctorNotes,
-        physician_name=payload.physicianName,
+        physician_name=signing_physician,
         review_status=payload.reviewStatus,
         prescriptions=payload.prescriptions,
         precautions=payload.precautions,
@@ -147,62 +333,195 @@ async def verify_patient_report(
 
     await db.commit()
 
-    # Also persist to SQLite doctor_reviews for instant cross-frontend lookup
+    effective_score = int(
+        assessment.final_verified_score
+        if assessment.final_verified_score is not None
+        else (assessment.sinbad_score or 0)
+    )
+    verified_triage_level = assessment.triage_level
+    verified_triage_color = assessment.triage_color
+    verified_healing_weeks = assessment.healing_estimate_weeks
+
+    # Lookup latest mobile report_number for this patient_id if one exists
+    rep_row = await run_in_threadpool(
+        fetchone,
+        "SELECT report_number, image_path, payload_json FROM mobile_reports WHERE patient_identifier = ? ORDER BY id DESC LIMIT 1",
+        (patient_id,)
+    )
+    linked_report_num = rep_row["report_number"] if rep_row else (
+        assessment.action_plan.get("reportNumber") if isinstance(assessment.action_plan, dict) else None
+    )
+
     now_iso = datetime.now(timezone.utc).isoformat()
     try:
-        execute(
-            '''INSERT INTO doctor_reviews(patient_identifier, physician_name, doctor_notes,
+        await run_in_threadpool(
+            execute,
+            '''INSERT INTO doctor_reviews(patient_identifier, report_number, physician_name, doctor_notes,
                                          review_status, prescriptions_json, precautions_json,
                                          follow_up_date, call_back_days, created_at)
-               VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+               VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
             (
                 patient_id,
-                payload.physicianName or "Dr. Sharma, MD",
+                linked_report_num,
+                signing_physician,
                 payload.doctorNotes or "",
                 payload.reviewStatus or "Reviewed & Prescribed",
                 json.dumps(payload.prescriptions or []),
                 json.dumps(payload.precautions or []),
                 payload.followUpDate or "",
-                payload.callBackDays or 7,
+                payload.callBackDays,
                 now_iso
             )
         )
-    except Exception as db_err:
-        print(f"⚠️ [SQLITE WARNING] Could not record doctor review in sqlite: {db_err}")
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to persist physician review record."
+        )
 
-    await event_bus.broadcast_patient_verified(patient_id, payload.dict())
+    # Propagate doctor's verified score, triage level, and prescriptions into mobile_reports & rebuilt PDF
+    if rep_row and linked_report_num:
+        try:
+            rep_payload = json.loads(rep_row["payload_json"] or "{}")
+            rep_payload["patientIdentifier"] = patient_id
+            rep_payload["verifiedByDoctor"] = True
+            rep_payload["reverificationRequested"] = False
+            rep_payload["riskLevel"] = verified_triage_level
+            rep_payload["severityTier"] = verified_triage_level
+            rep_payload["triageCategory"] = (
+                "URGENT_ATTENTION" if effective_score >= 4 else ("ATTENTION_RECOMMENDED" if effective_score >= 2 else "LOW_CONCERN")
+            )
+            rep_payload["triageColor"] = verified_triage_color
+            rep_payload["healingEstimateWeeks"] = verified_healing_weeks
+            rep_payload["requiresSpecialistEscalation"] = effective_score >= 4
+            if isinstance(rep_payload.get("sinbadBreakdown"), dict):
+                rep_payload["sinbadBreakdown"]["totalScore"] = effective_score
+                rep_payload["sinbadBreakdown"]["siteScore"] = int(assessment.site_score or 0)
+                rep_payload["sinbadBreakdown"]["ischemiaScore"] = int(assessment.ischemia_score or 0)
+                rep_payload["sinbadBreakdown"]["neuropathyScore"] = int(assessment.neuropathy_score or 0)
+                rep_payload["sinbadBreakdown"]["depthScore"] = int(assessment.depth_score or 0)
+            rep_payload["doctorReview"] = {
+                "physicianName": signing_physician,
+                "doctorNotes": payload.doctorNotes or "",
+                "reviewStatus": payload.reviewStatus or "Reviewed & Prescribed",
+                "prescriptions": payload.prescriptions or [],
+                "precautions": payload.precautions or [],
+                "followUpDate": payload.followUpDate,
+                "callBackDays": payload.callBackDays,
+                "finalScore": effective_score,
+                "verifiedAt": now_iso,
+            }
+            await run_in_threadpool(
+                execute,
+                "UPDATE mobile_reports SET payload_json = ? WHERE report_number = ?",
+                (json.dumps(rep_payload), linked_report_num)
+            )
+
+            base_dir = Path(__file__).resolve().parents[2]
+            pdf_path = base_dir / "storage" / "reports" / f"{linked_report_num}.pdf"
+            from app.services.object_storage import object_storage
+            local_img_path = rep_row["image_path"]
+            temp_img_path = None
+            if local_img_path and not Path(local_img_path).exists():
+                raw_img = await run_in_threadpool(object_storage.get_bytes, local_img_path)
+                if raw_img:
+                    temp_img_path = base_dir / "storage" / "uploads" / f"_tmp_{linked_report_num}.jpg"
+                    temp_img_path.parent.mkdir(parents=True, exist_ok=True)
+                    await run_in_threadpool(temp_img_path.write_bytes, raw_img)
+                    local_img_path = str(temp_img_path)
+            await run_in_threadpool(build_pdf, str(pdf_path), rep_payload, local_img_path)
+            if pdf_path.exists():
+                pdf_bytes = await run_in_threadpool(pdf_path.read_bytes)
+                await run_in_threadpool(
+                    object_storage.put_bytes,
+                    f"reports/{linked_report_num}.pdf",
+                    pdf_bytes,
+                    "application/pdf",
+                )
+            if temp_img_path and temp_img_path.exists():
+                temp_img_path.unlink(missing_ok=True)
+        except Exception as pdf_err:
+            print(f"⚠️ [PDF UPDATE WARNING] Could not rebuild verified PDF: {pdf_err}")
+
+    payload_dict = payload.model_dump()
+    payload_dict["finalScore"] = effective_score
+    payload_dict["triageLevel"] = verified_triage_level
+    payload_dict["triageColor"] = verified_triage_color
+    payload_dict["healingEstimateWeeks"] = verified_healing_weeks
+    payload_dict["verifiedSite"] = bool(assessment.site_score == 1)
+    payload_dict["verifiedIschemia"] = bool(assessment.ischemia_score == 1)
+    payload_dict["verifiedNeuropathy"] = bool(assessment.neuropathy_score == 1)
+    payload_dict["verifiedDepth"] = bool(assessment.depth_score == 1)
+    payload_dict["physicianName"] = signing_physician
+    await event_bus.broadcast_patient_verified(patient_id, payload_dict)
+    await run_in_threadpool(
+        record_audit_event,
+        "doctor", doctor["email"], signing_physician,
+        "DOCTOR_REPORT_VERIFIED", "patient", patient_id,
+        {
+            "finalScore": effective_score,
+            "reviewStatus": payload.reviewStatus,
+            "prescriptionCount": len(payload.prescriptions or []),
+        },
+        request.client.host if request.client else "",
+    )
     return {
         "status": "success",
         "message": f"Report for {patient_id} verified and dispatched to Central HIS Database.",
-        "verified_data": payload.dict()
+        "verified_data": payload_dict
     }
 
 
 @router.get("/{patient_id}/doctor-review", summary="Fetch Latest Doctor Review & Prescriptions for Patient")
-async def get_patient_doctor_review(patient_id: str, db: AsyncSession = Depends(get_db)):
-    """Retrieves the latest verified doctor assessment, prescriptions, precautions, and appointment date."""
-    import json
+async def get_patient_doctor_review(
+    patient_id: str,
+    db: AsyncSession = Depends(get_db),
+    actor: Dict[str, Any] = Depends(authorize_doctor_or_patient_access),
+):
     from app.db.patient_db import fetchone
 
-    # Check relational DB first
     assessment = await get_patient_latest_assessment(db, patient_id)
-    if assessment and assessment.verified_by_doctor:
+    if assessment:
+        if assessment.verified_by_doctor:
+            effective_score = int(
+                assessment.final_verified_score
+                if assessment.final_verified_score is not None
+                else (assessment.sinbad_score or 0)
+            )
+            return {
+                "patientId": patient_id,
+                "hasReview": True,
+                "verifiedByDoctor": True,
+                "finalScore": effective_score,
+                "triageLevel": assessment.triage_level,
+                "triageColor": assessment.triage_color,
+                "healingEstimateWeeks": assessment.healing_estimate_weeks,
+                "verifiedSite": bool(assessment.site_score == 1),
+                "verifiedIschemia": bool(assessment.ischemia_score == 1),
+                "verifiedNeuropathy": bool(assessment.neuropathy_score == 1),
+                "verifiedDepth": bool(assessment.depth_score == 1),
+                "physicianName": assessment.validation.physician_name if assessment.validation else "Dr. Sharma, MD",
+                "doctorNotes": assessment.doctor_verification_notes or (assessment.validation.doctor_notes if assessment.validation else ""),
+                "reviewStatus": assessment.validation.review_status if assessment.validation else "Reviewed & Prescribed",
+                "prescriptions": assessment.validation.prescriptions if (assessment.validation and assessment.validation.prescriptions) else [],
+                "precautions": assessment.validation.precautions if (assessment.validation and assessment.validation.precautions) else [],
+                "followUpDate": assessment.validation.follow_up_date if assessment.validation else None,
+                "callBackDays": assessment.validation.call_back_days if assessment.validation else None,
+                "verifiedAt": assessment.validation.verified_at.isoformat() if (assessment.validation and assessment.validation.verified_at) else None
+            }
+        # Latest assessment exists and is NOT yet verified (or re-verification was requested)
         return {
             "patientId": patient_id,
-            "hasReview": True,
-            "verifiedByDoctor": True,
-            "physicianName": assessment.validation.physician_name if assessment.validation else "Dr. Sharma, MD",
-            "doctorNotes": assessment.doctor_verification_notes or (assessment.validation.doctor_notes if assessment.validation else ""),
-            "reviewStatus": assessment.validation.review_status if assessment.validation else "Reviewed & Prescribed",
-            "prescriptions": assessment.validation.prescriptions if (assessment.validation and assessment.validation.prescriptions) else [],
-            "precautions": assessment.validation.precautions if (assessment.validation and assessment.validation.precautions) else [],
-            "followUpDate": assessment.validation.follow_up_date if assessment.validation else None,
-            "callBackDays": assessment.validation.call_back_days if assessment.validation else None,
-            "verifiedAt": assessment.validation.verified_at.isoformat() if (assessment.validation and assessment.validation.verified_at) else None
+            "hasReview": False,
+            "verifiedByDoctor": False,
+            "reverificationRequested": bool(assessment.patient and assessment.patient.reverification_requested),
+            "reviewStatus": "Awaiting Doctor Review",
+            "prescriptions": [],
+            "precautions": []
         }
 
-    # Fallback to SQLite doctor_reviews
-    row = fetchone(
+    row = await run_in_threadpool(
+        fetchone,
         "SELECT * FROM doctor_reviews WHERE patient_identifier = ? ORDER BY id DESC LIMIT 1",
         (patient_id,)
     )
@@ -228,4 +547,203 @@ async def get_patient_doctor_review(patient_id: str, db: AsyncSession = Depends(
         "reviewStatus": "Awaiting Doctor Review",
         "prescriptions": [],
         "precautions": []
+    }
+
+
+class ReferralPayload(BaseModel):
+    department: str = "limb_salvage"
+    departmentLabel: Optional[str] = None
+    priority: str = "expedited"  # stat | expedited | routine
+    clinicalNotes: str
+    physicianName: Optional[str] = "Dr. Sharma, MD, FRCP"
+    patientName: Optional[str] = None
+    sinbadScore: Optional[int] = 0
+    woundAreaCm2: Optional[float] = 0.0
+    infectionRiskPercent: Optional[float] = 0.0
+    locationLabel: Optional[str] = None
+
+
+def _ensure_referrals_table():
+    from app.db.patient_db import init_patient_db
+    init_patient_db()
+
+
+def _insert_referral_sync(record: dict) -> dict:
+    from app.db.patient_db import execute
+    _ensure_referrals_table()
+    ref_id = execute(
+        """
+        INSERT INTO vascular_referrals (
+            referral_code, patient_id, patient_name, department, department_label,
+            priority, clinical_notes, physician_name, sinbad_score, wound_area_cm2,
+            infection_risk_percent, location_label, status, fhir_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            record["referralCode"],
+            record["patientId"],
+            record["patientName"],
+            record["department"],
+            record["departmentLabel"],
+            record["priority"],
+            record["clinicalNotes"],
+            record["physicianName"],
+            record["sinbadScore"],
+            record["woundAreaCm2"],
+            record["infectionRiskPercent"],
+            record["locationLabel"],
+            record["status"],
+            json.dumps(record["fhirServiceRequest"]),
+            record["createdAt"],
+        ),
+    )
+    record["id"] = ref_id
+    return record
+
+
+def _list_referrals_sync(patient_id: str) -> list:
+    from app.db.patient_db import fetchall
+    _ensure_referrals_table()
+    rows = fetchall(
+        """
+        SELECT * FROM vascular_referrals
+        WHERE patient_id = ?
+        ORDER BY id DESC
+        LIMIT 25
+        """,
+        (patient_id,),
+    )
+    results = []
+    for row in rows:
+        results.append({
+            "id": row["id"],
+            "referralCode": row["referral_code"],
+            "patientId": row["patient_id"],
+            "patientName": row["patient_name"],
+            "department": row["department"],
+            "departmentLabel": row["department_label"],
+            "priority": row["priority"],
+            "clinicalNotes": row["clinical_notes"],
+            "physicianName": row["physician_name"],
+            "sinbadScore": row["sinbad_score"],
+            "woundAreaCm2": row["wound_area_cm2"],
+            "infectionRiskPercent": row["infection_risk_percent"],
+            "locationLabel": row["location_label"],
+            "status": row["status"],
+            "fhirServiceRequest": json.loads(row["fhir_json"] or "{}"),
+            "createdAt": row["created_at"],
+        })
+    return results
+
+
+@router.post("/{patient_id}/referrals", summary="Dispatch & Persist Specialist Vascular Surgery Referral")
+async def create_patient_referral(
+    patient_id: str,
+    payload: ReferralPayload,
+    request: Request,
+    doctor: Dict[str, Any] = Depends(get_current_doctor),
+):
+    dept_map = {
+        "limb_salvage": "Acute Limb Salvage & Vascular Surgery (On-Call)",
+        "vascular_surgery": "Endovascular & Arterial Revascularization Unit",
+        "podiatric_surgery": "Multidisciplinary Diabetic Foot & Podiatric Surgery",
+        "infectious_disease": "Infectious Disease & Osteomyelitis Consult Service",
+    }
+    dept_label = payload.departmentLabel or dept_map.get(payload.department, payload.department)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    date_part = datetime.now(timezone.utc).strftime("%Y%m%d")
+    referral_code = f"REF-VAS-{date_part}-{uuid.uuid4().hex[:4].upper()}"
+
+    fhir_priority = (
+        "stat" if payload.priority == "stat" else "asap" if payload.priority == "expedited" else "routine"
+    )
+    signing_physician = doctor.get("name") or "Attending Physician"
+    fhir_service_request = {
+        "resourceType": "ServiceRequest",
+        "id": referral_code,
+        "status": "active",
+        "intent": "order",
+        "priority": fhir_priority,
+        "category": [
+            {
+                "coding": [
+                    {
+                        "system": "http://snomed.info/sct",
+                        "code": "306206005",
+                        "display": "Referral to vascular surgery service",
+                    }
+                ]
+            }
+        ],
+        "subject": {
+            "reference": f"Patient/{patient_id}",
+            "display": payload.patientName or patient_id,
+        },
+        "authoredOn": now_iso,
+        "requester": {"display": signing_physician},
+        "performer": [{"display": dept_label}],
+        "note": [{"text": payload.clinicalNotes}],
+        "supportingInfo": [
+            {
+                "display": (
+                    f"SINBAD {payload.sinbadScore or 0}/6 | "
+                    f"Area {round(float(payload.woundAreaCm2 or 0), 2)} cm² | "
+                    f"Infection Risk {round(float(payload.infectionRiskPercent or 0), 1)}%"
+                )
+            }
+        ],
+    }
+
+    record = {
+        "referralCode": referral_code,
+        "patientId": patient_id,
+        "patientName": payload.patientName or patient_id,
+        "department": payload.department,
+        "departmentLabel": dept_label,
+        "priority": payload.priority,
+        "clinicalNotes": payload.clinicalNotes,
+        "physicianName": signing_physician,
+        "sinbadScore": int(payload.sinbadScore or 0),
+        "woundAreaCm2": float(payload.woundAreaCm2 or 0.0),
+        "infectionRiskPercent": float(payload.infectionRiskPercent or 0.0),
+        "locationLabel": payload.locationLabel or "Plantar Foot",
+        "status": "DISPATCHED",
+        "fhirServiceRequest": fhir_service_request,
+        "createdAt": now_iso,
+    }
+
+    saved = await run_in_threadpool(_insert_referral_sync, record)
+    await event_bus.broadcast("VASCULAR_REFERRAL_DISPATCHED", {
+        "referralCode": saved["referralCode"],
+        "patientId": patient_id,
+        "patientName": saved["patientName"],
+        "departmentLabel": dept_label,
+        "priority": payload.priority,
+        "createdAt": now_iso,
+    })
+    await run_in_threadpool(
+        record_audit_event,
+        "doctor", doctor["email"], doctor["name"],
+        "VASCULAR_REFERRAL_DISPATCHED", "referral", saved["referralCode"],
+        {"patientId": patient_id, "department": payload.department, "priority": payload.priority},
+        request.client.host if request.client else "",
+    )
+
+    return {
+        "success": True,
+        "referral": saved,
+        "fhir_service_request": fhir_service_request,
+    }
+
+
+@router.get("/{patient_id}/referrals", summary="Fetch Persisted Specialist Referrals for Patient")
+async def get_patient_referrals(
+    patient_id: str,
+    actor: Dict[str, Any] = Depends(authorize_doctor_or_patient_access),
+):
+    referrals = await run_in_threadpool(_list_referrals_sync, patient_id)
+    return {
+        "success": True,
+        "patientId": patient_id,
+        "referrals": referrals,
     }

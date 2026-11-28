@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef } from 'react';
 import {
   View,
   Text,
@@ -8,7 +8,7 @@ import {
   useWindowDimensions,
   ActivityIndicator,
   Image,
-  Animated,
+  Linking,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { CameraView, useCameraPermissions, FlashMode } from 'expo-camera';
@@ -20,35 +20,21 @@ import { ArUcoGuideBox, ReticleLayout } from '../components/camera/ArUcoGuideBox
 import { FlashControl } from '../components/camera/FlashControl';
 import { ScanStackParamList, ROUTES } from '../navigation/routes';
 import { cropPhotoToReticle, ScreenBox } from '../utils/imageHelpers';
+import { useApp } from '../context/AppContext';
+import { getDictionary } from '../constants/i18n';
 
 type Props = NativeStackScreenProps<ScanStackParamList, 'CameraScan'>;
 
-// ── Quality Gate Engine ───────────────────────────────────────
-// Gate states: 0 = Not Ready | 1 = Partial | 2 = All Clear
-type QualityGateStatus = {
-  markerLocked: boolean;   // ArUco fiducial homography lock (simulated)
-  frameStable: boolean;    // Camera stabilization hold achieved
-  flashReady: boolean;     // Flash or ambient sufficient
-};
-
-function computeReadinessScore(gates: QualityGateStatus): number {
-  return [gates.markerLocked, gates.frameStable, gates.flashReady].filter(Boolean).length;
-}
-
-const GATE_LABELS: Record<keyof QualityGateStatus, string> = {
-  markerLocked: 'ArUco Fiducial',
-  frameStable: 'Frame Stable',
-  flashReady: 'Light Quality',
-};
-
-const GATE_ICONS: Record<keyof QualityGateStatus, keyof typeof Ionicons.glyphMap> = {
-  markerLocked: 'scan-outline',
-  frameStable: 'phone-portrait-outline',
-  flashReady: 'sunny-outline',
-};
+const CAPTURE_TIPS = [
+  { icon: 'sunny-outline' as const, text: 'Bright, even lighting' },
+  { icon: 'hand-left-outline' as const, text: 'Hold phone steady' },
+  { icon: 'scan-outline' as const, text: '25mm ArUco marker (optional)' },
+];
 
 export const CameraScanScreen = ({ navigation }: Props) => {
   const insets = useSafeAreaInsets();
+  const { language } = useApp();
+  const t = getDictionary(language);
   const windowDims = useWindowDimensions();
   const [viewport, setViewport] = useState({ width: windowDims.width, height: windowDims.height });
   const [permission, requestPermission] = useCameraPermissions();
@@ -56,34 +42,6 @@ export const CameraScanScreen = ({ navigation }: Props) => {
   const [capturing, setCapturing] = useState(false);
   const [croppingStatus, setCroppingStatus] = useState<string | null>(null);
   const cameraRef = useRef<CameraView>(null);
-
-  // ── Quality Gates State ──────────────────────────────────────
-  const [gates, setGates] = useState<QualityGateStatus>({
-    markerLocked: false,
-    frameStable: false,
-    flashReady: false,
-  });
-  const readinessScore = computeReadinessScore(gates);
-  const allClear = readinessScore === 3;
-
-  // Pulsing animation for the readiness ring
-  const pulseAnim = useRef(new Animated.Value(1)).current;
-  const glowAnim = useRef(new Animated.Value(0)).current;
-
-  useEffect(() => {
-    if (allClear) {
-      Animated.loop(
-        Animated.sequence([
-          Animated.timing(pulseAnim, { toValue: 1.06, duration: 700, useNativeDriver: true }),
-          Animated.timing(pulseAnim, { toValue: 1.0, duration: 700, useNativeDriver: true }),
-        ])
-      ).start();
-      Animated.timing(glowAnim, { toValue: 1, duration: 400, useNativeDriver: false }).start();
-    } else {
-      pulseAnim.setValue(1);
-      glowAnim.setValue(0);
-    }
-  }, [allClear]);
 
   // ── Reticle Box ───────────────────────────────────────────────
   const defaultBoxWidth = Math.round(windowDims.width * 0.8);
@@ -95,44 +53,6 @@ export const CameraScanScreen = ({ navigation }: Props) => {
     y: Math.round((windowDims.height - defaultBoxHeight) / 2),
   });
 
-  // ── Simulated Quality Gate Sequencer ─────────────────────────
-  // In production this would come from real-time frame analysis hooks
-  useEffect(() => {
-    // Stage 1: Flash / ambient light check (immediate – user can control flash)
-    const t1 = setTimeout(() => {
-      setGates((g) => ({ ...g, flashReady: true }));
-    }, 800);
-
-    // Stage 2: Camera stabilization hold (gyro simulation)
-    const t2 = setTimeout(() => {
-      setGates((g) => ({ ...g, frameStable: true }));
-    }, 1400);
-
-    // Stage 3: ArUco marker lock + homography convergence
-    const t3 = setTimeout(async () => {
-      setGates((g) => ({ ...g, markerLocked: true }));
-      try {
-        await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      } catch {
-        // Haptics fallback
-      }
-    }, 2000);
-
-    return () => { clearTimeout(t1); clearTimeout(t2); clearTimeout(t3); };
-  }, []);
-
-  // Re-run gate checks when flash changes (light quality gate depends on flash)
-  useEffect(() => {
-    setGates((g) => ({
-      ...g,
-      flashReady: false,
-      frameStable: false,
-    }));
-    const t1 = setTimeout(() => setGates((g) => ({ ...g, flashReady: true })), 600);
-    const t2 = setTimeout(() => setGates((g) => ({ ...g, frameStable: true })), 1000);
-    return () => { clearTimeout(t1); clearTimeout(t2); };
-  }, [flash]);
-
   if (!permission) return <View style={styles.container} />;
 
   if (!permission.granted) {
@@ -141,13 +61,22 @@ export const CameraScanScreen = ({ navigation }: Props) => {
         <View style={styles.permissionIcon}>
           <Ionicons name="camera-outline" size={48} color={Colors.primaryTeal} />
         </View>
-        <Text style={styles.permissionTitle}>Camera Access Required</Text>
+        <Text style={styles.permissionTitle}>{t.cameraPermissionTitle || 'Camera Access Required'}</Text>
         <Text style={styles.permissionText}>
-          Clinical foot photography requires camera permission for accurate wound metrology.
+          Foot screening photographs require camera permission. You can grant permission below or enable it in your device Settings.
         </Text>
         <TouchableOpacity style={styles.permissionBtn} onPress={requestPermission}>
           <Ionicons name="camera" size={18} color={Colors.white} />
-          <Text style={styles.permissionBtnText}>Grant Camera Permission</Text>
+          <Text style={styles.permissionBtnText}>{t.grantCameraPermission || 'Grant Camera Permission'}</Text>
+        </TouchableOpacity>
+        {permission.canAskAgain === false && (
+          <TouchableOpacity style={styles.settingsBtn} onPress={() => Linking.openSettings()}>
+            <Ionicons name="settings-outline" size={16} color={Colors.primaryTeal} />
+            <Text style={styles.settingsBtnText}>{t.openDeviceSettings || 'Open Device Settings'}</Text>
+          </TouchableOpacity>
+        )}
+        <TouchableOpacity style={styles.cancelPermBtn} onPress={() => navigation.goBack()}>
+          <Text style={styles.cancelPermText}>{t.goBack || 'Go Back'}</Text>
         </TouchableOpacity>
       </View>
     );
@@ -168,40 +97,13 @@ export const CameraScanScreen = ({ navigation }: Props) => {
 
   const takePicture = async () => {
     if (!cameraRef.current || capturing) return;
-
-    // ── Pre-capture Quality Gate Guard ────────────────────────
-    if (!allClear) {
-      const failedGates = (Object.keys(gates) as (keyof QualityGateStatus)[])
-        .filter((k) => !gates[k])
-        .map((k) => GATE_LABELS[k])
-        .join(', ');
-      Alert.alert(
-        '⚠️ Quality Gates Not Met',
-        `The following checks have not passed yet:\n\n• ${failedGates.split(', ').join('\n• ')}\n\nWait for all gates to clear for the most accurate clinical analysis.`,
-        [
-          { text: 'Wait', style: 'cancel' },
-          {
-            text: 'Capture Anyway',
-            style: 'destructive',
-            onPress: () => _performCapture(),
-          },
-        ]
-      );
-      return;
-    }
-
-    await _performCapture();
-  };
-
-  const _performCapture = async () => {
-    if (!cameraRef.current) return;
     setCapturing(true);
     setCroppingStatus('Capturing high-resolution frame...');
     try {
       const photo = await cameraRef.current.takePictureAsync({ quality: 0.92 });
       if (!photo || !photo.uri) throw new Error('No photo returned');
 
-      setCroppingStatus('Isolating wound ROI...');
+      setCroppingStatus('Cropping target region...');
 
       let imgWidth = photo.width;
       let imgHeight = photo.height;
@@ -219,7 +121,6 @@ export const CameraScanScreen = ({ navigation }: Props) => {
       const nativeSize = { width: imgWidth || 1080, height: imgHeight || 1440 };
       console.log('📸 [SCAN] Full frame:', nativeSize, '| Reticle:', reticleBox, '| Viewport:', viewport);
 
-      setCroppingStatus('Applying ArUco homographic crop...');
       const croppedUri = await cropPhotoToReticle(photo.uri, nativeSize, reticleBox, viewport);
       console.log('✂️ [SCAN] Cropped ROI created:', croppedUri);
 
@@ -229,17 +130,13 @@ export const CameraScanScreen = ({ navigation }: Props) => {
         imageUri: croppedUri,
         originalUri: photo.uri,
       });
-    } catch (e) {
+    } catch {
       Alert.alert('Capture Error', 'Failed to capture image. Please ensure the camera has a clear view and try again.');
     } finally {
       setCapturing(false);
       setCroppingStatus(null);
     }
   };
-
-  // ── Readiness Ring Color ──────────────────────────────────────
-  const readinessColors = ['#EF4444', '#F59E0B', '#F59E0B', '#10B981'];
-  const ringColor = readinessColors[readinessScore];
 
   return (
     <View
@@ -256,10 +153,10 @@ export const CameraScanScreen = ({ navigation }: Props) => {
         ref={cameraRef}
       />
 
-      {/* Viewfinder AR Guide */}
+      {/* Viewfinder Framing Guide (honest visual framing guide — no fake sensor locks) */}
       <ArUcoGuideBox
-        isAligned={allClear}
-        markerLocked={gates.markerLocked}
+        isAligned={false}
+        markerLocked={false}
         onBoxLayout={handleReticleLayout}
       />
 
@@ -269,32 +166,21 @@ export const CameraScanScreen = ({ navigation }: Props) => {
           <Ionicons name="close" size={26} color={Colors.white} />
         </TouchableOpacity>
         <View style={styles.topCenter}>
-          <Text style={styles.topTitle}>Clinical Foot Scan</Text>
-          <Text style={styles.topSubtitle}>Align foot in frame · Place ArUco marker</Text>
+          <Text style={styles.topTitle}>Foot Screening Capture</Text>
+          <Text style={styles.topSubtitle}>Center foot in bright light · Include 25mm ArUco if available</Text>
         </View>
         <FlashControl flash={flash} onToggle={toggleFlash} />
       </View>
 
-      {/* ── Quality Gate HUD Panel ────────────────────────────── */}
-      <View style={styles.qualityPanel}>
-        {(Object.keys(gates) as (keyof QualityGateStatus)[]).map((key) => {
-          const passed = gates[key];
-          return (
-            <View key={key} style={[styles.gateRow, passed && styles.gateRowPassed]}>
-              <View style={[styles.gateIconWrap, passed && styles.gateIconWrapPassed]}>
-                <Ionicons
-                  name={passed ? 'checkmark' : GATE_ICONS[key]}
-                  size={12}
-                  color={passed ? '#10B981' : '#94A3B8'}
-                />
-              </View>
-              <Text style={[styles.gateLabel, passed && styles.gateLabelPassed]}>
-                {GATE_LABELS[key]}
-              </Text>
-              <View style={[styles.gateStatusDot, { backgroundColor: passed ? '#10B981' : '#475569' }]} />
-            </View>
-          );
-        })}
+      {/* Honest Capture Guidance Panel */}
+      <View style={styles.tipsPanel}>
+        <Text style={styles.tipsHeader}>CAPTURE GUIDE</Text>
+        {CAPTURE_TIPS.map((tip) => (
+          <View key={tip.text} style={styles.tipRow}>
+            <Ionicons name={tip.icon} size={13} color="#5EEAD4" />
+            <Text style={styles.tipLabel}>{tip.text}</Text>
+          </View>
+        ))}
       </View>
 
       {/* Processing Toast */}
@@ -307,57 +193,27 @@ export const CameraScanScreen = ({ navigation }: Props) => {
 
       {/* Bottom Shutter Section */}
       <View style={[styles.bottomBar, { bottom: Math.max(insets.bottom + 20, 36) }]}>
-        {/* Readiness Summary Pill */}
-        <View style={[styles.readinessPill, { borderColor: ringColor + '88' }]}>
-          {[0, 1, 2].map((i) => (
-            <View
-              key={i}
-              style={[
-                styles.readinessDot,
-                { backgroundColor: i < readinessScore ? ringColor : '#334155' },
-              ]}
-            />
-          ))}
-          <Text style={[styles.readinessText, { color: ringColor }]}>
-            {readinessScore === 3
-              ? 'All Systems Go'
-              : readinessScore === 2
-              ? 'Almost Ready...'
-              : readinessScore === 1
-              ? 'Calibrating...'
-              : 'Initializing...'}
+        <View style={styles.guidancePill}>
+          <Ionicons name="information-circle-outline" size={14} color="#CBD5E1" />
+          <Text style={styles.guidanceText}>
+            Focus clearly before tapping capture · Verified on server
           </Text>
         </View>
 
-        {/* Shutter Button */}
-        <Animated.View style={{ transform: [{ scale: pulseAnim }] }}>
-          <TouchableOpacity
-            style={[
-              styles.shutterButton,
-              { borderColor: ringColor },
-              capturing && styles.shutterButtonCapturing,
-            ]}
-            onPress={takePicture}
-            disabled={capturing}
-            activeOpacity={0.8}
-          >
-            <View style={[styles.shutterInner, { backgroundColor: allClear ? '#10B981' : '#64748B' }]}>
-              {capturing ? (
-                <ActivityIndicator size="small" color={Colors.white} />
-              ) : (
-                <Ionicons name={allClear ? 'camera' : 'ellipsis-horizontal'} size={22} color={Colors.white} />
-              )}
-            </View>
-          </TouchableOpacity>
-        </Animated.View>
-
-        {/* Ready Banner */}
-        {allClear && !croppingStatus && (
-          <View style={styles.lockedPill}>
-            <Ionicons name="shield-checkmark" size={13} color="#10B981" />
-            <Text style={styles.lockedPillText}>ArUco Locked · Capture Ready</Text>
+        <TouchableOpacity
+          style={[styles.shutterButton, capturing && styles.shutterButtonCapturing]}
+          onPress={takePicture}
+          disabled={capturing}
+          activeOpacity={0.8}
+        >
+          <View style={styles.shutterInner}>
+            {capturing ? (
+              <ActivityIndicator size="small" color={Colors.white} />
+            ) : (
+              <Ionicons name="camera" size={24} color={Colors.white} />
+            )}
           </View>
-        )}
+        </TouchableOpacity>
       </View>
     </View>
   );
@@ -394,6 +250,24 @@ const styles = StyleSheet.create({
     elevation: 4,
   },
   permissionBtnText: { color: Colors.white, fontWeight: '800', fontSize: 15 },
+  settingsBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 14,
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+    borderRadius: 12,
+    borderWidth: 1.5,
+    borderColor: Colors.primaryTeal,
+  },
+  settingsBtnText: { color: Colors.primaryTeal, fontWeight: '800', fontSize: 13 },
+  cancelPermBtn: {
+    marginTop: 16,
+    paddingVertical: 8,
+    paddingHorizontal: 16,
+  },
+  cancelPermText: { color: '#64748B', fontWeight: '700', fontSize: 14 },
   topBar: {
     position: 'absolute',
     top: 0,
@@ -415,48 +289,34 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: 'rgba(255,255,255,0.15)',
   },
-  topCenter: { flex: 1, alignItems: 'center' },
+  topCenter: { flex: 1, alignItems: 'center', paddingHorizontal: 8 },
   topTitle: { color: Colors.white, fontSize: 14, fontWeight: '800' },
-  topSubtitle: { color: 'rgba(255,255,255,0.6)', fontSize: 10, fontWeight: '600', marginTop: 2 },
-  // Quality Gate Panel
-  qualityPanel: {
+  topSubtitle: { color: 'rgba(255,255,255,0.75)', fontSize: 10, fontWeight: '600', marginTop: 2, textAlign: 'center' },
+  tipsPanel: {
     position: 'absolute',
-    top: 130,
+    top: 124,
     right: 14,
-    backgroundColor: 'rgba(2, 6, 23, 0.82)',
-    borderRadius: 14,
+    backgroundColor: 'rgba(2, 6, 23, 0.78)',
+    borderRadius: 12,
     padding: 10,
-    gap: 7,
+    gap: 6,
     borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.1)',
+    borderColor: 'rgba(255,255,255,0.12)',
     zIndex: 10,
-    minWidth: 148,
+    maxWidth: 175,
   },
-  gateRow: {
+  tipsHeader: {
+    color: '#94A3B8',
+    fontSize: 9,
+    fontWeight: '900',
+    letterSpacing: 0.8,
+  },
+  tipRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 7,
-    paddingVertical: 4,
-    paddingHorizontal: 6,
-    borderRadius: 8,
+    gap: 6,
   },
-  gateRowPassed: {
-    backgroundColor: 'rgba(16, 185, 129, 0.1)',
-  },
-  gateIconWrap: {
-    width: 20,
-    height: 20,
-    borderRadius: 6,
-    backgroundColor: 'rgba(255,255,255,0.08)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  gateIconWrapPassed: {
-    backgroundColor: 'rgba(16, 185, 129, 0.2)',
-  },
-  gateLabel: { flex: 1, color: '#64748B', fontSize: 10, fontWeight: '700' },
-  gateLabelPassed: { color: '#A7F3D0', fontWeight: '800' },
-  gateStatusDot: { width: 6, height: 6, borderRadius: 3 },
+  tipLabel: { color: '#E2E8F0', fontSize: 10, fontWeight: '700', flexShrink: 1 },
   bottomBar: {
     position: 'absolute',
     left: 0,
@@ -465,50 +325,37 @@ const styles = StyleSheet.create({
     gap: 12,
     zIndex: 10,
   },
-  readinessPill: {
+  guidancePill: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
-    backgroundColor: 'rgba(2, 6, 23, 0.82)',
-    paddingHorizontal: 16,
-    paddingVertical: 8,
-    borderRadius: 20,
+    gap: 6,
+    backgroundColor: 'rgba(2, 6, 23, 0.8)',
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 18,
     borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.15)',
   },
-  readinessDot: { width: 8, height: 8, borderRadius: 4 },
-  readinessText: { fontSize: 11, fontWeight: '800', letterSpacing: 0.3 },
+  guidanceText: { fontSize: 11, fontWeight: '700', color: '#E2E8F0' },
   shutterButton: {
     width: 78,
     height: 78,
     borderRadius: 39,
     borderWidth: 3,
+    borderColor: Colors.primaryTeal,
     justifyContent: 'center',
     alignItems: 'center',
-    shadowOffset: { width: 0, height: 0 },
-    shadowOpacity: 0.7,
-    shadowRadius: 14,
     elevation: 8,
   },
   shutterInner: {
     width: 62,
     height: 62,
     borderRadius: 31,
+    backgroundColor: Colors.primaryTeal,
     alignItems: 'center',
     justifyContent: 'center',
   },
   shutterButtonCapturing: { opacity: 0.6, borderColor: '#F59E0B' },
-  lockedPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    backgroundColor: 'rgba(6, 78, 59, 0.9)',
-    paddingHorizontal: 14,
-    paddingVertical: 6,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: '#10B981',
-  },
-  lockedPillText: { fontSize: 11, fontWeight: '800', color: '#A7F3D0' },
   processingBadge: {
     position: 'absolute',
     top: '48%',

@@ -1,19 +1,26 @@
 import React from 'react'
-import { FilePdf, X, DownloadSimple, Printer, ShieldCheck, CheckSquare, FirstAid, Warning, Heart } from '@phosphor-icons/react'
+import { FilePdf, X, Printer, ShieldCheck, FirstAid, Warning, Heart } from '@phosphor-icons/react'
 
 export default function ToolkitModal({ isOpen, onClose, data }) {
   if (!isOpen) return null
 
-  const phase = data?.currentPhase || "Urgent Care"
-  const isCritical = data?.ulcerationRisk > 60 || data?.tissueDamage > 30
+  const phase = data?.currentPhase || "Routine Monitoring"
+  const isIntact = Number(data?.currentArea ?? 0) <= 0.0
 
   const handlePrintOrDownload = () => {
+    document.body.classList.add('printing-modal')
+    const cleanup = () => {
+      document.body.classList.remove('printing-modal')
+      window.removeEventListener('afterprint', cleanup)
+    }
+    window.addEventListener('afterprint', cleanup)
     window.print()
+    setTimeout(cleanup, 1000)
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 no-print animate-fade-in">
-      <div className="bg-white rounded-3xl shadow-2xl w-full max-w-2xl overflow-hidden border border-teal-500/20 max-h-[90vh] flex flex-col">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fade-in printable-modal-root">
+      <div className="bg-white rounded-3xl shadow-2xl w-full max-w-2xl overflow-hidden border border-teal-500/20 max-h-[90vh] flex flex-col printable-modal-card">
         {/* Modal Header */}
         <div className="bg-teal-700 p-5 flex items-center justify-between text-white shrink-0">
           <div className="flex items-center gap-3">
@@ -22,7 +29,7 @@ export default function ToolkitModal({ isOpen, onClose, data }) {
             </div>
             <div>
               <h3 className="font-extrabold text-base md:text-lg tracking-tight">
-                Clinical Care Toolkit & Dressing Protocol
+                {isIntact ? 'Preventive Foot Protection Guide' : 'Clinical Care Toolkit & Dressing Protocol'}
               </h3>
               <p className="text-xs text-teal-100 font-medium">
                 Personalized Protocol for: <span className="font-bold underline">{phase}</span>
@@ -45,75 +52,140 @@ export default function ToolkitModal({ isOpen, onClose, data }) {
             <div className="space-y-1 text-xs text-teal-900">
               <p className="font-extrabold text-sm text-teal-950">Patient-Specific Protocol Summary</p>
               <p>
-                Patient: <strong>{data?.name || "Patient"}</strong> (MRN: {data?.id}) • Ulcer Risk: <strong>{Number(data?.ulcerationRisk || 0).toFixed(1)}%</strong> • Area: <strong>{data?.currentArea || 2.45} cm²</strong>
+                Patient: <strong>{data?.name || "Patient"}</strong> (MRN: {data?.id}) • Ulcer Risk: <strong>{Number(data?.ulcerationRisk || 0).toFixed(1)}%</strong> • Area: <strong>{Number(data?.currentArea ?? 0).toFixed(2)} cm²</strong>
               </p>
               <p className="text-teal-700">
-                This clinical guide outlines mandatory daily dressing, mechanical offloading, and infection surveillance steps.
+                General educational guidance only — not a substitute for personalized medical orders. Always follow your attending physician&apos;s specific dressing and offloading instructions.
               </p>
             </div>
           </div>
 
-          {/* Step-by-Step Dressing Protocol */}
-          <div className="space-y-3">
-            <h4 className="font-extrabold text-xs text-slate-500 uppercase tracking-wider flex items-center gap-2">
-              <FirstAid weight="fill" className="text-teal-600 text-base" />
-              1. Daily Dressing & Cleansing Procedure (q24h / q48h)
-            </h4>
+          {/* Step-by-Step Protocol (Adapts for Intact Skin vs Active Ulcer) */}
+          {isIntact ? (
+            <>
+              <div className="space-y-3">
+                <h4 className="font-extrabold text-xs text-slate-500 uppercase tracking-wider flex items-center gap-2">
+                  <FirstAid weight="fill" className="text-teal-600 text-base" />
+                  1. Daily Preventive Foot Care Routine
+                </h4>
 
-            <div className="space-y-2.5">
-              <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50 flex items-start gap-3">
-                <span className="w-6 h-6 rounded-full bg-teal-600 text-white font-bold text-xs flex items-center justify-center shrink-0">1</span>
-                <div>
-                  <p className="font-bold text-slate-900 text-xs">Saline Irrigation</p>
-                  <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
-                    Gently cleanse the wound bed with sterile 0.9% Normal Saline wash. Avoid tap water, hydrogen peroxide, or harsh alcohol scrubs.
-                  </p>
+                <div className="space-y-2.5">
+                  <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50 flex items-start gap-3">
+                    <span className="w-6 h-6 rounded-full bg-teal-600 text-white font-bold text-xs flex items-center justify-center shrink-0">1</span>
+                    <div>
+                      <p className="font-bold text-slate-900 text-xs">Daily Lukewarm Wash &amp; Gentle Drying</p>
+                      <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                        Wash feet daily in lukewarm water (test temperature with your elbow first). Pat dry gently with a soft towel, especially between the toes.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50 flex items-start gap-3">
+                    <span className="w-6 h-6 rounded-full bg-teal-600 text-white font-bold text-xs flex items-center justify-center shrink-0">2</span>
+                    <div>
+                      <p className="font-bold text-slate-900 text-xs">Evening Visual Foot Check</p>
+                      <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                        Inspect the tops, soles, heels, and spaces between toes each evening in good lighting using a mirror or with a family member&apos;s help.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50 flex items-start gap-3">
+                    <span className="w-6 h-6 rounded-full bg-teal-600 text-white font-bold text-xs flex items-center justify-center shrink-0">3</span>
+                    <div>
+                      <p className="font-bold text-slate-900 text-xs">Moisturize Dry Skin Safely</p>
+                      <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                        Apply a gentle fragrance-free moisturizer to dry heels and soles to prevent cracking, but never apply lotion between the toes.
+                      </p>
+                    </div>
+                  </div>
                 </div>
               </div>
 
-              <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50 flex items-start gap-3">
-                <span className="w-6 h-6 rounded-full bg-teal-600 text-white font-bold text-xs flex items-center justify-center shrink-0">2</span>
-                <div>
-                  <p className="font-bold text-slate-900 text-xs">Antimicrobial Barrier Application</p>
-                  <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
-                    Apply prescribed topical antimicrobial ointment or Silver Alginate hydrofiber dressing directly to the central ulcer bed.
-                  </p>
+              <div className="space-y-3">
+                <h4 className="font-extrabold text-xs text-slate-500 uppercase tracking-wider flex items-center gap-2">
+                  <Heart weight="fill" className="text-rose-500 text-base" />
+                  2. Everyday Footwear &amp; Injury Prevention
+                </h4>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900">
+                    <p className="font-bold">Avoid Walking Barefoot</p>
+                    <p className="mt-1 text-amber-800 leading-relaxed">
+                      Wear clean, well-fitting slippers or supportive closed-toe shoes indoors and outdoors to prevent unnoticed cuts or blisters.
+                    </p>
+                  </div>
+                  <div className="p-3 rounded-xl bg-blue-50 border border-blue-200 text-blue-900">
+                    <p className="font-bold">Check Inside Shoes &amp; Socks</p>
+                    <p className="mt-1 text-blue-800 leading-relaxed">
+                      Wear light-colored seamless cotton socks and always feel inside your shoes with your hand for pebbles or rough seams before putting them on.
+                    </p>
+                  </div>
+                </div>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="space-y-3">
+                <h4 className="font-extrabold text-xs text-slate-500 uppercase tracking-wider flex items-center gap-2">
+                  <FirstAid weight="fill" className="text-teal-600 text-base" />
+                  1. General Wound Hygiene &amp; Dressing Reference
+                </h4>
+
+                <div className="space-y-2.5">
+                  <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50 flex items-start gap-3">
+                    <span className="w-6 h-6 rounded-full bg-teal-600 text-white font-bold text-xs flex items-center justify-center shrink-0">1</span>
+                    <div>
+                      <p className="font-bold text-slate-900 text-xs">Gentle Sterile Cleansing</p>
+                      <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                        Cleanse only as instructed by your clinician using sterile 0.9% Normal Saline wash. Avoid hydrogen peroxide or harsh alcohol scrubs.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50 flex items-start gap-3">
+                    <span className="w-6 h-6 rounded-full bg-teal-600 text-white font-bold text-xs flex items-center justify-center shrink-0">2</span>
+                    <div>
+                      <p className="font-bold text-slate-900 text-xs">Physician-Ordered Dressing</p>
+                      <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                        Apply only the specific topical treatment or sterile primary dressing prescribed by your doctor after clinical examination.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50 flex items-start gap-3">
+                    <span className="w-6 h-6 rounded-full bg-teal-600 text-white font-bold text-xs flex items-center justify-center shrink-0">3</span>
+                    <div>
+                      <p className="font-bold text-slate-900 text-xs">Protective Secondary Cover</p>
+                      <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                        Keep the dressing clean, dry, and secure without wrapping tightly around toes or restricting circulation.
+                      </p>
+                    </div>
+                  </div>
                 </div>
               </div>
 
-              <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50 flex items-start gap-3">
-                <span className="w-6 h-6 rounded-full bg-teal-600 text-white font-bold text-xs flex items-center justify-center shrink-0">3</span>
-                <div>
-                  <p className="font-bold text-slate-900 text-xs">Secondary Moisture-Control Foam</p>
-                  <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
-                    Cover with a sterile non-adherent polyurethane foam pad and secure with tubular elastic bandage. Do not wrap tightly around digits.
-                  </p>
+              <div className="space-y-3">
+                <h4 className="font-extrabold text-xs text-slate-500 uppercase tracking-wider flex items-center gap-2">
+                  <Heart weight="fill" className="text-rose-500 text-base" />
+                  2. Mechanical Pressure Offloading Rules
+                </h4>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900">
+                    <p className="font-bold">Zero Barefoot Walking</p>
+                    <p className="mt-1 text-amber-800 leading-relaxed">
+                      Never walk barefoot, even indoors on soft carpets. Keep weight off the affected area until reviewed by your clinician.
+                    </p>
+                  </div>
+                  <div className="p-3 rounded-xl bg-blue-50 border border-blue-200 text-blue-900">
+                    <p className="font-bold">Prescribed Offloading Footwear</p>
+                    <p className="mt-1 text-blue-800 leading-relaxed">
+                      Use any offloading boot, cast, or specialized footwear recommended by your podiatry or diabetic foot clinic during all walking.
+                    </p>
+                  </div>
                 </div>
               </div>
-            </div>
-          </div>
-
-          {/* Offloading & Safety Rules */}
-          <div className="space-y-3">
-            <h4 className="font-extrabold text-xs text-slate-500 uppercase tracking-wider flex items-center gap-2">
-              <Heart weight="fill" className="text-rose-500 text-base" />
-              2. Mechanical Pressure Offloading Rules
-            </h4>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-              <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900">
-                <p className="font-bold">Zero Barefoot Walking</p>
-                <p className="mt-1 text-amber-800 leading-relaxed">
-                  Never walk barefoot, even indoors on soft carpets. Micro-trauma can rapidly accelerate tissue necrosis.
-                </p>
-              </div>
-              <div className="p-3 rounded-xl bg-blue-50 border border-blue-200 text-blue-900">
-                <p className="font-bold">Specialized Offloader</p>
-                <p className="mt-1 text-blue-800 leading-relaxed">
-                  Wear prescribed pneumatic walking boot or custom neuropathic rocker-bottom orthotics at all times during weight-bearing.
-                </p>
-              </div>
-            </div>
-          </div>
+            </>
+          )}
 
           {/* Red Flag Warning Signs */}
           <div className="p-4 rounded-2xl bg-rose-50 border border-rose-200 flex items-start gap-3.5">

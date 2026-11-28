@@ -1,12 +1,15 @@
-import pytest
 import io
 import json
+import os
+import sys
+import tempfile
 import numpy as np
 from PIL import Image
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
 from app.ml_engine.calibration import calculate_real_world_area, get_fallback_pixels_per_cm
 from app.services.report_service import build_pdf
-import tempfile
-import os
 
 def test_crop_math_and_scaling():
     # Simulate a full camera frame: 3000 x 4000
@@ -71,3 +74,10 @@ def test_report_service_with_cropped_roi():
         build_pdf(pdf_path, payload, img_path)
         assert os.path.exists(pdf_path)
         assert os.path.getsize(pdf_path) > 1000
+
+
+if __name__ == "__main__":
+    print("Running Crop & Report PDF Pipeline Tests...")
+    test_crop_math_and_scaling()
+    test_report_service_with_cropped_roi()
+    print("ALL CROP PIPELINE TESTS PASSED!")

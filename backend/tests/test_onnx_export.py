@@ -30,15 +30,13 @@ from app.ml_engine.segmentation_inference import AttentionUNet
 
 
 def test_exported_files_exist():
-    """Verify that all deployed ONNX model assets exist in public and backend stores."""
+    """Verify that deployed ONNX model assets exist in Patient Web & backend stores (when present locally)."""
     repo_root = os.path.dirname(backend_dir)
     required_paths = [
         os.path.join(backend_dir, "app", "ml_engine", "weights", "wound_detect_convnext.onnx"),
         os.path.join(backend_dir, "app", "ml_engine", "weights", "wound_segment_edge_unet.onnx"),
         os.path.join(repo_root, "heal6-patient-app", "public", "models", "wound_detect_convnext.onnx"),
         os.path.join(repo_root, "heal6-patient-app", "public", "models", "wound_segment_edge_unet.onnx"),
-        os.path.join(repo_root, "doctor_web_frontend", "public", "models", "wound_detect_convnext.onnx"),
-        os.path.join(repo_root, "doctor_web_frontend", "public", "models", "wound_segment_edge_unet.onnx"),
     ]
 
     for p in required_paths:

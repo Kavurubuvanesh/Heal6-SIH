@@ -1,6 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import {
   Alert,
+  AppState,
+  AppStateStatus,
   Image,
   Linking,
   ScrollView,
@@ -12,11 +14,12 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useIsFocused } from '@react-navigation/native';
 import type { NativeStackScreenProps, NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { Colors } from '../constants/colors';
 import { ScanStackParamList, RootStackParamList, ROUTES } from '../navigation/routes';
 import { TriageCard } from '../components/common/TriageCard';
-import { ScreeningService } from '../api/screeningService';
+import { ScreeningService, PatientReferral } from '../api/screeningService';
 import { useApp } from '../context/AppContext';
 import { getDictionary } from '../constants/i18n';
 
@@ -24,36 +27,110 @@ type Props = NativeStackScreenProps<ScanStackParamList, 'ResultSummary'>;
 
 export const ResultSummaryScreen = ({ route, navigation }: Props) => {
   const insets = useSafeAreaInsets();
+  const isFocused = useIsFocused();
+  const [isAppActive, setIsAppActive] = useState(AppState.currentState === 'active');
   const { record, response } = route.params;
   const [openingPdf, setOpeningPdf] = useState(false);
+  const [requestingReverify, setRequestingReverify] = useState(false);
+  const [reverifySent, setReverifySent] = useState(false);
   const [showMask, setShowMask] = useState(true);
   const [viewMode, setViewMode] = useState<'framed' | 'roi'>('framed');
   const [doctorReview, setDoctorReview] = useState<any>(null);
+  const [referrals, setReferrals] = useState<PatientReferral[]>([]);
   const { language } = useApp();
   const t = getDictionary(language);
   const root = navigation.getParent()?.getParent<NativeStackNavigationProp<RootStackParamList>>();
 
+  const reportId = response.reportNumber || record.reportNumber || response.assessmentId || '';
+  const patientIdentifier = (response as any).patientIdentifier || record.patientIdentifier || '';
+  const isLocal = reportId.includes('LOCAL') || record.syncStatus === 'pending_upload';
+
   useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState: AppStateStatus) => {
+      setIsAppActive(nextState === 'active');
+    });
+    return () => sub.remove();
+  }, []);
+
+  // Foreground-only, focused-only polling (15s awaiting doctor review, 30s post-review so amendments & discontinued meds sync live)
+  useEffect(() => {
+    if (isLocal || !isFocused || !isAppActive) return;
     let isSubscribed = true;
-    const fetchReview = async () => {
+    const fetchReviewAndReferrals = async () => {
       try {
-        const rev = await ScreeningService.getLatestDoctorReview();
+        const [rev, refs] = await Promise.all([
+          ScreeningService.getLatestDoctorReview(reportId || undefined),
+          ScreeningService.getMyReferrals(),
+        ]);
+        if (isSubscribed && Array.isArray(refs)) {
+          setReferrals(refs);
+        }
         if (isSubscribed && rev) {
-          setDoctorReview(rev);
+          if (rev.reverificationRequested && !rev.hasReview) {
+            setDoctorReview(null);
+            setReverifySent(true);
+          } else if (rev.hasReview) {
+            if (!rev.reportNumber || !reportId || rev.reportNumber === reportId) {
+              setDoctorReview(rev);
+              setReverifySent(false);
+            }
+          }
         }
       } catch {
         // ignore offline
       }
     };
-    fetchReview();
-    const timer = setInterval(fetchReview, 4000);
+    fetchReviewAndReferrals();
+    const intervalMs = doctorReview?.hasReview ? 30000 : 15000;
+    const timer = setInterval(fetchReviewAndReferrals, intervalMs);
     return () => {
       isSubscribed = false;
       clearInterval(timer);
     };
-  }, []);
+  }, [isLocal, isFocused, isAppActive, reportId, doctorReview?.hasReview]);
+
+  const handleRequestReverify = () => {
+    if (isLocal || !patientIdentifier) {
+      Alert.alert('Offline Report', 'Connect to the Heal6 server to request a physician re-verification.');
+      return;
+    }
+    Alert.alert(
+      'Request Physician Re-Verification',
+      'Flag this scan for manual re-review by your attending physician?',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Send Request',
+          onPress: async () => {
+            setRequestingReverify(true);
+            try {
+              await ScreeningService.requestReverification(
+                patientIdentifier,
+                `Patient requested manual re-verification for report ${reportId}`,
+                reportId || undefined
+              );
+              setDoctorReview(null);
+              setReverifySent(true);
+              Alert.alert('Request Sent', 'Your attending physician has been notified in real time.');
+            } catch {
+              Alert.alert('Request Failed', 'Could not reach the clinical server. Please try again.');
+            } finally {
+              setRequestingReverify(false);
+            }
+          },
+        },
+      ]
+    );
+  };
 
   const openPdf = async () => {
+    if (isLocal) {
+      Alert.alert(
+        'Offline Local Screening',
+        'This screening was saved offline. Connect to the Heal6 clinical server to generate and download the official PDF report.'
+      );
+      return;
+    }
     setOpeningPdf(true);
     try {
       const url = await ScreeningService.getPdfLink(response.reportNumber || response.assessmentId);
@@ -79,23 +156,72 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
     .replace('Normal(Healthy skin)', 'Normal (Healthy skin)')
     .replace('Abnormal(Ulcer)', 'Abnormal (Ulcer)');
   const isNormalSkin = formattedClassification.includes('Normal') || !d?.woundDetected || isZeroWound;
-  const sinbadScore = sinbad?.totalScore ?? 0;
 
-  // Clinical data fallback: ConvNeXt confidence in Normal/Healthy skin if Area = 0
-  const healthySkinConfidence = 98.8;
-  const ulcerClassConfidence = 94.5;
-  const effectiveConfidence =
-    d?.convnextConfidence && d.convnextConfidence > 0
-      ? d.convnextConfidence
-      : isNormalSkin || isZeroWound
-      ? healthySkinConfidence
-      : ulcerClassConfidence;
-  const confidenceLabel = isNormalSkin || isZeroWound
-    ? `${effectiveConfidence}% (Healthy Skin)`
-    : `${effectiveConfidence}% (Ulcer Detection)`;
+  // Prefer attending physician's verified overrides across ALL top-level cards once signed off
+  const hasDocReview = Boolean(doctorReview?.hasReview);
+  const effectiveSinbad = hasDocReview && doctorReview?.sinbadBreakdown
+    ? {
+        ...(sinbad || {}),
+        ...doctorReview.sinbadBreakdown,
+        totalScore:
+          typeof doctorReview.finalScore === 'number'
+            ? doctorReview.finalScore
+            : (doctorReview.sinbadBreakdown.totalScore ?? sinbad?.totalScore ?? 0),
+      }
+    : sinbad;
+  const sinbadScore =
+    hasDocReview && typeof doctorReview.finalScore === 'number'
+      ? doctorReview.finalScore
+      : (effectiveSinbad?.totalScore ?? 0);
+  const effectiveCategory = hasDocReview
+    ? ((doctorReview.triageCategory ||
+        (sinbadScore >= 4
+          ? 'URGENT_ATTENTION'
+          : sinbadScore >= 2
+          ? 'ATTENTION_RECOMMENDED'
+          : 'LOW_CONCERN')) as any)
+    : record.triageStatus;
+  const effectiveRiskLevel =
+    hasDocReview && doctorReview.triageLevel
+      ? doctorReview.triageLevel
+      : (response.riskLevel || response.severityTier || '—');
+  const effectiveHealingTimeline =
+    hasDocReview && doctorReview.healingEstimateWeeks
+      ? doctorReview.healingEstimateWeeks
+      : (isNormalSkin ? 'Intact Skin' : sinbadScore >= 4 ? '20 - 28 Wks' : (sinbadScore >= 2 ? '8 - 12 Wks' : '3 - 4 Wks'));
+  const effectiveProtocol = hasDocReview
+    ? {
+        recommendation:
+          doctorReview.clinicalProtocol?.recommendation ||
+          (sinbadScore >= 4
+            ? 'Urgent physician-verified diabetic foot escalation. Arrange specialist / vascular evaluation immediately.'
+            : sinbadScore >= 2
+            ? 'Physician-verified moderate risk. Follow prescribed wound care, offloading, and scheduled clinic follow-up.'
+            : 'Physician-verified low risk. Continue daily foot checks, protective footwear, and routine glycemic control.'),
+        actionDeadline:
+          doctorReview.followUpDate
+            ? `Scheduled clinic follow-up: ${doctorReview.followUpDate}`
+            : (doctorReview.clinicalProtocol?.actionDeadline ||
+                (sinbadScore >= 4
+                  ? 'Seek Specialist / Vascular Care within 24-48 Hours'
+                  : sinbadScore >= 2
+                  ? 'Clinic Follow-Up within 7 Days'
+                  : 'Routine Preventive Diabetic Foot Care')),
+        doctorFeedback:
+          (typeof doctorReview.doctorNotes === 'string' && doctorReview.doctorNotes.trim().length > 0)
+            ? doctorReview.doctorNotes.trim()
+            : (doctorReview.clinicalProtocol?.doctorFeedback ||
+                'Reviewed and signed off by your attending physician. Follow the care directives below.'),
+      }
+    : p;
 
-  const reportId = response.reportNumber || record.reportNumber || response.assessmentId || '';
-  const isLocal = reportId.includes('LOCAL') || record.syncStatus === 'pending_upload';
+  // Report only real model confidence — never fabricate 98.8% / 94.5% fallbacks
+  const hasRealConfidence = typeof d?.convnextConfidence === 'number' && d.convnextConfidence > 0;
+  const confidenceLabel = hasRealConfidence
+    ? isNormalSkin || isZeroWound
+      ? `${d!.convnextConfidence}% (No Ulcer Flagged)`
+      : `${d!.convnextConfidence}% (Ulcer Screening)`
+    : 'N/A (Not Reported)';
 
   return (
     <ScrollView
@@ -158,11 +284,11 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
 
       {/* Clinical Triage Banner */}
       <TriageCard
-        category={record.triageStatus}
+        category={effectiveCategory}
         reportNumber={response.reportNumber}
         patientId={record.patientIdentifier}
         date={response.generatedAt}
-        score={sinbad?.totalScore}
+        score={sinbadScore}
       />
 
       {/* Non-Ulcerated Triage Explanation Banner (Resolves Normal Skin vs SINBAD Paradox) */}
@@ -223,9 +349,9 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
                 <Text style={styles.arucoText}>{t.arucoCalibrated || 'ArUco Calibrated'}</Text>
               </View>
             ) : (
-              <View style={[styles.arucoBadge, { backgroundColor: '#F1F5F9' }]}>
-                <Ionicons name="information-circle-outline" size={14} color={Colors.textSecondary} />
-                <Text style={[styles.arucoText, { color: Colors.textSecondary }]}>{t.standardScale || 'Standard Scale'}</Text>
+              <View style={[styles.arucoBadge, { backgroundColor: '#FEF3C7' }]}>
+                <Ionicons name="alert-circle-outline" size={14} color="#B45309" />
+                <Text style={[styles.arucoText, { color: '#B45309' }]}>Uncalibrated Estimate</Text>
               </View>
             )}
           </View>
@@ -358,64 +484,78 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
       {/* Key Clinical & AI Diagnostics */}
       <View style={styles.card}>
         <Text style={styles.sectionTitle}>Diagnostics & Measurements</Text>
-        <Row label="Risk Level" value={response.riskLevel || response.severityTier || '—'} />
-        <Row label="SINBAD Total" value={`${sinbad?.totalScore ?? 0} / 6`} />
+        <Row label="Risk Level" value={effectiveRiskLevel} />
+        <Row label="SINBAD Total" value={`${sinbadScore} / 6${hasDocReview ? ' (MD Verified)' : ''}`} />
         {d && (
           <>
-            <Row label="AI Classification" value={formattedClassification} />
+            <Row label="AI Screening Class" value={formattedClassification} />
             <Row label="Model Confidence" value={confidenceLabel} />
-            <Row label="Infection Probability" value={`${d.infectionRiskPercent}%`} />
-            <Row label="Estimated Wound Area" value={`${d.calculatedAreaCm2} cm²`} />
+            <Row label="Ulcer / Infection Signal" value={`${d.infectionRiskPercent}% (Confirm clinically)`} />
+            <Row
+              label="Estimated Wound Area"
+              value={`${d.calculatedAreaCm2} cm²${d.arucoDetected ? '' : ' (Uncalibrated)'}`}
+            />
             <Row label="Foot Coverage" value={`${d.coveragePercentage}%`} />
-            <Row label="Spatial Scale" value={d.arucoDetected ? `${d.pixelsPerCm} px/cm (ArUco)` : `${d.pixelsPerCm} px/cm (Auto-Scaled)`} />
+            <Row
+              label="Spatial Scale"
+              value={
+                d.arucoDetected
+                  ? `${d.pixelsPerCm} px/cm (ArUco 25mm)`
+                  : `${d.pixelsPerCm} px/cm (Uncalibrated Estimate)`
+              }
+            />
           </>
         )}
         <Row label="Assessment ID" value={response.assessmentId} />
       </View>
 
-      {/* 3D Volumetric Depth Metrology Card */}
+      {/* Estimated Depth (2D Visual Heuristic) Card */}
       {d?.volumetric && (
         <View style={styles.card}>
           <View style={styles.cardHeaderRow}>
-            <Text style={styles.sectionTitle}>3D Volumetric Depth Metrology</Text>
+            <Text style={styles.sectionTitle}>Estimated Depth (2D Visual Heuristic)</Text>
             <View style={styles.metrologyBadge}>
               <Ionicons name="cube-outline" size={13} color="#0284C7" />
               <Text style={styles.metrologyBadgeText}>
-                {d.volumetric.depth_classification || 'Stereo Metrology'}
+                {d.volumetric.depth_classification || '2D Heuristic'}
               </Text>
             </View>
           </View>
-          <Text style={styles.subText}>Automated depth profiling via photometric stereo metrology</Text>
+          <Text style={styles.subText}>
+            Approximated from a 2D photograph — not hardware depth or LiDAR. Confirm depth by clinical examination.
+          </Text>
 
           <View style={styles.metricGrid}>
             <View style={styles.metricBox}>
-              <Text style={styles.metricVal}>{d.volumetric.max_depth_mm ?? 2.0} mm</Text>
-              <Text style={styles.metricLabel}>Max Depth</Text>
+              <Text style={styles.metricVal}>{d.volumetric.max_depth_mm ?? 0.0} mm</Text>
+              <Text style={styles.metricLabel}>Est. Max Depth</Text>
             </View>
             <View style={styles.metricBox}>
-              <Text style={styles.metricVal}>{d.volumetric.mean_depth_mm ?? 1.2} mm</Text>
-              <Text style={styles.metricLabel}>Mean Depth</Text>
+              <Text style={styles.metricVal}>{d.volumetric.mean_depth_mm ?? 0.0} mm</Text>
+              <Text style={styles.metricLabel}>Est. Mean Depth</Text>
             </View>
             <View style={styles.metricBox}>
-              <Text style={styles.metricVal}>{d.volumetric.wound_volume_cm3 ?? 0.08} cm³</Text>
-              <Text style={styles.metricLabel}>Ulcer Volume</Text>
+              <Text style={styles.metricVal}>{d.volumetric.wound_volume_cm3 ?? 0.0} cm³</Text>
+              <Text style={styles.metricLabel}>Est. Volume</Text>
             </View>
           </View>
         </View>
       )}
 
       {/* SINBAD 6-Factor Breakdown Grid */}
-      {sinbad && (
+      {effectiveSinbad && (
         <View style={styles.card}>
-          <Text style={styles.sectionTitle}>SINBAD Scoring Breakdown</Text>
+          <Text style={styles.sectionTitle}>
+            {hasDocReview ? 'SINBAD Scoring Breakdown (MD Verified)' : 'SINBAD Scoring Breakdown'}
+          </Text>
           <View style={styles.sinbadGrid}>
             {[
-              { name: 'Site', score: sinbad.siteScore, desc: sinbad.siteScore ? 'Midfoot / Hindfoot' : 'Forefoot' },
-              { name: 'Ischemia', score: sinbad.ischemiaScore, desc: sinbad.ischemiaScore ? 'Pulse reduced' : 'Intact pulses' },
-              { name: 'Neuropathy', score: sinbad.neuropathyScore, desc: sinbad.neuropathyScore ? 'Loss of sensation' : 'Intact sensation' },
-              { name: 'Bacterial Infection', score: sinbad.infectionScore, desc: sinbad.infectionScore ? 'Present' : 'None detected' },
-              { name: 'Area', score: sinbad.areaScore, desc: sinbad.areaScore ? '≥ 1 cm²' : '< 1 cm²' },
-              { name: 'Depth', score: sinbad.depthScore, desc: sinbad.depthScore ? 'Subcutaneous / Deep' : 'Superficial' },
+              { name: 'Site', score: effectiveSinbad.siteScore ?? 0, desc: effectiveSinbad.siteScore ? 'Midfoot / Hindfoot' : 'Forefoot' },
+              { name: 'Ischemia', score: effectiveSinbad.ischemiaScore ?? 0, desc: effectiveSinbad.ischemiaScore ? 'Pulse reduced' : 'Intact pulses' },
+              { name: 'Neuropathy', score: effectiveSinbad.neuropathyScore ?? 0, desc: effectiveSinbad.neuropathyScore ? 'Loss of sensation' : 'Intact sensation' },
+              { name: 'Bacterial Infection', score: effectiveSinbad.infectionScore ?? 0, desc: effectiveSinbad.infectionScore ? 'Present' : 'None detected' },
+              { name: 'Area', score: effectiveSinbad.areaScore ?? 0, desc: effectiveSinbad.areaScore ? '≥ 1 cm²' : '< 1 cm²' },
+              { name: 'Depth', score: effectiveSinbad.depthScore ?? 0, desc: effectiveSinbad.depthScore ? 'Subcutaneous / Deep' : 'Superficial' },
             ].map((item, idx) => (
               <View key={idx} style={styles.sinbadItem}>
                 <View style={styles.sinbadTop}>
@@ -447,18 +587,20 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
       )}
 
       {/* Recommended Clinical Protocol */}
-      {p && (
+      {effectiveProtocol && (
         <View style={[styles.card, { borderColor: Colors.primaryTeal }]}>
           <View style={styles.actionHeader}>
             <Ionicons name="medical-outline" size={20} color={Colors.primaryTeal} />
-            <Text style={[styles.sectionTitle, { marginBottom: 0, marginLeft: 8 }]}>Recommended Care Protocol</Text>
+            <Text style={[styles.sectionTitle, { marginBottom: 0, marginLeft: 8 }]}>
+              {hasDocReview ? 'Physician-Verified Care Protocol' : 'Recommended Care Protocol'}
+            </Text>
           </View>
-          <Text style={styles.actionTitle}>{p.recommendation}</Text>
+          <Text style={styles.actionTitle}>{effectiveProtocol.recommendation}</Text>
           <View style={styles.deadlinePill}>
             <Ionicons name="time-outline" size={14} color={Colors.primaryTeal} />
-            <Text style={styles.deadlineText}>{p.actionDeadline}</Text>
+            <Text style={styles.deadlineText}>{effectiveProtocol.actionDeadline}</Text>
           </View>
-          <Text style={styles.protocolBody}>{p.doctorFeedback}</Text>
+          <Text style={styles.protocolBody}>{effectiveProtocol.doctorFeedback}</Text>
         </View>
       )}
 
@@ -472,25 +614,35 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
         <View style={styles.healingRow}>
           <View style={styles.healingStatBox}>
             <Text style={styles.healingStatVal}>
-              {sinbadScore >= 4 ? '20 - 28 Wks' : (sinbadScore >= 2 ? '8 - 12 Wks' : '3 - 4 Wks')}
+              {effectiveHealingTimeline}
             </Text>
-            <Text style={styles.healingStatLabel}>Estimated Healing</Text>
+            <Text style={styles.healingStatLabel}>
+              {hasDocReview ? 'Physician Est. Timeline' : 'Illustrative Timeline'}
+            </Text>
           </View>
           <View style={styles.healingStatBox}>
             <Text style={[styles.healingStatVal, { color: isNormalSkin ? Colors.success : Colors.warning }]}>
-              {isNormalSkin ? '0.0 cm²' : `${d?.calculatedAreaCm2?.toFixed(2) || '2.45'} cm²`}
+              {isNormalSkin ? '0.0 cm²' : `${d?.calculatedAreaCm2 != null ? d.calculatedAreaCm2.toFixed(2) : '0.00'} cm²`}
             </Text>
-            <Text style={styles.healingStatLabel}>Current Wound Area</Text>
+            <Text style={styles.healingStatLabel}>
+              {d?.arucoDetected ? 'Calibrated Area' : 'Uncalibrated Area Est.'}
+            </Text>
           </View>
         </View>
 
-        {/* Multi-Tissue Bar */}
+        {/* Multi-Tissue Bar (only render active proportions; intact skin shows 100% healthy bar) */}
         <Text style={[styles.subText, { marginTop: 10, marginBottom: 6 }]}>Sub-Tissue Segmentation Breakdown:</Text>
-        <View style={styles.tissueBarContainer}>
-          <View style={[styles.tissueBarSegment, { flex: Math.max(gran, 1), backgroundColor: '#F472B6' }]} />
-          <View style={[styles.tissueBarSegment, { flex: Math.max(slough, 1), backgroundColor: '#FACC15' }]} />
-          <View style={[styles.tissueBarSegment, { flex: Math.max(necrotic, 1), backgroundColor: '#374151' }]} />
-        </View>
+        {isZeroWound ? (
+          <View style={styles.tissueBarContainer}>
+            <View style={[styles.tissueBarSegment, { flex: 1, backgroundColor: '#10B981' }]} />
+          </View>
+        ) : (
+          <View style={styles.tissueBarContainer}>
+            {gran > 0 && <View style={[styles.tissueBarSegment, { flex: gran, backgroundColor: '#F472B6' }]} />}
+            {slough > 0 && <View style={[styles.tissueBarSegment, { flex: slough, backgroundColor: '#FACC15' }]} />}
+            {necrotic > 0 && <View style={[styles.tissueBarSegment, { flex: necrotic, backgroundColor: '#374151' }]} />}
+          </View>
+        )}
         <View style={styles.tissueLegendRow}>
           <View style={styles.tissueLegendItem}>
             <View style={[styles.legendDot, { backgroundColor: '#F472B6' }]} />
@@ -506,6 +658,56 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
           </View>
         </View>
       </View>
+
+      {/* Specialist Vascular Directive Banner (if doctor dispatched one) */}
+      {referrals.length > 0 && (() => {
+        const ref = referrals[0];
+        const isStat = String(ref.priority || '').toLowerCase() === 'stat';
+        return (
+          <View style={[styles.card, { borderColor: isStat ? '#EF4444' : '#F59E0B', backgroundColor: isStat ? '#FEF2F2' : '#FFFBEB', borderWidth: 1.5 }]}>
+            <View style={styles.cardHeaderRow}>
+              <Text style={[styles.sectionTitle, { color: isStat ? '#B91C1C' : '#B45309', marginBottom: 0 }]}>
+                Vascular Specialist Directive ({String(ref.priority || 'EXPEDITED').toUpperCase()})
+              </Text>
+              <Text style={{ fontSize: 10.5, fontWeight: '800', color: '#64748B' }}>{ref.referralCode}</Text>
+            </View>
+            <Text style={{ fontSize: 13.5, fontWeight: '800', color: '#0F172A', marginTop: 6 }}>
+              {ref.departmentLabel}
+            </Text>
+            <Text style={{ fontSize: 11, color: '#64748B', marginTop: 2, marginBottom: 6 }}>
+              Ordered by {ref.physicianName} · {new Date(ref.createdAt).toLocaleString()}
+            </Text>
+            {!!ref.clinicalNotes && (
+              <Text style={{ fontSize: 12, lineHeight: 17, color: '#334155', marginBottom: 10 }}>
+                {ref.clinicalNotes}
+              </Text>
+            )}
+            <TouchableOpacity
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 6,
+                backgroundColor: isStat ? '#DC2626' : '#D97706',
+                paddingVertical: 10,
+                borderRadius: 10,
+              }}
+              onPress={() =>
+                root?.navigate(ROUTES.APPOINTMENT, {
+                  isPriority: true,
+                  patientIdentifier: patientIdentifier || ref.patientId,
+                })
+              }
+              activeOpacity={0.85}
+            >
+              <Ionicons name="calendar-outline" size={16} color={Colors.white} />
+              <Text style={{ color: Colors.white, fontSize: 12.5, fontWeight: '800' }}>
+                Request Priority Consultation
+              </Text>
+            </TouchableOpacity>
+          </View>
+        );
+      })()}
 
       {/* Attending Physician Assessment & Prescriptions (Closed Loop Sync) */}
       {doctorReview?.hasReview ? (
@@ -634,6 +836,28 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
         </Text>
       </TouchableOpacity>
 
+      {!isLocal && (
+        <TouchableOpacity
+          style={[styles.outlineBtn, { marginTop: 10, marginBottom: 4, borderColor: reverifySent ? '#10B981' : '#0D9488' }]}
+          onPress={handleRequestReverify}
+          disabled={requestingReverify || reverifySent}
+          activeOpacity={0.85}
+        >
+          <Ionicons
+            name={reverifySent ? 'checkmark-circle-outline' : 'refresh-circle-outline'}
+            size={18}
+            color={reverifySent ? '#10B981' : Colors.primaryTeal}
+          />
+          <Text style={[styles.outlineText, reverifySent && { color: '#10B981' }]}>
+            {requestingReverify
+              ? 'Sending Re-Verification Request...'
+              : reverifySent
+              ? 'Re-Verification Requested — Awaiting Doctor'
+              : 'Request Physician Re-Verification'}
+          </Text>
+        </TouchableOpacity>
+      )}
+
       <View style={styles.navButtonsRow}>
         <TouchableOpacity
           style={[styles.outlineBtn, { flex: 1, marginRight: 6 }]}
@@ -657,7 +881,9 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
       {/* Medical Disclaimer */}
       <View style={styles.disclaimer}>
         <Ionicons name="shield-checkmark-outline" size={20} color={Colors.textSecondary} />
-        <Text style={styles.disclaimerText}>{t.disclaimer}</Text>
+        <Text style={styles.disclaimerText}>
+          {t.disclaimer || 'Screening aid only — not a standalone medical diagnosis. Always consult a licensed physician for clinical diagnosis and treatment.'}
+        </Text>
       </View>
     </ScrollView>
   );

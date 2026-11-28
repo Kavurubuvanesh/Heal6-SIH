@@ -9,23 +9,40 @@ export default function ReportFooter({ data }) {
 
       {/* Dynamic Model Architecture Details */}
       <div className="w-full md:w-1/2">
-        <h3 className="font-extrabold text-gray-900 text-lg">Heal6 Unified Risk Index Engine</h3>
-        <p className="text-xs text-gray-500 mt-1">Ensemble Deep Learning Diagnostic Model (SOTA UNet++ & ConvNeXt)</p>
-        <p className="text-[10px] text-gray-400 mt-4 leading-relaxed pr-4 border-l-2 border-teal-500 pl-3">
-          <strong>Medical Disclaimer:</strong> This Diabetic Foot Risk Analysis report utilizes the Heal6 Edge AI framework to estimate
-          probabilities of ulceration, ischemia, and infection spread based on the IWGDF SINBAD classification system. While reviewed by a physician,
-          the AI estimations (including sub-tissue mapping and healing timelines) are based on visual data and statistical modeling.
-          If you experience sudden severe pain, fever, or notice red streaks spreading from the wound, seek emergency medical care immediately.
+        <h3 className="font-extrabold text-gray-900 text-lg">Heal6 Screening Support Engine</h3>
+        <p className="text-xs text-gray-500 mt-1">Automated Visual Screening Aid (ConvNeXt &amp; UNet++ — Not a Standalone Medical Diagnosis)</p>
+        <p className="text-[10px] text-gray-500 mt-4 leading-relaxed pr-4 border-l-2 border-teal-500 pl-3">
+          <strong>Medical Disclaimer:</strong>{' '}
+          {data?.verifiedByDoctor
+            ? `This screening report has been reviewed by ${data?.reviewingPhysician || 'an attending physician'}. Automated visual measurements (wound area, tissue ratios, and illustrative timelines) remain decision-support estimates and should be correlated with in-person examination.`
+            : 'Preliminary AI screening report — NOT YET REVIEWED BY A PHYSICIAN and NOT a medical diagnosis. Automated visual scores, tissue estimates, and uncalibrated area measurements cannot replace an in-person clinical exam.'}{' '}
+          If you experience sudden severe pain, fever, chills, or red streaks spreading from the foot, seek emergency medical care immediately.
         </p>
       </div>
 
       {/* Dynamic Doctor Signature Block */}
       <div className="w-full md:w-1/3 text-right">
-        <div className="inline-block border-b-2 border-gray-300 pb-2 mb-2 min-w-[200px]">
-          <span className="font-signature text-3xl text-gray-800 opacity-80">Dr. S. Sharma</span>
-        </div>
-        <p className="font-bold text-gray-900 text-sm">Dr. S. Sharma, MD, Podiatry</p>
-        <p className="text-xs text-gray-500">Reviewing Physician • {today}</p>
+        {data?.verifiedByDoctor ? (
+          <>
+            <div className="inline-block border-b-2 border-gray-300 pb-2 mb-2 min-w-[200px]">
+              <span className="font-signature text-3xl text-gray-800 opacity-80">
+                {data?.reviewingPhysician || 'Attending Physician'}
+              </span>
+            </div>
+            <p className="font-bold text-gray-900 text-sm">{data?.reviewingPhysician || 'Attending Physician'}</p>
+            <p className="text-xs text-emerald-700 font-semibold">Physician Reviewed • {today}</p>
+          </>
+        ) : (
+          <>
+            <div className="inline-block border-b-2 border-dashed border-amber-300 pb-2 mb-2 min-w-[200px]">
+              <span className="text-xs font-mono uppercase tracking-wider text-amber-600 font-bold">
+                Pending Physician Sign-Off
+              </span>
+            </div>
+            <p className="font-bold text-gray-700 text-sm">Preliminary AI Screening (Unverified)</p>
+            <p className="text-xs text-gray-500">Generated {today} • Awaiting Clinician Review</p>
+          </>
+        )}
       </div>
 
     </div>

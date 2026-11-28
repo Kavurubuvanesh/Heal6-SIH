@@ -23,7 +23,6 @@ export default function ImageUploaderCard({
   woundArea = 2.45
 }) {
   const [isDragging, setIsDragging] = useState(false)
-  const [showLaserScan, setShowLaserScan] = useState(true)
   const fileInputRef = useRef(null)
 
   const handleDragOver = (e) => {
@@ -84,11 +83,20 @@ export default function ImageUploaderCard({
 
       {/* Main Drag-and-Drop Zone with Dashed Teal Border */}
       <div
+        role="button"
+        tabIndex={0}
+        aria-label="Upload clinical foot photograph"
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
         onClick={() => fileInputRef.current?.click()}
-        className={`relative group rounded-2xl border-2 border-dashed transition-all cursor-pointer p-3 sm:p-4 flex flex-col items-center justify-center text-center ${
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault()
+            fileInputRef.current?.click()
+          }
+        }}
+        className={`relative group rounded-2xl border-2 border-dashed transition-all cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0d9488] p-3 sm:p-4 flex flex-col items-center justify-center text-center ${
           isDragging
             ? 'border-[#0d9488] bg-[#0d9488]/10 scale-[1.01]'
             : 'border-[#0d9488]/40 bg-[#0d9488]/5 dark:bg-teal-950/20 hover:border-[#0d9488] hover:bg-[#0d9488]/8 dark:hover:bg-teal-950/30'
@@ -122,8 +130,8 @@ export default function ImageUploaderCard({
             </div>
           )}
 
-          {/* LASER SCAN LINE */}
-          {(isAnalyzing || showLaserScan) && (
+          {/* LASER SCAN LINE — active only during live analysis */}
+          {isAnalyzing && (
             <div className="absolute inset-x-0 h-1 bg-gradient-to-r from-transparent via-[#0d9488] to-transparent animate-laser pointer-events-none shadow-[0_0_12px_#0d9488]" />
           )}
 
@@ -150,8 +158,10 @@ export default function ImageUploaderCard({
           <span className="text-xs font-bold text-slate-800 dark:text-slate-100 font-mono">Standard Photo</span>
         </div>
         <div className="p-2.5 rounded-2xl bg-white/70 dark:bg-[#0e120f]/80 border border-slate-200/70 dark:border-white/5 flex flex-col items-center justify-center shadow-xs">
-          <span className="text-[10px] uppercase font-mono font-bold text-slate-400 dark:text-slate-500">Lighting</span>
-          <span className="text-xs font-bold text-[#12464e] dark:text-[#aceba7] font-mono">96% Optimal</span>
+          <span className="text-[10px] uppercase font-mono font-bold text-slate-400 dark:text-slate-500">Quality Gate</span>
+          <span className="text-xs font-bold text-[#12464e] dark:text-[#aceba7] font-mono">
+            {imageSrc ? 'Checked on Run' : 'Awaiting Photo'}
+          </span>
         </div>
         <div className="p-2.5 rounded-2xl bg-white/70 dark:bg-[#0e120f]/80 border border-slate-200/70 dark:border-white/5 flex flex-col items-center justify-center shadow-xs">
           <span className="text-[10px] uppercase font-mono font-bold text-slate-400 dark:text-slate-500">CV Pipeline</span>

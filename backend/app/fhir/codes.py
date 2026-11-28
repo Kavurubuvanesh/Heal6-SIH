@@ -9,12 +9,13 @@ SYSTEM_SNOMED = "http://snomed.info/sct"
 SYSTEM_UCUM = "http://unitsofmeasure.org"
 SYSTEM_ICD10 = "http://hl7.org/fhir/sid/icd-10"
 SYSTEM_HEAL6 = "https://heal6.health/identifiers"
+SYSTEM_HEAL6_METRICS = "https://heal6.health/fhir/CodeSystem/wound-metrics"
 
-# LOINC Standard Observations
+# Verified LOINC & Heal6 Clinical Observation Codes (zero misassigned lab LOINC codes)
 LOINC_WOUND_NOTE = {
     "system": SYSTEM_LOINC,
-    "code": "72230-6",
-    "display": "Wound assessment and evaluation note"
+    "code": "39135-9",
+    "display": "Wound assessment"
 }
 
 LOINC_WOUND_AREA = {
@@ -24,27 +25,27 @@ LOINC_WOUND_AREA = {
 }
 
 LOINC_GRANULATION_PERCENT = {
-    "system": SYSTEM_LOINC,
-    "code": "72372-6",
-    "display": "Granulation tissue % in wound bed"
+    "system": SYSTEM_HEAL6_METRICS,
+    "code": "TISSUE-GRANULATION-PCT",
+    "display": "Granulation tissue percentage in wound bed (UNet++ estimate)"
 }
 
 LOINC_SLOUGH_PERCENT = {
-    "system": SYSTEM_LOINC,
-    "code": "72371-8",
-    "display": "Slough tissue % in wound bed"
+    "system": SYSTEM_HEAL6_METRICS,
+    "code": "TISSUE-SLOUGH-PCT",
+    "display": "Slough tissue percentage in wound bed (UNet++ estimate)"
 }
 
 LOINC_NECROTIC_PERCENT = {
-    "system": SYSTEM_LOINC,
-    "code": "72370-0",
-    "display": "Necrotic tissue % in wound bed"
+    "system": SYSTEM_HEAL6_METRICS,
+    "code": "TISSUE-NECROTIC-PCT",
+    "display": "Necrotic eschar tissue percentage in wound bed (UNet++ estimate)"
 }
 
 LOINC_BACTERIAL_EVIDENCE = {
-    "system": SYSTEM_LOINC,
-    "code": "89252-1",
-    "display": "Evidence of bacterial infection in wound"
+    "system": SYSTEM_HEAL6_METRICS,
+    "code": "VISUAL-ULCER-SIGNAL-PCT",
+    "display": "AI visual ulcer / infection screening signal (requires clinical confirmation)"
 }
 
 LOINC_HBA1C = {
@@ -55,8 +56,14 @@ LOINC_HBA1C = {
 
 LOINC_SINBAD_SCORE = {
     "system": SYSTEM_LOINC,
-    "code": "98124-1",
-    "display": "Diabetic foot ulcer SINBAD clinical scoring system total"
+    "code": "39135-9",
+    "display": "Wound assessment (IWGDF SINBAD composite score)"
+}
+
+HEAL6_SINBAD_METRIC = {
+    "system": SYSTEM_HEAL6_METRICS,
+    "code": "IWGDF-SINBAD-TOTAL",
+    "display": "IWGDF SINBAD 6-Factor Clinical Score (0-6)"
 }
 
 # SNOMED CT Diagnostic & Anatomical Concepts

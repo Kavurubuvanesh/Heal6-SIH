@@ -9,9 +9,14 @@ Tests:
 """
 
 import json
-import pytest
+import os
+import sys
 import numpy as np
 from fastapi.testclient import TestClient
+
+_backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _backend_dir not in sys.path:
+    sys.path.insert(0, _backend_dir)
 
 from app.main import app
 from app.ml_engine.federated_engine import (
@@ -88,9 +93,17 @@ def test_hmac_signature_validation():
     assert coord.verify_update_signature("NODE-APOLLO-CHE", payload_data, tampered_sig) is False
 
 
+def _doc_headers():
+    from app.core.security import create_access_token
+    tok = create_access_token(
+        data={"sub": "dr.sharma@heal6.health", "name": "Dr. Sharma", "role": "Attending Specialist"}
+    )
+    return {"Authorization": f"Bearer {tok}"}
+
+
 def test_api_federated_status():
     """Verify /api/v1/federated/status returns correct schema and privacy budget."""
-    response = client.get("/api/v1/federated/status")
+    response = client.get("/api/v1/federated/status", headers=_doc_headers())
     assert response.status_code == 200
     data = response.json()
     assert data["status"] == "ONLINE"
@@ -103,7 +116,7 @@ def test_api_federated_status():
 
 def test_api_federated_nodes():
     """Verify /api/v1/federated/nodes lists registered hospital centers."""
-    response = client.get("/api/v1/federated/nodes")
+    response = client.get("/api/v1/federated/nodes", headers=_doc_headers())
     assert response.status_code == 200
     data = response.json()
     assert data["total_nodes"] == 4
@@ -116,11 +129,11 @@ def test_api_federated_nodes():
 
 def test_api_federated_round_initiation():
     """Verify POST /api/v1/federated/round/initiate advances the round."""
-    # Get initial round
-    status_before = client.get("/api/v1/federated/status").json()
+    hdrs = _doc_headers()
+    status_before = client.get("/api/v1/federated/status", headers=hdrs).json()
     round_before = status_before["current_round"]
 
-    init_response = client.post("/api/v1/federated/round/initiate")
+    init_response = client.post("/api/v1/federated/round/initiate", headers=hdrs)
     assert init_response.status_code == 200
     res_data = init_response.json()
     assert res_data["success"] is True
@@ -130,7 +143,7 @@ def test_api_federated_round_initiation():
 
 def test_api_federated_trajectory():
     """Verify /api/v1/federated/trajectory returns historical rounds."""
-    response = client.get("/api/v1/federated/trajectory")
+    response = client.get("/api/v1/federated/trajectory", headers=_doc_headers())
     assert response.status_code == 200
     data = response.json()
     assert data["total_rounds"] >= 4
@@ -162,11 +175,12 @@ def test_api_submit_node_update():
         "hmac_signature": valid_sig
     }
 
-    response = client.post("/api/v1/federated/node/submit-update", json=payload)
+    hdrs = _doc_headers()
+    response = client.post("/api/v1/federated/node/submit-update", json=payload, headers=hdrs)
     assert response.status_code == 200
     assert response.json()["status"] == "ACCEPTED"
 
     # Test invalid signature fails
     payload["hmac_signature"] = "0" * 64
-    fail_response = client.post("/api/v1/federated/node/submit-update", json=payload)
+    fail_response = client.post("/api/v1/federated/node/submit-update", json=payload, headers=hdrs)
     assert fail_response.status_code == 401

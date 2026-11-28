@@ -1,0 +1,96 @@
+name: Heal6 CI — Full-Stack Verification
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  backend:
+    name: Backend API, Migrations & E2E Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install CPU-only PyTorch & test dependencies
+        run: |
+          pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.2.0,<2.7.0" "torchvision>=0.17.0,<0.22.0"
+          pip install -r requirements-dev.txt
+      - name: Python syntax check
+        run: python -m compileall -q app alembic scripts
+      - name: Verify Alembic migration on fresh DB
+        env:
+          DATABASE_URL: sqlite+aiosqlite:///./ci_alembic_test.db
+        run: |
+          alembic upgrade head
+          rm -f ci_alembic_test.db
+      - name: Run isolated backend test suite
+        run: |
+          pytest -v \
+            tests/test_main_chain_e2e.py \
+            tests/test_security_auth.py \
+            tests/test_stream.py \
+            tests/test_clinical_rag.py \
+            tests/test_federated.py \
+            tests/test_fhir.py \
+            tests/test_persistence.py \
+            tests/test_depth_metrology.py
+
+  doctor-portal:
+    name: Doctor Portal Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: doctor_web_frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: doctor_web_frontend/package-lock.json
+      - run: npm ci || npm install
+      - run: npm run build
+
+  patient-web:
+    name: Patient Web Lint & Build (with ONNX WASM)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: heal6-patient-app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: heal6-patient-app/package-lock.json
+      - run: npm ci || npm install
+      - run: npm run lint
+      - run: npm run build
+      - name: Verify ONNX WASM binaries copied into dist/ort-wasm
+        run: ls -la dist/ort-wasm/ort-wasm-simd-threaded.wasm
+
+  mobile:
+    name: Mobile App TypeScript Check
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - run: npm ci || npm install
+      - run: npx tsc --noEmit

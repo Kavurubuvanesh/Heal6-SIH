@@ -20,11 +20,11 @@ export const ImageReviewScreen = ({ route, navigation }: Props) => {
   const [activeMode, setActiveMode] = useState<'proper' | 'full'>('proper');
   const activeUri = activeMode === 'proper' ? imageUri : (originalUri || imageUri);
 
-  // Pre-confirmed by default to enable smooth, unblocked clinical intake
+  // Blur check required; ArUco marker is optional so home patients without a printed marker are never blocked
   const [blurConfirmed, setBlurConfirmed] = useState(true);
-  const [markerConfirmed, setMarkerConfirmed] = useState(true);
+  const [markerConfirmed, setMarkerConfirmed] = useState(false);
 
-  const canProceed = blurConfirmed && markerConfirmed;
+  const canProceed = blurConfirmed;
 
   return (
     <View style={styles.container}>
@@ -90,7 +90,7 @@ export const ImageReviewScreen = ({ route, navigation }: Props) => {
             <Ionicons name="checkmark-circle" size={14} color="#0D9488" />
             <Text style={styles.aspectBadgeText}>
               {activeMode === 'proper'
-                ? (t.calibratedBadge || 'Framed 3:4 Wound Area · Calibrated')
+                ? (t.calibratedBadge || 'Ready for Cloud Calibration Check')
                 : 'Full Sensor Frame'}
             </Text>
           </View>

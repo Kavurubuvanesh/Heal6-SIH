@@ -55,20 +55,21 @@ export async function saveOfflineAssessment(assessmentData, imageFileOrBlob = nu
   })
 }
 
+let isSyncInFlight = false
+
 /**
- * Retrieves all pending unsynced assessments.
+ * Retrieves all pending unsynced assessments using the sync_status index.
  */
 export async function getPendingAssessments() {
   const db = await openDB()
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, 'readonly')
     const store = tx.objectStore(STORE_NAME)
-    const request = store.getAll()
+    const idx = store.index('sync_status')
+    const request = idx.getAll('PENDING_SYNC')
 
     request.onsuccess = () => {
-      const all = request.result || []
-      const pending = all.filter(r => r.sync_status === 'PENDING_SYNC')
-      resolve(pending)
+      resolve(request.result || [])
     }
     request.onerror = (e) => reject(e.target.error)
   })
@@ -110,52 +111,64 @@ export async function markAssessmentSynced(id, cloudResponse = null) {
  * Synchronizes all pending offline assessments to the FastAPI backend.
  */
 export async function syncPendingAssessmentsToCloud(apiUploadFn) {
-  const pending = await getPendingAssessments()
-  if (pending.length === 0) return { count: 0, synced: 0 }
+  if (isSyncInFlight) return { count: 0, synced: 0, skipped: true }
+  isSyncInFlight = true
+  try {
+    const pending = await getPendingAssessments()
+    if (pending.length === 0) return { count: 0, synced: 0 }
 
-  console.log(`🔄 [Heal6 Sync] Attempting to synchronize ${pending.length} offline assessments to cloud...`)
-  let syncedCount = 0
+    console.log(`🔄 [Heal6 Sync] Attempting to synchronize ${pending.length} offline assessments to cloud...`)
+    let syncedCount = 0
+    const syncedResults = []
 
-  for (const record of pending) {
-    try {
-      const a = record.assessment
-      const payload = {
-        imageFile: record.imageBlob,
-        isHindfoot: a.radarData?.[0]?.value > 0 || a.siteScore === 1,
-        hasIschemia: a.radarData?.[1]?.value > 0 || a.ischemiaScore === 1,
-        hasNeuropathy: a.radarData?.[2]?.value > 0 || a.neuropathyScore === 1,
-        isDeep: a.radarData?.[5]?.value > 0 || a.depthScore === 1,
-        name: a.patientName || a.name,
-        age: a.patientAge || a.age,
-        gender: a.patientGender || a.gender,
-        diabetesType: a.diabetesType,
-        id: a.id,
-        patientId: a.id,
-        locationLabel: a.locationLabel
+    for (const record of pending) {
+      try {
+        const a = record.assessment
+        const payload = {
+          imageFile: record.imageBlob,
+          isHindfoot: a.radarData?.[0]?.value > 0 || a.siteScore === 1,
+          hasIschemia: a.radarData?.[1]?.value > 0 || a.ischemiaScore === 1,
+          hasNeuropathy: a.radarData?.[2]?.value > 0 || a.neuropathyScore === 1,
+          isDeep: a.radarData?.[5]?.value > 0 || a.depthScore === 1,
+          name: a.patientName || a.name,
+          age: a.patientAge || a.age,
+          gender: a.patientGender || a.gender,
+          diabetesType: a.diabetesType,
+          id: a.id,
+          patientId: a.id,
+          locationLabel: a.locationLabel
+        }
+
+        const res = await apiUploadFn(record.imageBlob, payload)
+
+        if (res && (res.success || res.reportNumber || res.assessmentId || res.patient_id || res.id)) {
+          const cloudData = res.data || res
+          await markAssessmentSynced(record.id, cloudData)
+          syncedCount++
+          syncedResults.push({ localId: record.id, cloudResponse: cloudData })
+          console.log(`✅ [Heal6 Sync] Successfully synced offline record ${record.id} to cloud.`)
+        }
+      } catch (err) {
+        console.warn(`⚠️ [Heal6 Sync] Failed to sync record ${record.id}:`, err)
       }
-
-      const res = await apiUploadFn(record.imageBlob, payload)
-
-      if (res && (res.success || res.reportNumber || res.assessmentId || res.patient_id || res.id)) {
-        await markAssessmentSynced(record.id, res.data || res)
-        syncedCount++
-        console.log(`✅ [Heal6 Sync] Successfully synced offline record ${record.id} to cloud.`)
-      }
-    } catch (err) {
-      console.warn(`⚠️ [Heal6 Sync] Failed to sync record ${record.id}:`, err)
     }
-  }
 
-  return { count: pending.length, synced: syncedCount }
+    return { count: pending.length, synced: syncedCount, syncedResults }
+  } finally {
+    isSyncInFlight = false
+  }
 }
 
 /**
  * Registers automatic background synchronization when the browser reconnects to internet.
+ * Returns an unregister cleanup function.
  */
 export function registerAutoSync(apiUploadFn, onSyncComplete = null) {
-  window.addEventListener('online', async () => {
+  const onOnline = async () => {
     console.log('🌐 [Heal6 Network] Online connection restored! Triggering cloud synchronization...')
     const result = await syncPendingAssessmentsToCloud(apiUploadFn)
     if (onSyncComplete) onSyncComplete(result)
-  })
+  }
+  window.addEventListener('online', onOnline)
+  return () => window.removeEventListener('online', onOnline)
 }

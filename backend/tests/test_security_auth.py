@@ -128,7 +128,21 @@ def test_verify_active_session():
     assert fail_res.status_code == 401
 
 def test_staff_directory_endpoint():
-    response = client.get("/api/v1/auth/staff-directory")
+    # Unauthenticated access must be denied (RBAC)
+    unauth = client.get("/api/v1/auth/staff-directory")
+    assert unauth.status_code == 401
+
+    login_res = client.post(
+        "/api/v1/auth/login",
+        json={"email": "dr.chen@heal6.health", "password": "Vascular@STAT2026"}
+    )
+    assert login_res.status_code == 200
+    token = login_res.json()["access_token"]
+
+    response = client.get(
+        "/api/v1/auth/staff-directory",
+        headers={"Authorization": f"Bearer {token}"}
+    )
     assert response.status_code == 200
     staff = response.json()["staff"]
     assert len(staff) >= 3

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useCallback } from 'react'
 import {
   X,
   Download,
@@ -13,66 +13,66 @@ import {
   Cpu,
   Activity,
   CheckCircle2,
-  RefreshCw
+  RefreshCw,
+  AlertTriangle
 } from 'lucide-react'
 import { fetchFhirBundle, getFhirDownloadUrl } from '../services/api'
 
 export default function FhirExportModal({
   isOpen,
   onClose,
-  patient,
-  sinbadScore = 4,
-  woundArea = 2.45,
-  infectionRisk = 78.4
+  patient
 }) {
   const [activeTab, setActiveTab] = useState('json')
   const [loading, setLoading] = useState(true)
+  const [errorMsg, setErrorMsg] = useState('')
   const [bundle, setBundle] = useState(null)
   const [copied, setCopied] = useState(false)
   const [rawText, setRawText] = useState('')
 
-  const safePatient = patient || {
-    id: 'DFU-8842',
-    name: 'Carlos Mendez',
-    gender: 'Male',
-    diabetesType: 'Type 2 DM (14 yrs)',
-    hba1c: '8.5%',
-    locationLabel: 'Right Plantar Hindfoot Ulcer'
-  }
+  const patientId = patient?.id || ''
 
-  useEffect(() => {
-    if (!isOpen) return
-
-    let isMounted = true
+  const loadBundle = useCallback(async () => {
+    if (!patientId) {
+      setBundle(null)
+      setRawText('')
+      setErrorMsg('No patient record selected. Select a valid patient case to export an authoritative FHIR R4 Bundle.')
+      setLoading(false)
+      return
+    }
     setLoading(true)
-
-    async function loadBundle() {
-      const patientId = safePatient.id || 'DFU-8842'
+    setErrorMsg('')
+    try {
       const res = await fetchFhirBundle(patientId)
-      if (!isMounted) return
-
       if (res.success && res.data) {
         setBundle(res.data)
         setRawText(JSON.stringify(res.data, null, 2))
       } else {
-        // High-fidelity fallback FHIR R4 Bundle if server offline
-        const fallback = synthesizeClientFhirBundle(safePatient, sinbadScore, woundArea, infectionRisk)
-        setBundle(fallback)
-        setRawText(JSON.stringify(fallback, null, 2))
+        setBundle(null)
+        setRawText('')
+        setErrorMsg(
+          res.error ||
+          'Unable to load the authoritative HL7 FHIR R4 Bundle from the clinical server. Retry once connected.'
+        )
       }
+    } catch (err) {
+      setBundle(null)
+      setRawText('')
+      setErrorMsg(err?.message || 'Unable to reach the FHIR R4 export endpoint.')
+    } finally {
       setLoading(false)
     }
+  }, [patientId])
 
+  useEffect(() => {
+    if (!isOpen) return
     loadBundle()
-
-    return () => {
-      isMounted = false
-    }
-  }, [isOpen, safePatient?.id, sinbadScore, woundArea, infectionRisk])
+  }, [isOpen, loadBundle])
 
   if (!isOpen) return null
 
   const handleCopy = async () => {
+    if (!rawText) return
     try {
       await navigator.clipboard.writeText(rawText)
       setCopied(true)
@@ -83,11 +83,12 @@ export default function FhirExportModal({
   }
 
   const handleDownload = () => {
+    if (!rawText) return
     const blob = new Blob([rawText], { type: 'application/json' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
-    a.download = `Heal6_FHIR_R4_${safePatient.id || 'export'}.json`
+    a.download = `Heal6_FHIR_R4_${patientId || 'export'}.json`
     document.body.appendChild(a)
     a.click()
     document.body.removeChild(a)
@@ -99,6 +100,12 @@ export default function FhirExportModal({
   const reportResource = entries.find(e => e.resource?.resourceType === 'DiagnosticReport')?.resource
   const conditionResource = entries.find(e => e.resource?.resourceType === 'Condition')?.resource
   const observationResources = entries.filter(e => e.resource?.resourceType === 'Observation').map(e => e.resource)
+  const hba1cObs = observationResources.find(o => o.code?.coding?.[0]?.code === '4548-4')
+  const hba1cDisplay = hba1cObs?.valueQuantity?.value != null
+    ? `${hba1cObs.valueQuantity.value}%`
+    : (patient?.hba1c && String(patient.hba1c).toLowerCase() !== 'not recorded' ? patient.hba1c : 'Not Recorded')
+  const conditionVerCode = conditionResource?.verificationStatus?.coding?.[0]?.code || 'provisional'
+  const fhirBundleEndpoint = patientId ? getFhirDownloadUrl(patientId).replace(/\/download$/, '') : ''
 
   return (
     <div className="fixed inset-0 z-[60] bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4 overflow-y-auto animate-fadeIn">
@@ -120,7 +127,7 @@ export default function FhirExportModal({
                 </span>
               </div>
               <p className="text-xs text-slate-400">
-                LOINC®, SNOMED CT®, and UCUM standard-coded clinical export for Epic, Cerner, and NHS EHR systems
+                LOINC®, SNOMED CT®, and UCUM standard-coded clinical export (provisional until physician sign-off)
               </p>
             </div>
           </div>
@@ -148,7 +155,7 @@ export default function FhirExportModal({
             LOINC 98124-1 <span className="text-slate-400 text-[10px] font-sans">(SINBAD 0-6)</span>
           </span>
           <span className="bg-slate-800/80 text-indigo-300 px-2 py-0.5 rounded border border-indigo-900/50">
-            SNOMED 280137004 <span className="text-slate-400 text-[10px] font-sans">(DFU)</span>
+            SNOMED 280137004 <span className="text-slate-400 text-[10px] font-sans">(DFU — Active Ulcer Only)</span>
           </span>
           <span className="bg-slate-800/80 text-purple-300 px-2 py-0.5 rounded border border-purple-900/50">
             UCUM: cm², %, px/cm
@@ -183,7 +190,7 @@ export default function FhirExportModal({
             <Layers className="w-3.5 h-3.5" />
             <span>Standard Clinical Resources</span>
             <span className="text-[10px] bg-slate-800 px-1.5 py-0.2 rounded font-mono text-slate-300">
-              10 resources
+              {entries.length} resources
             </span>
           </button>
 
@@ -205,10 +212,29 @@ export default function FhirExportModal({
           {loading ? (
             <div className="py-20 flex flex-col items-center justify-center gap-3">
               <RefreshCw className="w-8 h-8 text-teal-400 animate-spin" />
-              <p className="text-xs text-slate-400 font-mono">Serializing patient telemetry into HL7 FHIR R4 Bundle...</p>
+              <p className="text-xs text-slate-400 font-mono">Serializing authoritative patient record into HL7 FHIR R4 Bundle...</p>
+            </div>
+          ) : errorMsg ? (
+            <div className="py-14 flex flex-col items-center justify-center text-center gap-4 max-w-md mx-auto">
+              <div className="w-12 h-12 rounded-2xl bg-rose-500/10 border border-rose-500/30 flex items-center justify-center">
+                <AlertTriangle className="w-6 h-6 text-rose-400" />
+              </div>
+              <div className="space-y-1.5">
+                <p className="text-sm font-bold text-white">FHIR R4 Export Unavailable</p>
+                <p className="text-xs text-slate-400 leading-relaxed">{errorMsg}</p>
+                <p className="text-[11px] text-amber-400/90">
+                  For clinical safety, Heal6 does not synthesize placeholder FHIR records when the server record cannot be loaded.
+                </p>
+              </div>
+              <button
+                onClick={loadBundle}
+                className="px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Retry FHIR Export</span>
+              </button>
             </div>
           ) : activeTab === 'json' ? (
-            /* Tab 1: Full JSON Viewer */
             <div className="relative">
               <div className="flex items-center justify-between pb-3 text-xs text-slate-400">
                 <span>Standard MIME: <code className="text-teal-400 font-mono">application/fhir+json</code></span>
@@ -219,9 +245,7 @@ export default function FhirExportModal({
               </pre>
             </div>
           ) : activeTab === 'resources' ? (
-            /* Tab 2: Standard Resources Grid */
             <div className="space-y-4">
-              {/* DiagnosticReport Resource Card */}
               {reportResource && (
                 <div className="p-4 rounded-xl bg-slate-900 border border-teal-500/30">
                   <div className="flex items-center justify-between mb-2">
@@ -231,7 +255,11 @@ export default function FhirExportModal({
                       </span>
                       <span className="font-bold text-white text-xs">{reportResource.code?.text}</span>
                     </div>
-                    <span className="text-[10px] font-mono text-slate-400">Status: {reportResource.status}</span>
+                    <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded ${
+                      reportResource.status === 'final' ? 'bg-emerald-950 text-emerald-400' : 'bg-amber-950 text-amber-300'
+                    }`}>
+                      Status: {reportResource.status}
+                    </span>
                   </div>
                   <p className="text-xs text-slate-300 leading-relaxed bg-slate-950 p-2.5 rounded-lg border border-slate-800 mb-2 font-mono">
                     {reportResource.conclusion}
@@ -243,7 +271,6 @@ export default function FhirExportModal({
                 </div>
               )}
 
-              {/* Patient Resource Card */}
               {patientResource && (
                 <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
                   <div className="flex items-center justify-between mb-2">
@@ -262,18 +289,17 @@ export default function FhirExportModal({
                     </div>
                     <div className="bg-slate-950 p-2 rounded-lg border border-slate-800">
                       <span className="text-[10px] text-slate-500 uppercase font-bold">Diabetes Type</span>
-                      <p className="font-semibold text-slate-200">{patientResource.extension?.[0]?.valueString}</p>
+                      <p className="font-semibold text-slate-200">{patientResource.extension?.[0]?.valueString || 'Not Recorded'}</p>
                     </div>
                     <div className="bg-slate-950 p-2 rounded-lg border border-slate-800">
                       <span className="text-[10px] text-slate-500 uppercase font-bold">HbA1c</span>
-                      <p className="font-semibold text-amber-400">{safePatient?.hba1c || '8.5%'}</p>
+                      <p className="font-semibold text-amber-400">{hba1cDisplay}</p>
                     </div>
                   </div>
                 </div>
               )}
 
-              {/* Condition Resource Card */}
-              {conditionResource && (
+              {conditionResource ? (
                 <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
                   <div className="flex items-center justify-between mb-1">
                     <div className="flex items-center gap-2">
@@ -282,19 +308,26 @@ export default function FhirExportModal({
                       </span>
                       <span className="font-bold text-white text-xs">{conditionResource.code?.text}</span>
                     </div>
-                    <span className="text-[10px] font-mono text-emerald-400 font-semibold">Confirmed Active</span>
+                    <span className={`text-[10px] font-mono font-semibold ${
+                      conditionVerCode === 'confirmed' ? 'text-emerald-400' : 'text-amber-300'
+                    }`}>
+                      {conditionVerCode === 'confirmed' ? 'Confirmed Active' : 'Provisional (Pending Physician Sign-Off)'}
+                    </span>
                   </div>
                   <p className="text-xs text-slate-400 mt-1">
                     SNOMED CT Code: <code className="text-rose-300 font-mono">280137004</code> • Body Site: <strong className="text-slate-200">{conditionResource.bodySite?.[0]?.text}</strong>
                   </p>
                 </div>
+              ) : (
+                <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800 text-xs text-slate-400">
+                  No active DFU <code className="text-teal-300 font-mono">Condition</code> resource emitted (measured ulcer area is 0.0 cm²).
+                </div>
               )}
 
-              {/* Observations Grid */}
               <div className="pt-2">
                 <h4 className="text-xs font-bold text-slate-300 mb-3 flex items-center gap-1.5">
                   <Activity className="w-3.5 h-3.5 text-teal-400" />
-                  Clinical Observations (LOINC & UCUM Calibrated):
+                  Clinical Observations (LOINC &amp; UCUM):
                 </h4>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   {observationResources.map((obs, idx) => (
@@ -317,7 +350,6 @@ export default function FhirExportModal({
               </div>
             </div>
           ) : (
-            /* Tab 3: EHR Integration Directives */
             <div className="space-y-4 text-xs">
               <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
                 <h4 className="font-bold text-white text-sm mb-2 flex items-center gap-2">
@@ -337,13 +369,13 @@ export default function FhirExportModal({
               <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
                 <h4 className="font-bold text-white text-sm mb-2 flex items-center gap-2">
                   <Cpu className="w-4 h-4 text-cyan-400" />
-                  Oracle Health / Cerner Millennium Ingestion
+                  Live Heal6 FHIR R4 Bundle Endpoint
                 </h4>
                 <p className="text-slate-400 leading-relaxed mb-3">
-                  Cerner Ignite APIs consume LOINC 89260-4 area observations directly into PowerChart wound documentation flowsheets with automatic ArUco scale verification.
+                  EHR connectors can retrieve this record directly in standard <code className="text-teal-300 font-mono">application/fhir+json</code> format. Unverified screenings are flagged <code className="text-amber-300 font-mono">preliminary</code>/<code className="text-amber-300 font-mono">provisional</code>.
                 </p>
-                <div className="p-3 bg-slate-950 rounded-lg border border-slate-800 font-mono text-[11px] text-slate-300 space-y-1">
-                  <div>GET http://127.0.0.1:8000/api/v1/fhir/Bundle/{safePatient.id || 'DFU-8842'}</div>
+                <div className="p-3 bg-slate-950 rounded-lg border border-slate-800 font-mono text-[11px] text-slate-300 space-y-1 break-all">
+                  <div>GET {fhirBundleEndpoint || '/api/v1/fhir/Bundle/{patient_id}'}</div>
                   <div className="text-slate-500">Accept: application/fhir+json</div>
                 </div>
               </div>
@@ -351,10 +383,10 @@ export default function FhirExportModal({
               <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
                 <h4 className="font-bold text-white text-sm mb-2 flex items-center gap-2">
                   <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                  NHS & OpenEMR Direct Integration
+                  Standards-Based Clinical Export
                 </h4>
                 <p className="text-slate-400 leading-relaxed">
-                  Conforms strictly to UK NHS Digital interoperability specifications for diabetic foot ulcer clinical pathway audits and secondary care referrals.
+                  Uses HL7 FHIR R4 v4.0.1 Bundle structure with LOINC, SNOMED CT, and UCUM units. Confirm physician sign-off prior to finalizing any EHR problem-list entry.
                 </p>
               </div>
             </div>
@@ -365,13 +397,14 @@ export default function FhirExportModal({
         <div className="bg-slate-900 px-6 py-4 border-t border-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-2 text-xs text-slate-400">
             <ShieldCheck className="w-4 h-4 text-teal-400" />
-            <span>HL7 FHIR Release 4 (v4.0.1) Compliant</span>
+            <span>HL7 FHIR Release 4 (v4.0.1) Format</span>
           </div>
 
           <div className="flex items-center gap-3">
             <button
               onClick={handleCopy}
-              className="px-4 py-2 text-xs font-bold text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer"
+              disabled={!rawText}
+              className="px-4 py-2 text-xs font-bold text-slate-200 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer"
             >
               {copied ? (
                 <>
@@ -388,7 +421,8 @@ export default function FhirExportModal({
 
             <button
               onClick={handleDownload}
-              className="px-5 py-2 text-xs font-bold text-white bg-teal-600 hover:bg-teal-500 rounded-xl shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer"
+              disabled={!rawText}
+              className="px-5 py-2 text-xs font-bold text-white bg-teal-600 hover:bg-teal-500 disabled:opacity-40 rounded-xl shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer"
             >
               <Download className="w-4 h-4" />
               <span>Download .json (EHR Import)</span>
@@ -398,94 +432,4 @@ export default function FhirExportModal({
       </div>
     </div>
   )
-}
-
-/**
- * High-fidelity client-side synthesizer for offline/local standalone mode
- */
-function synthesizeClientFhirBundle(patient, sinbadScore, woundArea, infectionRisk) {
-  const now = new Date().toISOString()
-  const patientId = patient?.id || 'DFU-8842'
-  const patientRef = `urn:uuid:${patientId}`
-  const reportId = `rep-${patientId}`
-
-  return {
-    resourceType: 'Bundle',
-    id: `bundle-${Date.now()}`,
-    type: 'document',
-    timestamp: now,
-    entry: [
-      {
-        fullUrl: `urn:uuid:${reportId}`,
-        resource: {
-          resourceType: 'DiagnosticReport',
-          id: reportId,
-          status: 'preliminary',
-          code: {
-            coding: [{ system: 'http://loinc.org', code: '72230-6', display: 'Wound note' }],
-            text: 'Heal6 AI Clinical DFU Evaluation Report'
-          },
-          subject: { reference: patientRef, display: patient?.name || 'Carlos Mendez' },
-          effectiveDateTime: now,
-          issued: now,
-          performer: [{ reference: 'Practitioner/DR-SHARMA-01', display: 'Dr. Sharma, MD, FRCP' }],
-          conclusion: `Triage Level: ${sinbadScore >= 5 ? 'CRITICAL SURGICAL EMERGENCY' : sinbadScore >= 3 ? 'URGENT TRIAGE' : 'MODERATE RISK'}. SINBAD Score: ${sinbadScore}/6. Calibrated Wound Area: ${woundArea} cm2.`
-        }
-      },
-      {
-        fullUrl: patientRef,
-        resource: {
-          resourceType: 'Patient',
-          id: patientId,
-          identifier: [{ system: 'https://heal6.health/fhir/mrn', value: patientId }],
-          active: true,
-          name: [{ text: patient?.name || 'Carlos Mendez' }],
-          gender: patient?.gender?.toLowerCase() || 'unknown',
-          extension: [{ url: 'https://heal6.health/fhir/diabetes-type', valueString: patient?.diabetesType || 'Type 2 DM' }]
-        }
-      },
-      {
-        fullUrl: `urn:uuid:cond-${patient.id}`,
-        resource: {
-          resourceType: 'Condition',
-          id: `cond-${patient.id}`,
-          clinicalStatus: { coding: [{ system: 'http://terminology.hl7.org/CodeSystem/condition-clinical', code: 'active' }] },
-          verificationStatus: { coding: [{ system: 'http://terminology.hl7.org/CodeSystem/condition-ver-status', code: 'confirmed' }] },
-          code: { coding: [{ system: 'http://snomed.info/sct', code: '280137004', display: 'Diabetic foot ulceration' }], text: 'Diabetic Foot Ulcer' },
-          subject: { reference: patientRef },
-          bodySite: [{ text: patient.locationLabel || 'Plantar Foot' }]
-        }
-      },
-      {
-        fullUrl: `urn:uuid:obs-area-${patient.id}`,
-        resource: {
-          resourceType: 'Observation',
-          status: 'final',
-          code: { coding: [{ system: 'http://loinc.org', code: '89260-4', display: 'Area of wound' }], text: 'Calibrated Wound Surface Area' },
-          subject: { reference: patientRef },
-          valueQuantity: { value: Number(woundArea), unit: 'cm2', system: 'http://unitsofmeasure.org', code: 'cm2' }
-        }
-      },
-      {
-        fullUrl: `urn:uuid:obs-sinbad-${patient.id}`,
-        resource: {
-          resourceType: 'Observation',
-          status: 'final',
-          code: { coding: [{ system: 'http://loinc.org', code: '98124-1', display: 'SINBAD score' }], text: 'IWGDF SINBAD Clinical Score' },
-          subject: { reference: patientRef },
-          valueInteger: Number(sinbadScore)
-        }
-      },
-      {
-        fullUrl: `urn:uuid:obs-inf-${patient.id}`,
-        resource: {
-          resourceType: 'Observation',
-          status: 'final',
-          code: { coding: [{ system: 'http://loinc.org', code: '89252-1', display: 'Bacteria identified' }], text: 'Bacterial Infection Probability' },
-          subject: { reference: patientRef },
-          valueQuantity: { value: Number(infectionRisk), unit: '%', system: 'http://unitsofmeasure.org', code: '%' }
-        }
-      }
-    ]
-  }
 }

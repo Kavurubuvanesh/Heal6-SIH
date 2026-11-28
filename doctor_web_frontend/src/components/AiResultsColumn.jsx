@@ -24,35 +24,71 @@ import {
 
 export default function AiResultsColumn({
   patient,
-  sinbadScore = 4,
-  woundArea = 2.45,
+  sinbadScore = 0,
+  woundArea = 0,
   arucoScale = 42,
-  infectionRisk = 78.4,
-  convnextConfidence = 89.5,
-  tissueBreakdown = { granulation: 45, slough: 35, necrotic: 20 },
-  healingTime = '12 - 16 Weeks',
-  triageLabel = 'URGENT TRIAGE',
-  triageColor = '#f43f5e',
-  siteHindfoot = true,
-  ischemia = true,
-  neuropathy = true,
-  depthDeep = true,
+  infectionRisk = 0,
+  convnextConfidence = 0,
+  tissueBreakdown = { granulation: 0, slough: 0, necrotic: 0 },
+  healingTime = 'Pending Analysis',
+  triageLabel = 'AWAITING SCAN',
+  triageColor = '#64748b',
+  siteHindfoot = false,
+  ischemia = false,
+  neuropathy = false,
+  depthDeep = false,
   isAnalyzing = false,
-  hasAnalyzed = true,
+  hasAnalyzed = false,
   onGenerateReport,
   onGenerateReferral
 }) {
   // Safety alert acknowledgment state
   const [alertAcknowledged, setAlertAcknowledged] = useState(false)
 
+  // Accurate tissue percentages (never overwrite valid 0% with fallback!)
+  const granPct = Number(tissueBreakdown?.granulation ?? 0)
+  const sloughPct = Number(tissueBreakdown?.slough ?? 0)
+  const necrPct = Number(tissueBreakdown?.necrotic ?? 0)
+  const fmtPct = (v) => (Number.isInteger(v) ? `${v}` : v.toFixed(1).replace(/\.0$/, ''))
+
+  // Clean formatted triage label (no raw underscores)
+  const formattedTriageLabel = String(triageLabel || 'Assessed')
+    .replace(/_/g, ' ')
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ')
+
+  // Dynamic visual ulcer / infection signal classification (confirm clinically)
+  const isHighInfection = infectionRisk >= 60
+  const isModInfection = infectionRisk >= 30 && infectionRisk < 60
+  const infectionStroke = isHighInfection ? '#f43f5e' : isModInfection ? '#f59e0b' : '#10b981'
+  const infectionStatusText = isHighInfection
+    ? 'Elevated Ulcer/Infection Signal'
+    : isModInfection
+      ? 'Moderate Visual Signal'
+      : 'Low Visual Signal'
+  const infectionTierText = isHighInfection ? 'High Signal' : isModInfection ? 'Moderate Signal' : 'Low Signal'
+
   // Compute circular gauge parameters for Infection Risk
   const radius = 28
   const circumference = 2 * Math.PI * radius
   const strokeDashoffset = circumference - (Math.min(Math.max(infectionRisk, 0), 100) / 100) * circumference
 
-  // Dynamic 6-Axis Radar Points calculation
-  const isBacterialInfected = infectionRisk > 50
+  // Dynamic 6-Axis Radar Points calculation (unified >=60% bacterial cutoff)
+  const isBacterialInfected = infectionRisk >= 60
   const isAreaSignificant = woundArea >= 1.0
+
+  // Semantic radar polygon color
+  const radarFill =
+    sinbadScore >= 4
+      ? 'rgba(244, 63, 94, 0.24)'
+      : sinbadScore >= 2
+        ? 'rgba(245, 158, 11, 0.24)'
+        : 'rgba(172, 235, 167, 0.35)'
+  const radarStroke =
+    sinbadScore >= 4 ? '#f43f5e' : sinbadScore >= 2 ? '#f59e0b' : '#12464e'
 
   const radarPoints = [
     { name: 'Sepsis', val: isBacterialInfected ? 95 : 25, active: isBacterialInfected, pt: isBacterialInfected ? '1' : '0' },
@@ -63,9 +99,10 @@ export default function AiResultsColumn({
     { name: 'Neuro', val: neuropathy ? 95 : 20, active: neuropathy, pt: neuropathy ? '1' : '0' },
   ]
 
-  // Calculated Caliper Major & Minor Dimensions
-  const majorAxis = (Math.sqrt(Math.max(woundArea, 0.1) / Math.PI) * 2 * 1.22).toFixed(1)
-  const minorAxis = (Math.sqrt(Math.max(woundArea, 0.1) / Math.PI) * 2 * 0.82).toFixed(1)
+  // Calculated Caliper Major & Minor Dimensions (0.0 on intact skin)
+  const numericArea = Number(woundArea) || 0
+  const majorAxis = numericArea > 0 ? (Math.sqrt(numericArea / Math.PI) * 2 * 1.22).toFixed(1) : '0.0'
+  const minorAxis = numericArea > 0 ? (Math.sqrt(numericArea / Math.PI) * 2 * 0.82).toFixed(1) : '0.0'
 
   if (isAnalyzing) {
     return (
@@ -77,6 +114,22 @@ export default function AiResultsColumn({
           <div className="bg-slate-100 dark:bg-slate-800 rounded-xl h-28" />
           <div className="bg-slate-100 dark:bg-slate-800 rounded-xl h-28" />
         </div>
+      </div>
+    )
+  }
+
+  if (!hasAnalyzed) {
+    return (
+      <div className="glass-panel-luxury rounded-3xl p-8 border border-slate-200/80 dark:border-white/10 shadow-lg text-center space-y-2.5">
+        <div className="w-11 h-11 rounded-2xl bg-[#aceba7]/20 text-[#12464e] dark:text-[#aceba7] border border-[#aceba7]/40 mx-auto flex items-center justify-center">
+          <Sparkles className="w-5 h-5" />
+        </div>
+        <h3 className="text-base font-serif-luxury font-bold text-slate-900 dark:text-white">
+          Ready for Fresh Clinic Intake Analysis
+        </h3>
+        <p className="text-xs text-slate-500 dark:text-slate-400 max-w-xl mx-auto leading-relaxed">
+          Upload or capture today&apos;s foot photograph on the left, enter patient demographics (or link an existing patient for a follow-up visit), toggle clinical exam findings, and run <span className="font-bold text-[#12464e] dark:text-[#aceba7]">Execute SOTA SINBAD Analysis</span> to generate live wound telemetry.
+        </p>
       </div>
     )
   }
@@ -117,55 +170,64 @@ export default function AiResultsColumn({
                 Score: {sinbadScore}/6
               </span>
               <span
-                className="text-xs font-bold uppercase px-3 py-1 rounded-full border"
+                className="text-xs font-bold px-3 py-1 rounded-full border"
                 style={{
                   color: triageColor,
                   backgroundColor: `${triageColor}15`,
-                  borderColor: `${triageColor}30`
+                  borderColor: `${triageColor}35`
                 }}
               >
-                {triageLabel}
+                {formattedTriageLabel}
               </span>
             </div>
           </div>
 
-          {/* Large Radar Chart (Centered) */}
-          <div className="flex flex-col items-center justify-center py-2">
-            <div className="w-56 h-56 sm:w-64 sm:h-64 md:w-72 md:h-72 relative flex items-center justify-center">
-              <svg className="w-full h-full" viewBox="0 0 200 200">
-                {/* Hexagon Grid Rings */}
+          {/* Large Radar Chart (Centered) with Vertex Labels */}
+          <div className="flex flex-col items-center justify-center py-1">
+            <div className="w-60 h-60 sm:w-68 sm:h-68 md:w-72 md:h-72 relative flex items-center justify-center">
+              <svg className="w-full h-full overflow-visible" viewBox="0 0 240 240">
+                {/* Hexagon Grid Rings (centered at 120, 120, radius 76) */}
                 {[0.33, 0.66, 1].map((scale, i) => (
                   <polygon
                     key={i}
-                    points="100,20 170,60 170,140 100,180 30,140 30,60"
+                    points="120,44 186,82 186,158 120,196 54,158 54,82"
                     transform={`scale(${scale})`}
-                    transformOrigin="100 100"
+                    transformOrigin="120 120"
                     fill="none"
                     stroke="#cbd5e1"
                     className="dark:stroke-slate-700/70"
                     strokeWidth="1.2"
                   />
                 ))}
-                <line x1="100" y1="100" x2="100" y2="20" stroke="#94a3b8" strokeWidth="1" strokeDasharray="2 2" />
-                <line x1="100" y1="100" x2="170" y2="60" stroke="#94a3b8" strokeWidth="1" strokeDasharray="2 2" />
-                <line x1="100" y1="100" x2="170" y2="140" stroke="#94a3b8" strokeWidth="1" strokeDasharray="2 2" />
-                <line x1="100" y1="100" x2="100" y2="180" stroke="#94a3b8" strokeWidth="1" strokeDasharray="2 2" />
-                <line x1="100" y1="100" x2="30" y2="140" stroke="#94a3b8" strokeWidth="1" strokeDasharray="2 2" />
-                <line x1="100" y1="100" x2="30" y2="60" stroke="#94a3b8" strokeWidth="1" strokeDasharray="2 2" />
+                <line x1="120" y1="120" x2="120" y2="44" stroke="#94a3b8" strokeWidth="1" strokeDasharray="2 2" />
+                <line x1="120" y1="120" x2="186" y2="82" stroke="#94a3b8" strokeWidth="1" strokeDasharray="2 2" />
+                <line x1="120" y1="120" x2="186" y2="158" stroke="#94a3b8" strokeWidth="1" strokeDasharray="2 2" />
+                <line x1="120" y1="120" x2="120" y2="196" stroke="#94a3b8" strokeWidth="1" strokeDasharray="2 2" />
+                <line x1="120" y1="120" x2="54" y2="158" stroke="#94a3b8" strokeWidth="1" strokeDasharray="2 2" />
+                <line x1="120" y1="120" x2="54" y2="82" stroke="#94a3b8" strokeWidth="1" strokeDasharray="2 2" />
+
+                {/* Axis Vertex Labels */}
+                <text x="120" y="32" textAnchor="middle" className="fill-slate-600 dark:fill-slate-300 text-[10px] font-bold">Bacterial</text>
+                <text x="196" y="80" textAnchor="start" className="fill-slate-600 dark:fill-slate-300 text-[10px] font-bold">Depth</text>
+                <text x="196" y="164" textAnchor="start" className="fill-slate-600 dark:fill-slate-300 text-[10px] font-bold">Area</text>
+                <text x="120" y="214" textAnchor="middle" className="fill-slate-600 dark:fill-slate-300 text-[10px] font-bold">Ischemia</text>
+                <text x="44" y="164" textAnchor="end" className="fill-slate-600 dark:fill-slate-300 text-[10px] font-bold">Site</text>
+                <text x="44" y="80" textAnchor="end" className="fill-slate-600 dark:fill-slate-300 text-[10px] font-bold">Neuro</text>
 
                 {/* Patient Dynamic Radar Polygon */}
                 <polygon
                   points={`
-                    100,${20 + (100 - radarPoints[0].val) * 0.8}
-                    ${170 - (100 - radarPoints[1].val) * 0.7},${60 + (100 - radarPoints[1].val) * 0.4}
-                    ${170 - (100 - radarPoints[2].val) * 0.7},${140 - (100 - radarPoints[2].val) * 0.4}
-                    100,${180 - (100 - radarPoints[3].val) * 0.8}
-                    ${30 + (100 - radarPoints[4].val) * 0.7},${140 - (100 - radarPoints[4].val) * 0.4}
-                    ${30 + (100 - radarPoints[5].val) * 0.7},${60 + (100 - radarPoints[5].val) * 0.4}
+                    120,${120 - (radarPoints[0].val / 100) * 76}
+                    ${120 + (radarPoints[1].val / 100) * 66},${120 - (radarPoints[1].val / 100) * 38}
+                    ${120 + (radarPoints[2].val / 100) * 66},${120 + (radarPoints[2].val / 100) * 38}
+                    120,${120 + (radarPoints[3].val / 100) * 76}
+                    ${120 - (radarPoints[4].val / 100) * 66},${120 + (radarPoints[4].val / 100) * 38}
+                    ${120 - (radarPoints[5].val / 100) * 66},${120 - (radarPoints[5].val / 100) * 38}
                   `}
-                  fill="rgba(172, 235, 167, 0.3)"
-                  stroke="#aceba7"
+                  fill={radarFill}
+                  stroke={radarStroke}
                   strokeWidth="2.5"
+                  strokeLinejoin="round"
                   className="transition-all duration-300 ease-out"
                 />
               </svg>
@@ -199,7 +261,7 @@ export default function AiResultsColumn({
                 {woundArea} <span className="text-sm font-sans font-normal text-slate-500">cm²</span>
               </div>
               <p className="text-xs font-bold text-[#12464e] dark:text-[#aceba7] font-mono bg-[#aceba7]/15 px-2.5 py-1 rounded-lg border border-[#aceba7]/25">
-                {arucoScale} px/cm
+                {patient?.arucoDetected === false ? 'Uncalibrated Est.' : `${arucoScale} px/cm`}
               </p>
             </div>
 
@@ -209,10 +271,10 @@ export default function AiResultsColumn({
             </div>
           </div>
 
-          {/* Metric 2: Infection Risk */}
+          {/* Metric 2: Ulcer / Infection Signal */}
           <div className="spotlight-card bg-white/90 dark:bg-[#0e120f]/90 backdrop-blur-md rounded-2xl p-4 border border-slate-200/90 dark:border-white/10 flex flex-col justify-between shadow-sm transition-all hover:border-rose-400/50">
             <div className="flex items-center justify-between text-slate-600 dark:text-slate-300">
-              <span className="text-xs font-bold uppercase tracking-wider font-mono">Infection Risk</span>
+              <span className="text-xs font-bold uppercase tracking-wider font-mono">Ulcer / Infection Signal</span>
               <span className="p-1.5 rounded-xl bg-rose-500/15 text-rose-600 dark:text-rose-400 border border-rose-500/25">
                 <Activity className="w-4 h-4" />
               </span>
@@ -220,11 +282,11 @@ export default function AiResultsColumn({
 
             <div className="flex items-center justify-between my-2">
               <div className="flex flex-col">
-                <div className="text-2xl sm:text-3xl font-bold font-serif-luxury text-rose-600 dark:text-rose-400 tracking-tight">
-                  {infectionRisk}%
+                <div className={`text-2xl sm:text-3xl font-bold font-serif-luxury tracking-tight ${isHighInfection ? 'text-rose-600 dark:text-rose-400' : isModInfection ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                  {Number(infectionRisk || 0).toFixed(1).replace(/\.0$/, '')}%
                 </div>
-                <span className="text-xs font-bold text-amber-600 dark:text-amber-400 mt-0.5">
-                  Bacterial Focus Detected
+                <span className={`text-xs font-bold mt-0.5 ${isHighInfection ? 'text-amber-600 dark:text-amber-400' : isModInfection ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                  {infectionStatusText}
                 </span>
               </div>
 
@@ -236,7 +298,7 @@ export default function AiResultsColumn({
                     cx="33"
                     cy="33"
                     r={radius}
-                    stroke="rgba(244, 63, 94, 0.15)"
+                    stroke={`${infectionStroke}25`}
                     strokeWidth="5.5"
                     fill="transparent"
                   />
@@ -244,7 +306,7 @@ export default function AiResultsColumn({
                     cx="33"
                     cy="33"
                     r={radius}
-                    stroke="#f43f5e"
+                    stroke={infectionStroke}
                     strokeWidth="5.5"
                     strokeDasharray={circumference}
                     strokeDashoffset={strokeDashoffset}
@@ -260,8 +322,10 @@ export default function AiResultsColumn({
             </div>
 
             <div className="pt-2 border-t border-slate-200/70 dark:border-white/10 text-xs text-slate-500 dark:text-slate-400 font-mono font-semibold flex items-center justify-between">
-              <span>ConvNeXt Classifier</span>
-              <span className="text-rose-600 dark:text-rose-400 font-bold">High Risk</span>
+              <span>Visual Signal · Confirm Clinically</span>
+              <span className={`font-bold ${isHighInfection ? 'text-rose-600 dark:text-rose-400' : isModInfection ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                {infectionTierText}
+              </span>
             </div>
           </div>
 
@@ -286,27 +350,27 @@ export default function AiResultsColumn({
               {/* Multi-segmented 4-class tissue bar */}
               <div className="w-full h-3 rounded-full bg-slate-200 dark:bg-slate-800 flex overflow-hidden mt-2 border border-slate-300 dark:border-white/10 shadow-inner">
                 <div
-                  style={{ width: `${tissueBreakdown.granulation || 45}%` }}
+                  style={{ width: `${granPct}%` }}
                   className="bg-[#aceba7] h-full transition-all duration-500"
-                  title={`Granulation: ${tissueBreakdown.granulation}%`}
+                  title={`Granulation: ${fmtPct(granPct)}%`}
                 />
                 <div
-                  style={{ width: `${tissueBreakdown.slough || 35}%` }}
+                  style={{ width: `${sloughPct}%` }}
                   className="bg-amber-400 h-full transition-all duration-500"
-                  title={`Slough: ${tissueBreakdown.slough}%`}
+                  title={`Slough: ${fmtPct(sloughPct)}%`}
                 />
                 <div
-                  style={{ width: `${tissueBreakdown.necrotic || 20}%` }}
+                  style={{ width: `${necrPct}%` }}
                   className="bg-rose-600 h-full transition-all duration-500"
-                  title={`Necrotic: ${tissueBreakdown.necrotic}%`}
+                  title={`Necrotic: ${fmtPct(necrPct)}%`}
                 />
               </div>
             </div>
 
             <div className="pt-2 border-t border-slate-200/70 dark:border-white/10 text-xs text-slate-600 dark:text-slate-300 flex items-center justify-between font-mono font-bold">
-              <span className="text-[#12464e] dark:text-[#aceba7]">{tissueBreakdown.granulation || 45}% Gran</span>
-              <span className="text-amber-600 dark:text-amber-400">{tissueBreakdown.slough || 35}% Slough</span>
-              <span className="text-rose-600 dark:text-rose-400">{tissueBreakdown.necrotic || 20}% Necr</span>
+              <span className="text-[#12464e] dark:text-[#aceba7]">{fmtPct(granPct)}% Gran</span>
+              <span className="text-amber-600 dark:text-amber-400">{fmtPct(sloughPct)}% Slough</span>
+              <span className="text-rose-600 dark:text-rose-400">{fmtPct(necrPct)}% Necr</span>
             </div>
           </div>
         </div>

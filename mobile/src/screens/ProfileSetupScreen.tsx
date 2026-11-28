@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Alert, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import React, { useEffect, useState } from 'react';
+import { Alert, KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Colors } from '../constants/colors';
@@ -35,25 +35,36 @@ type Props = NativeStackScreenProps<RootStackParamList, 'ProfileSetup'>;
 
 export const ProfileSetupScreen = ({ navigation }: Props) => {
   const insets = useSafeAreaInsets();
-  const { language } = useApp();
+  const { language, profile: ctxProfile, setProfile: setCtxProfile } = useApp();
   const t = getDictionary(language);
-  const [profile, setProfile] = useState<UserProfile>(blank);
+  const [profile, setProfile] = useState<UserProfile>(() => ({
+    ...blank,
+    ...(ctxProfile || {}),
+  }));
+
+  useEffect(() => {
+    let mounted = true;
+    AppStorage.getProfile().then((stored) => {
+      if (mounted && stored) {
+        setProfile((prev) => ({ ...blank, ...stored, ...prev, name: prev.name || stored.name || '' }));
+      }
+    });
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
   const update = (key: keyof UserProfile, value: any) =>
     setProfile((p) => ({ ...p, [key]: value }));
 
   const save = async () => {
-    if (
-      !profile.name.trim() ||
-      !profile.age.trim() ||
-      !profile.heightCm.trim() ||
-      !profile.weightKg.trim()
-    ) {
-      return Alert.alert('Missing details', 'Name, age, height, and weight are required.');
+    if (!profile.name.trim() || !profile.age.trim()) {
+      return Alert.alert('Missing details', 'Please enter your full name and age to personalize your screening reports.');
     }
     try {
       const saved = await AuthService.saveProfile(profile);
       await AppStorage.setProfile(saved);
+      setCtxProfile(saved);
       navigation.replace(ROUTES.MAIN_APP);
     } catch (error: any) {
       Alert.alert('Save failed', error?.response?.data?.detail || 'Could not save your profile.');
@@ -61,6 +72,7 @@ export const ProfileSetupScreen = ({ navigation }: Props) => {
   };
 
   return (
+    <KeyboardAvoidingView style={styles.container} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
     <ScrollView
       style={styles.container}
       contentContainerStyle={[
@@ -73,9 +85,9 @@ export const ProfileSetupScreen = ({ navigation }: Props) => {
       keyboardShouldPersistTaps="handled"
     >
       <Heal6Logo />
-      <Text style={styles.title}>Set up your details</Text>
+      <Text style={styles.title}>{t.setupProfileTitle || 'Set up your details'}</Text>
       <Text style={styles.subtitle}>
-        These details are attached to future screening reports and can be modified later in Settings.
+        {t.setupProfileSubtitle || 'These details are attached to future screening reports and can be modified later in Settings.'}
       </Text>
 
       <Field label={`${t.name} *`} value={profile.name} onChange={(v: string) => update('name', v)} />
@@ -108,14 +120,14 @@ export const ProfileSetupScreen = ({ navigation }: Props) => {
 
       <View style={styles.row}>
         <Field
-          label={`${t.height} *`}
+          label={t.height}
           value={profile.heightCm}
           onChange={(v: string) => update('heightCm', v)}
           keyboardType="numeric"
           style={{ flex: 1, marginRight: 6 }}
         />
         <Field
-          label={`${t.weight} *`}
+          label={t.weight}
           value={profile.weightKg}
           onChange={(v: string) => update('weightKg', v)}
           keyboardType="numeric"
@@ -217,6 +229,7 @@ export const ProfileSetupScreen = ({ navigation }: Props) => {
         <Text style={styles.saveText}>{t.continue || 'Save Profile & Continue'}</Text>
       </TouchableOpacity>
     </ScrollView>
+    </KeyboardAvoidingView>
   );
 };
 

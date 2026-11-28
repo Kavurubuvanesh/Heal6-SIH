@@ -19,7 +19,7 @@ OUTREACH_SCRIPTS: Dict[str, Dict[str, str]] = {
         "greeting": "नमस्ते {name} जी, मैं Heal6 AI क्लिनिकल असिस्टेंट बोल रहा हूँ।",
         "question_pain_fever": "क्या आज आपको पैर के घाव में तेज़ चुभन, धड़कता हुआ दर्द या बुखार महसूस हो रहा है?",
         "question_drainage": "क्या घाव से कोई बदबूदार मवाद या पीला पानी बह रहा है?",
-        "closing_safe": "धन्यवाद रमेश जी, आपके लक्षण सामान्य लग रहे हैं। डॉक्टर को रिपोर्ट भेज दी गई है।",
+        "closing_safe": "धन्यवाद {name} जी, आपके लक्षण सामान्य लग रहे हैं। डॉक्टर को रिपोर्ट भेज दी गई है।",
         "closing_urgent": "चेतावनी: आपके लक्षण संक्रमण की ओर इशारा कर रहे हैं। हमने डॉक्टर को आपातकालीन अलर्ट भेज दिया है। कृपया तुरंत अस्पताल जाएं।"
     },
     "mr": {
@@ -59,14 +59,60 @@ OUTREACH_SCRIPTS: Dict[str, Dict[str, str]] = {
     }
 }
 
-# Symptom NLP vocabulary with multilingual synonyms
+# Symptom NLP vocabulary with Romanized + native Indic script synonyms
 SYMPTOM_LEXICON = {
-    "fever": ["fever", "bukhar", "taap", "tap", "jwar", "jor", "kaichal", "temperature", "chills", " shivering", "कांपना"],
-    "throbbing_pain": ["throbbing", "severe pain", "dard", "peeda", "vedna", "thas-thas", "thas thas", "ton-ton", "kashta", "vali", "unbearable"],
-    "purulent_drainage": ["pus", "drainage", "mavad", "peev", "puzh", "pooj", "yellow fluid", "discharge", "leaking"],
-    "malodor": ["foul smell", "odor", "bad smell", "badbu", "durgandh", "gandh", "stink", "smelly"],
-    "spreading_erythema": ["redness", "spreading", "lal", "laal", "red", "swelling", "sujan", "sooj", "warmth", "garm"]
+    "fever": [
+        "fever", "feverish", "bukhar", "taap", "tap", "jwar", "jor", "kaichal", "temperature", "chills", "shivering",
+        "बुखार", "कांपना", "ताप", "ज्वर", "ଜ୍ୱର", "ଗରମ", "জ্বর", "গা গরম", "காய்ச்சல்", "சுடுகிறது"
+    ],
+    "throbbing_pain": [
+        "throbbing", "severe pain", "dard", "peeda", "vedna", "thas-thas", "thas thas", "ton-ton", "kashta", "vali", "unbearable",
+        "दर्द", "चुभन", "धड़कता", "ठसठस", "वेदना", "ଯନ୍ତ୍ରଣା", "କଷ୍ଟ", "টনটন", "ব্যথা", "வலி", "துடிக்கும்"
+    ],
+    "purulent_drainage": [
+        "pus", "drainage", "mavad", "peev", "puzh", "pooj", "yellow fluid", "discharge", "leaking",
+        "मवाद", "पीला पानी", "पू", "पिवळे पाणी", "ପୂଜ", "হলুদ তরল", "পুঁজ", "சீழ்"
+    ],
+    "malodor": [
+        "foul smell", "odor", "bad smell", "badbu", "durgandh", "gandh", "stink", "smelly",
+        "बदबू", "दुर्गंध", "ଦୁର୍ଗନ୍ଧ", "দুর্গন্ধ", "துர்நாற்றம்"
+    ],
+    "spreading_erythema": [
+        "redness", "spreading", "lal", "laal", "red", "swelling", "sujan", "sooj", "warmth", "garm",
+        "लालिमा", "सूजन", "सूज", "फुला", "ফোলা", "लाल", "வீக்கம்", "சிவப்பு"
+    ]
 }
+
+_NEGATION_TOKENS = (
+    "no ", "not ", "without ", "never ", "none ", "denies ",
+    "नहीं", "कोई नहीं", "नाही", "ନାହିଁ", "না", "নেই", "আসেনি", "இல்லை", "எதுவும் இல்லை"
+)
+
+
+def _is_negated(text: str, match_start: int, match_end: int) -> bool:
+    """Checks if a matched symptom phrase is negated within a local clause window."""
+    # Split into clause around the match (stop at punctuation / conjunctions)
+    before = text[max(0, match_start - 36):match_start]
+    after = text[match_end:min(len(text), match_end + 28)]
+    # Keep only text after last sentence/clause break before match, and before next break after match
+    before_clause = re.split(r'[.!?।,;]', before)[-1]
+    after_clause = re.split(r'[.!?।,;]', after)[0]
+    for neg in _NEGATION_TOKENS:
+        if neg in before_clause or neg in after_clause:
+            return True
+    return False
+
+
+def _keyword_matched_positive(text_lower: str, kw: str) -> bool:
+    kw_clean = kw.strip().lower()
+    if not kw_clean:
+        return False
+    is_ascii = all(ord(c) < 128 for c in kw_clean)
+    pattern = (r'\b' + re.escape(kw_clean) + r'\b') if is_ascii else re.escape(kw_clean)
+    for m in re.finditer(pattern, text_lower):
+        if not _is_negated(text_lower, m.start(), m.end()):
+            return True
+    return False
 
 class ClinicalVoiceAgent:
     """Agentic AI Orchestrator for Multilingual Patient Follow-up"""
@@ -95,7 +141,7 @@ class ClinicalVoiceAgent:
 
         for symptom, keywords in SYMPTOM_LEXICON.items():
             for kw in keywords:
-                if kw in text_lower:
+                if _keyword_matched_positive(text_lower, kw):
                     detected_symptoms.append(symptom)
                     break
 
@@ -112,11 +158,12 @@ class ClinicalVoiceAgent:
         if "spreading_erythema" in detected_symptoms:
             distress_weight += 0.25
 
-        # Base distress from baseline SINBAD
-        distress_score = min(1.0, (distress_weight + (sinbad_score * 0.08)))
+        # Base distress from baseline SINBAD (only amplify if symptoms detected; asymptomatic stable stays < 0.35)
+        baseline_factor = min(0.28, max(0, sinbad_score) * 0.05) if not detected_symptoms else (max(0, sinbad_score) * 0.08)
+        distress_score = min(1.0, distress_weight + baseline_factor)
 
         # Triage determination
-        if distress_score >= 0.65 or "fever" in detected_symptoms and "throbbing_pain" in detected_symptoms:
+        if distress_score >= 0.65 or ("fever" in detected_symptoms and "throbbing_pain" in detected_symptoms):
             triage_level = "EMERGENCY_SEPSIS_ALERT"
             urgency = "CRITICAL"
         elif distress_score >= 0.35 or len(detected_symptoms) > 0:
@@ -233,12 +280,14 @@ class ClinicalVoiceAgent:
         patient_name: str,
         language: str = "hi",
         sinbad_score: int = 4,
-        scenario: str = "infection_spike"
+        scenario: str = "infection_spike",
+        custom_transcript: Optional[str] = None
     ) -> Dict[str, Any]:
         """
         Executes an end-to-end simulated autonomous voice call with transcription & FHIR generation.
         """
-        scripts = self.get_prompt_script(language, patient_name)
+        lang_norm = (language or "en").strip().lower().split("-")[0]
+        scripts = self.get_prompt_script(lang_norm, patient_name)
 
         # Realistic patient verbal responses based on scenario
         sample_responses = {
@@ -260,8 +309,12 @@ class ClinicalVoiceAgent:
             }
         }
 
-        lang_code = language.lower() if language.lower() in sample_responses[scenario] else "en"
-        patient_spoken_text = sample_responses.get(scenario, {}).get(lang_code, sample_responses["stable"]["en"])
+        safe_scenario = scenario if scenario in sample_responses else "infection_spike"
+        lang_code = lang_norm if lang_norm in sample_responses[safe_scenario] else "en"
+        if custom_transcript and custom_transcript.strip():
+            patient_spoken_text = custom_transcript.strip()
+        else:
+            patient_spoken_text = sample_responses[safe_scenario].get(lang_code, sample_responses["stable"]["en"])
 
         analysis = self.analyze_patient_speech(patient_spoken_text, language=lang_code, sinbad_score=sinbad_score)
         fhir_data = self.generate_fhir_telemetry_resources(patient_id, analysis)
@@ -286,6 +339,8 @@ class ClinicalVoiceAgent:
         }
 
         self.call_history.insert(0, call_record)
+        if len(self.call_history) > 100:
+            self.call_history = self.call_history[:100]
         return call_record
 
 

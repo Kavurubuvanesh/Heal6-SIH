@@ -13,7 +13,15 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
-from app.core.database import init_db, AsyncSessionLocal
+# Ensure isolated test database when executed directly (never pollutes live heal6_clinical.db)
+if "DATABASE_URL" not in os.environ:
+    import tempfile as _tf
+    _tmp_db = os.path.join(_tf.mkdtemp(prefix="heal6_persist_test_"), "test.db").replace("\\", "/")
+    os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{_tmp_db}"
+    os.environ["HEAL6_PATIENT_DB_PATH"] = _tmp_db
+    os.environ["HEAL6_FORCE_SQLITE_PATIENT_DB"] = "1"
+
+from app.core.database import init_db, AsyncSessionLocal, engine as _persist_engine
 from app.crud import (
     get_active_triage_queue,
     get_patient_latest_assessment,
@@ -22,24 +30,21 @@ from app.crud import (
     verify_patient_assessment,
     flag_patient_reverify
 )
-from app.db.models import Patient, WoundAssessment
+from sqlalchemy import delete
+from app.db.models import Patient, WoundAssessment, PhysicianValidation, ReverificationRequest
 
-async def run_persistence_tests():
-    print("🧪 [TEST 1/5] Initializing database schema & baseline seeding...")
+async def test_persistence_flow():
+    print("🧪 [TEST 1/5] Initializing database schema...")
     await init_db()
     print("✅ Database initialized.")
 
     async with AsyncSessionLocal() as db:
-        print("🧪 [TEST 2/5] Verifying baseline patients in triage queue...")
+        print("🧪 [TEST 2/5] Verifying active triage queue sorting...")
         queue = await get_active_triage_queue(db)
         print(f"📊 Current Triage Queue Count: {len(queue)}")
-        assert len(queue) >= 3, f"Expected at least 3 baseline patients, got {len(queue)}"
-        
-        # Verify ordering by SINBAD score descending
         sinbad_scores = [p["calculatedSinbad"] for p in queue]
-        print(f"📊 Queue SINBAD Scores (descending): {sinbad_scores}")
         assert sinbad_scores == sorted(sinbad_scores, reverse=True), "Queue must be sorted by SINBAD descending!"
-        print("✅ Baseline patients and SINBAD sorting verified.")
+        print("✅ SINBAD descending queue ordering verified.")
 
         print("🧪 [TEST 3/5] Inserting test patient and clinical wound assessment...")
         test_patient = await upsert_patient(
@@ -86,7 +91,7 @@ async def run_persistence_tests():
         
         updated_assessment = await get_patient_latest_assessment(db, "DFU-TEST-999")
         telemetry = updated_assessment.to_dict()
-        assert telemetry["reverificationRequested"] == True
+        assert telemetry["reverificationRequested"] is True
         assert telemetry["patientNotes"] == "Patient notes severe nocturnal throbbing pain."
         print("✅ Reverification flag and patient notes verified in database.")
 
@@ -102,12 +107,24 @@ async def run_persistence_tests():
         await db.commit()
         
         telemetry_after_verify = (await get_patient_latest_assessment(db, "DFU-TEST-999")).to_dict()
-        assert telemetry_after_verify["verifiedByDoctor"] == True
+        assert telemetry_after_verify["verifiedByDoctor"] is True
         assert telemetry_after_verify["finalVerifiedScore"] == 6
         assert "probe-to-calcaneus" in telemetry_after_verify["doctorVerificationNotes"]
         print("✅ Physician validation & digital sign-off successfully persisted.")
 
+        # Clean up test fixture
+        await db.execute(delete(PhysicianValidation).where(PhysicianValidation.assessment_id == assessment.id))
+        await db.execute(delete(ReverificationRequest).where(ReverificationRequest.patient_id == "DFU-TEST-999"))
+        await db.execute(delete(WoundAssessment).where(WoundAssessment.patient_id == "DFU-TEST-999"))
+        await db.execute(delete(Patient).where(Patient.id == "DFU-TEST-999"))
+        await db.commit()
+
     print("\n🎉 ALL 5 PERSISTENCE & RELATIONAL INTEGRITY TESTS PASSED!")
 
 if __name__ == "__main__":
-    asyncio.run(run_persistence_tests())
+    async def _run_and_close():
+        try:
+            await test_persistence_flow()
+        finally:
+            await _persist_engine.dispose()
+    asyncio.run(_run_and_close())

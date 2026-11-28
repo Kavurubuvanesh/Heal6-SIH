@@ -1,58 +1,48 @@
-﻿"""
+"""
 Heal6 Clinical Authenticity Engine
 ====================================
 Purpose: Veto false-positive ulcer detections caused by rough/dry/dusty skin,
          bare feet, background clutter, and poor lighting artefacts.
-
-Decision tree:
-  1. Spatial Cohesion Gate  -- scattered blobs / tiny mask -> reject
-  2. Brightness Sanity Gate -- very bright, washed-out region can't be necrotic
-  3. Edge Energy Gate       -- real ulcers have a crater boundary; rough skin doesn't
-  4. ConvNeXt Concordance   -- if ConvNeXt says Normal, override segmentation
-
-Returns
--------
-is_authentic : bool   -- True if the wound is real, False = false positive
-reason       : str    -- human-readable rejection reason for logging
 """
 
 from __future__ import annotations
 import logging
 from typing import Tuple, Dict, Any
-
+import cv2
 import numpy as np
 
 logger = logging.getLogger(__name__)
 
-# Rejection Thresholds (tuned for mobile phone photos)
-MIN_BLOB_AREA_PX       = 300
-MAX_FRAGMENTATION      = 6
-MIN_EDGE_ENERGY        = 0.012
-MIN_WOUND_PIXELS       = 400
-NECROTIC_MAX_L_STAR    = 135.0
-MIN_COHERENT_BLOB_FRAC = 0.55
+# Resolution-normalized rejection thresholds (canonical 512x512 coordinate space, CIE L* [0, 100])
+CANONICAL_DIM          = 512
+MIN_WOUND_PIXELS_512   = 110    # ~0.04% of canonical 512x512 frame (resolution-invariant across 480p to 48MP!)
+MAX_FRAGMENTATION      = 8
+MIN_EDGE_ENERGY        = 0.010
+NECROTIC_MAX_L_STAR    = 78.0   # True CIE L* scale is 0..100
+MIN_COHERENT_BLOB_FRAC = 0.45
 
 
-def _clean_seg() -> Dict[str, Any]:
-    return {
-        'mask_pixel_count': 0,
-        'coverage_percentage': 0.0,
-        'is_wound_detected': False,
-        'tissue_breakdown': {
-            'intact_epithelium': 100,
-            'granulation': 0.0,
-            'slough': 0.0,
-            'necrotic': 0.0,
-        },
-        'mask_image_base64': '',
-    }
+def _normalize_mask_512(mask_array) -> np.ndarray:
+    binary = (np.asarray(mask_array) > 0).astype(np.uint8)
+    if binary.shape[:2] != (CANONICAL_DIM, CANONICAL_DIM):
+        binary = cv2.resize(binary, (CANONICAL_DIM, CANONICAL_DIM), interpolation=cv2.INTER_NEAREST)
+    return binary
 
 
-def _spatial_cohesion_gate(mask_pixels: int, tissue_breakdown: Dict[str, float]) -> Tuple[bool, str]:
-    if mask_pixels < MIN_WOUND_PIXELS:
+def _spatial_cohesion_gate(mask_pixels: int, tissue_breakdown: Dict[str, float], mask_array=None) -> Tuple[bool, str]:
+    if mask_array is not None:
+        norm_bin = _normalize_mask_512(mask_array)
+        norm_px = int(np.sum(norm_bin > 0))
+        if norm_px < MIN_WOUND_PIXELS_512:
+            return False, (
+                f"Mask too small ({norm_px} canonical px < {MIN_WOUND_PIXELS_512} px minimum) -- "
+                "likely surface noise/artefact, not an ulcer."
+            )
+        return True, "ok"
+    if mask_pixels < MIN_WOUND_PIXELS_512:
         return False, (
-            f"Mask too small ({mask_pixels} px < {MIN_WOUND_PIXELS} px minimum) -- "
-            "likely noise/artefact, not an ulcer."
+            f"Mask too small ({mask_pixels} px < {MIN_WOUND_PIXELS_512} px minimum) -- "
+            "likely surface noise/artefact, not an ulcer."
         )
     return True, "ok"
 
@@ -61,61 +51,73 @@ def _fragmentation_gate(mask_array=None) -> Tuple[bool, str]:
     if mask_array is None:
         return True, "skipped (no mask array)"
     try:
-        from scipy import ndimage as ndi
-        labelled, n_blobs = ndi.label(mask_array > 0)
-        if n_blobs == 0:
+        # Evaluate connected components at canonical 512x512 so 12MP real ulcers aren't falsely vetoed by edge specks
+        binary = _normalize_mask_512(mask_array)
+        num_labels, _, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+        if num_labels <= 1:
             return False, "No connected wound blobs found in segmentation mask."
+        raw_areas = stats[1:, cv2.CC_STAT_AREA]
+        # Ignore tiny <16 px canonical boundary specks
+        significant_areas = raw_areas[raw_areas >= 16]
+        if len(significant_areas) == 0:
+            significant_areas = raw_areas
+        n_blobs = int(len(significant_areas))
         if n_blobs > MAX_FRAGMENTATION:
             return False, (
-                f"Wound mask fragmented into {n_blobs} blobs (>{MAX_FRAGMENTATION}) -- "
+                f"Wound mask fragmented into {n_blobs} disconnected clusters (>{MAX_FRAGMENTATION}) -- "
                 "typical of rough/dry skin texture."
             )
-        blob_sizes = np.array([np.sum(labelled == i) for i in range(1, n_blobs + 1)])
-        largest_frac = blob_sizes.max() / blob_sizes.sum()
+        largest_frac = float(np.max(significant_areas)) / max(1.0, float(np.sum(significant_areas)))
         if largest_frac < MIN_COHERENT_BLOB_FRAC:
             return False, (
-                f"Largest blob only {largest_frac:.1%} of mask area -- scattered texture, not a wound."
+                f"Largest blob only {largest_frac:.1%} of mask area -- scattered texture, not a coherent wound."
             )
-    except ImportError:
-        pass
+    except Exception as e:
+        logger.debug(f"Fragmentation gate skipped: {e}")
     return True, "ok"
 
 
-def _necrotic_sanity_gate(open_cv_bgr, tissue_breakdown: Dict[str, float]) -> Tuple[bool, str]:
+def _necrotic_sanity_gate(open_cv_bgr, tissue_breakdown: Dict[str, float], mask_array=None) -> Tuple[bool, str]:
     necrotic_pct = float(tissue_breakdown.get('necrotic', 0.0))
-    if necrotic_pct < 20.0:
+    if necrotic_pct < 25.0 or open_cv_bgr is None:
         return True, "ok"
-    if open_cv_bgr is None:
-        return True, "skipped (no image)"
     try:
-        import cv2
-        lab = cv2.cvtColor(open_cv_bgr, cv2.COLOR_BGR2Lab).astype(float)
-        mean_L = float(np.mean(lab[:, :, 0]))
-        l_star = mean_L / 2.55
-        if l_star > NECROTIC_MAX_L_STAR:
+        lab = cv2.cvtColor(open_cv_bgr, cv2.COLOR_BGR2Lab).astype(np.float32)
+        L_channel = lab[:, :, 0] / 2.55  # True [0, 100] CIE L*
+
+        if mask_array is not None and mask_array.shape[:2] == L_channel.shape[:2] and np.any(mask_array > 0):
+            mean_l_star = float(np.mean(L_channel[mask_array > 0]))
+        else:
+            mean_l_star = float(np.mean(L_channel))
+
+        if mean_l_star > NECROTIC_MAX_L_STAR:
             return False, (
-                f"Region too bright (L*={l_star:.1f} > {NECROTIC_MAX_L_STAR}) "
-                "for necrotic label -- likely dusty/dry skin mis-classified."
+                f"Wound ROI too bright (L*={mean_l_star:.1f} > {NECROTIC_MAX_L_STAR}) "
+                "for necrotic label -- likely bright dry skin mis-classified."
             )
     except Exception as e:
         logger.debug(f"Necrotic sanity gate skipped: {e}")
     return True, "ok"
 
 
-def _edge_energy_gate(open_cv_bgr, mask_pixels: int) -> Tuple[bool, str]:
+def _edge_energy_gate(open_cv_bgr, mask_pixels: int, mask_array=None) -> Tuple[bool, str]:
     if open_cv_bgr is None or mask_pixels == 0:
         return True, "skipped"
     try:
-        import cv2
         gray = cv2.cvtColor(open_cv_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
         sobel_x = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
         sobel_y = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
         edge_mag = np.sqrt(sobel_x ** 2 + sobel_y ** 2)
-        edge_energy_ratio = float(np.mean(edge_mag))
+        if mask_array is not None and mask_array.shape[:2] == gray.shape[:2] and np.any(mask_array > 0):
+            kernel = np.ones((11, 11), np.uint8)
+            dilated = cv2.dilate((mask_array > 0).astype(np.uint8), kernel, iterations=1)
+            edge_energy_ratio = float(np.mean(edge_mag[dilated > 0]))
+        else:
+            edge_energy_ratio = float(np.mean(edge_mag))
         if edge_energy_ratio < MIN_EDGE_ENERGY:
             return False, (
                 f"Edge energy too low ({edge_energy_ratio:.4f} < {MIN_EDGE_ENERGY}) -- "
-                "no distinct wound crater boundary; likely rough skin texture."
+                "no distinct wound crater boundary."
             )
     except Exception as e:
         logger.debug(f"Edge energy gate skipped: {e}")
@@ -129,26 +131,9 @@ def verify_ulcer_authenticity(
     mask_array=None,
     has_ulcer_clinical_override: bool = False,
 ) -> Tuple[bool, str]:
-    """
-    Run all gates in order. Returns (is_authentic, reason).
-
-    Parameters
-    ----------
-    seg                         : raw output from predict_wound_mask()
-    convnext_is_ulcer           : bool from predict_wound()['is_ulcer']
-    open_cv_bgr                 : OpenCV BGR image array (optional)
-    mask_array                  : binary segmentation mask array (optional)
-    has_ulcer_clinical_override : True if clinician manually flagged ulcer in triage
-
-    Returns
-    -------
-    (True,  reason) -> wound is real, proceed normally
-    (False, reason) -> false positive, caller should zero-out seg
-    """
     if has_ulcer_clinical_override:
         return True, "clinical_override"
 
-    # ConvNeXt says Normal skin -> immediately reject UNet++ noise
     if not convnext_is_ulcer:
         return False, (
             "ConvNeXt classifier predicts Normal (Healthy skin). "
@@ -157,20 +142,21 @@ def verify_ulcer_authenticity(
 
     mask_pixels = int(seg.get('mask_pixel_count', 0))
     tissue_breakdown = seg.get('tissue_breakdown', {})
+    effective_mask = mask_array if mask_array is not None else seg.get('raw_mask_np')
 
-    ok, reason = _spatial_cohesion_gate(mask_pixels, tissue_breakdown)
+    ok, reason = _spatial_cohesion_gate(mask_pixels, tissue_breakdown, effective_mask)
     if not ok:
         return False, reason
 
-    ok, reason = _fragmentation_gate(mask_array)
+    ok, reason = _fragmentation_gate(effective_mask)
     if not ok:
         return False, reason
 
-    ok, reason = _necrotic_sanity_gate(open_cv_bgr, tissue_breakdown)
+    ok, reason = _necrotic_sanity_gate(open_cv_bgr, tissue_breakdown, effective_mask)
     if not ok:
         return False, reason
 
-    ok, reason = _edge_energy_gate(open_cv_bgr, mask_pixels)
+    ok, reason = _edge_energy_gate(open_cv_bgr, mask_pixels, effective_mask)
     if not ok:
         return False, reason
 

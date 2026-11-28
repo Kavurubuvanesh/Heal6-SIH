@@ -2,7 +2,11 @@
 Automated Unit Tests for Autonomous Multilingual Voice Telemetry (Phase 12)
 """
 
-import pytest
+import os
+import sys
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
 from app.ml_engine.voice_agent import clinical_voice_agent
 
 def test_prompt_script_multilingual():
@@ -47,16 +51,41 @@ def test_fhir_resource_generation():
     assert fhir_data["condition"]["code"]["coding"][0]["code"] == "128045006"
 
 def test_simulated_call_end_to_end():
-    """Verify complete simulated call returns dialogue and telemetry"""
-    call_record = clinical_voice_agent.simulate_call(
-        patient_id="PT-1234",
-        patient_name="Aarav Sharma",
-        language="hi",
-        sinbad_score=5,
-        scenario="infection_spike"
-    )
+    """Verify complete simulated call detects native Indic scripts and handles negation cleanly"""
+    for lang in ("hi", "mr", "or", "bn", "ta", "en"):
+        spike = clinical_voice_agent.simulate_call(
+            patient_id="PT-1234",
+            patient_name="Aarav Sharma",
+            language=lang,
+            sinbad_score=4,
+            scenario="infection_spike"
+        )
+        assert spike["patient_id"] == "PT-1234"
+        assert len(spike["dialogue"]) == 4
+        assert len(spike["analysis"]["detected_symptoms"]) >= 1, f"Expected symptoms for {lang}"
+        assert spike["analysis"]["urgency"] in ["HIGH", "CRITICAL"], f"Expected HIGH/CRITICAL for {lang}"
+        assert "observation" in spike["fhir_telemetry"]
 
-    assert call_record["patient_id"] == "PT-1234"
-    assert len(call_record["dialogue"]) == 4
-    assert call_record["analysis"]["urgency"] in ["HIGH", "CRITICAL"]
-    assert "observation" in call_record["fhir_telemetry"]
+        stable = clinical_voice_agent.simulate_call(
+            patient_id="PT-1234",
+            patient_name="Aarav Sharma",
+            language=lang,
+            sinbad_score=3,
+            scenario="stable"
+        )
+        assert stable["analysis"]["detected_symptoms"] == [], f"Negated symptoms leaked for {lang}: {stable['analysis']}"
+        assert stable["analysis"]["urgency"] == "STABLE", f"Expected STABLE for {lang}"
+
+    # Verify Hindi closing uses actual patient name instead of hardcoded Ramesh
+    hi_script = clinical_voice_agent.get_prompt_script("hi", "Priya")
+    assert "Priya" in hi_script["closing_safe"]
+    assert "रमेश" not in hi_script["closing_safe"]
+
+
+if __name__ == "__main__":
+    print("Running Multilingual Voice Telemetry Tests...")
+    test_prompt_script_multilingual()
+    test_speech_nlp_distress_extraction()
+    test_fhir_resource_generation()
+    test_simulated_call_end_to_end()
+    print("ALL VOICE AGENT TESTS PASSED!")

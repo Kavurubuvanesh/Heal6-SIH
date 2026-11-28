@@ -9,7 +9,6 @@ Tests:
 5. FastAPI RAG endpoints.
 """
 
-import pytest
 import sys
 from pathlib import Path
 
@@ -99,6 +98,14 @@ def test_guideline_qa_assistant():
     assert len(res["citations"]) > 0
     assert "IWGDF" in res["answer"]
 
+def _doc_headers():
+    from app.core.security import create_access_token
+    tok = create_access_token(
+        data={"sub": "dr.sharma@heal6.health", "name": "Dr. Sharma", "role": "Attending Specialist"}
+    )
+    return {"Authorization": f"Bearer {tok}"}
+
+
 def test_api_generate_scribe_note():
     payload = {
         "patient_id": "DFU-TEST-99",
@@ -109,7 +116,7 @@ def test_api_generate_scribe_note():
         "depthScore": 1,
         "infectionRiskPercent": 82.0
     }
-    response = client.post("/api/v1/rag/generate-scribe-note", json=payload)
+    response = client.post("/api/v1/rag/generate-scribe-note", json=payload, headers=_doc_headers())
     assert response.status_code == 200
     data = response.json()
     assert data["status"] == "success"
@@ -119,7 +126,8 @@ def test_api_generate_scribe_note():
 def test_api_query_guidelines():
     response = client.post(
         "/api/v1/rag/query-guidelines",
-        json={"query": "when is sharp debridement indicated for slough?"}
+        json={"query": "when is sharp debridement indicated for slough?"},
+        headers=_doc_headers(),
     )
     assert response.status_code == 200
     data = response.json()
@@ -127,7 +135,7 @@ def test_api_query_guidelines():
     assert "debridement" in data["data"]["answer"].lower()
 
 def test_api_guideline_catalog():
-    response = client.get("/api/v1/rag/guideline-catalog")
+    response = client.get("/api/v1/rag/guideline-catalog", headers=_doc_headers())
     assert response.status_code == 200
     data = response.json()
     assert data["total_recommendations"] >= 8

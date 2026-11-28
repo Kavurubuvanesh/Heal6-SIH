@@ -112,7 +112,7 @@ export const ArUcoGuideBox: React.FC<ArUcoGuideBoxProps> = ({
         />
         <Text style={[styles.distanceText, active && styles.distanceTextLocked]}>
           {active
-            ? 'Homography Locked · Scale 11.8 px/mm'
+            ? 'Framing aligned · Server verifies scale on upload'
             : 'Hold camera ~30 cm away · Parallel to sole'}
         </Text>
       </View>

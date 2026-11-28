@@ -50,13 +50,57 @@ export default function Header({
     hour12: true
   })
 
-  const reportId = patient.reportId || `REP-2026-${patient.id?.replace(/[^0-9]/g, '') || '9311'}`
+  const reportId =
+    patient.reportNumber ||
+    patient.reportId ||
+    patient.actionPlan?.reportNumber ||
+    (patient.assessmentId ? `ASMT-${String(patient.assessmentId).slice(0, 8).toUpperCase()}` : 'Pending')
 
-  // Format triage string to clean Sentence case (e.g. "Critical surgical emergency")
+  // Format triage string to clean Sentence case (e.g. "Urgent attention")
   const formatTriageText = (str) => {
-    if (!str) return 'Critical surgical emergency'
-    return str.charAt(0).toUpperCase() + str.slice(1).toLowerCase()
+    if (!str) return 'Assessment recorded'
+    const cleaned = String(str).replace(/_/g, ' ').trim()
+    return cleaned.charAt(0).toUpperCase() + cleaned.slice(1).toLowerCase()
   }
+
+  const triageScore = Number(patient.calculatedSinbad ?? patient.sinbadScore ?? 0)
+  const rawTriageUpper = String(patient.triageLevel || '').toUpperCase()
+  const isCriticalTriage =
+    triageScore >= 4 ||
+    rawTriageUpper.includes('CRITICAL') ||
+    rawTriageUpper.includes('EMERGENCY') ||
+    rawTriageUpper.includes('SURGICAL')
+  const isModerateTriage =
+    !isCriticalTriage &&
+    (triageScore >= 2 ||
+      rawTriageUpper.includes('MODERATE') ||
+      rawTriageUpper.includes('URGENT') ||
+      rawTriageUpper.includes('HIGH'))
+
+  const triageBadgeClasses = isCriticalTriage
+    ? 'bg-rose-500/10 dark:bg-rose-950/40 border-rose-500/30 dark:border-rose-800/60 text-rose-600 dark:text-rose-300'
+    : isModerateTriage
+      ? 'bg-amber-500/10 dark:bg-amber-950/40 border-amber-500/30 dark:border-amber-800/60 text-amber-700 dark:text-amber-300'
+      : 'bg-emerald-500/10 dark:bg-emerald-950/40 border-emerald-500/30 dark:border-emerald-800/60 text-emerald-700 dark:text-emerald-300'
+  const triageDotClasses = isCriticalTriage
+    ? 'bg-rose-500 dark:bg-rose-400'
+    : isModerateTriage
+      ? 'bg-amber-500 dark:bg-amber-400'
+      : 'bg-emerald-500 dark:bg-emerald-400'
+
+  const doctorDisplayName = loggedInDoctor?.name || 'Attending Physician'
+  const doctorCredentialBadge =
+    loggedInDoctor?.license_id || loggedInDoctor?.license || loggedInDoctor?.credential || 'MD'
+
+  const formatMetaValue = (val) => {
+    if (!val) return null
+    const cleaned = String(val).replace(/_/g, ' ').trim()
+    if (!cleaned || cleaned.toLowerCase() === 'none' || cleaned.toLowerCase() === 'n/a') return null
+    return cleaned.charAt(0).toUpperCase() + cleaned.slice(1)
+  }
+
+  const formattedDiabetes = formatMetaValue(patient.diabetesType)
+  const formattedLocation = formatMetaValue(patient.locationLabel)
 
   return (
     <header className="px-4 sm:px-6 py-3.5 sticky top-0 z-20 transition-all duration-300 bg-[#f4f8f5]/90 dark:bg-[#0e120f]/90 backdrop-blur-xl border-b border-[#12464e]/10 dark:border-[#223229]">
@@ -83,9 +127,9 @@ export default function Header({
 
             {/* Badges Inline Strip */}
             <div className="flex items-center gap-2 flex-wrap">
-              {/* Triage Level Badge */}
-              <span className="inline-flex items-center gap-1.5 px-3 py-0.5 rounded-full text-xs font-medium border bg-rose-500/10 dark:bg-rose-950/40 border-rose-500/30 dark:border-rose-800/60 text-rose-600 dark:text-rose-300 shrink-0">
-                <span className="w-1.5 h-1.5 rounded-full bg-rose-500 dark:bg-rose-400" />
+              {/* Triage Level Badge (Semantic Risk Color) */}
+              <span className={`inline-flex items-center gap-1.5 px-3 py-0.5 rounded-full text-xs font-medium border shrink-0 ${triageBadgeClasses}`}>
+                <span className={`w-1.5 h-1.5 rounded-full ${triageDotClasses}`} />
                 <span>{formatTriageText(patient.triageLevel)}</span>
               </span>
 
@@ -102,12 +146,12 @@ export default function Header({
               <button
                 onClick={onOpenAuthModal}
                 className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium border bg-slate-100 dark:bg-[#101813] border-slate-300/80 dark:border-white/10 hover:border-slate-400 dark:hover:border-white/20 text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white transition-all cursor-pointer shrink-0"
-                title={`Physician: ${loggedInDoctor?.name || 'Dr. Sharma'}\nClick to switch doctor profile`}
+                title={`Physician: ${doctorDisplayName}\nClick to switch doctor profile`}
               >
                 <User className="w-3 h-3 text-slate-400 dark:text-slate-400" />
-                <span className="font-semibold">{loggedInDoctor?.name || 'Dr. Sharma'}</span>
+                <span className="font-semibold">{doctorDisplayName}</span>
                 <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-sky-100 dark:bg-sky-950/80 text-sky-700 dark:text-sky-300 border border-sky-300 dark:border-sky-800/80 font-bold">
-                  H5256
+                  {doctorCredentialBadge}
                 </span>
               </button>
             </div>
@@ -184,14 +228,18 @@ export default function Header({
             <span className="font-bold text-amber-700 dark:text-amber-300 font-mono">{patient.hba1c}</span>
           </div>
 
-          <span className="text-slate-300 dark:text-slate-700 select-none">|</span>
+          {formattedDiabetes && (
+            <>
+              <span className="text-slate-300 dark:text-slate-700 select-none">|</span>
 
-          {/* Diabetes Type */}
-          <span className="text-slate-700 dark:text-slate-300 font-medium">
-            {patient.diabetesType}
-          </span>
+              {/* Diabetes Type */}
+              <span className="text-slate-700 dark:text-slate-300 font-medium">
+                {formattedDiabetes}
+              </span>
+            </>
+          )}
 
-          {patient.locationLabel && (
+          {formattedLocation && (
             <>
               <span className="text-slate-300 dark:text-slate-700 select-none">|</span>
 
@@ -199,7 +247,7 @@ export default function Header({
               <div className="inline-flex items-center gap-1.5 min-w-0">
                 <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                 <span className="text-slate-700 dark:text-slate-200 font-medium truncate">
-                  {patient.locationLabel}
+                  {formattedLocation}
                 </span>
               </div>
             </>

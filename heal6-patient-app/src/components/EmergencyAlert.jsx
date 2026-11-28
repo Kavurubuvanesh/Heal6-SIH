@@ -1,12 +1,13 @@
 import React from 'react'
 import {
   WarningCircle, CalendarPlus, Stethoscope, CheckCircle, Hospital,
-  Circle, ShieldCheck, Check, Pill, VideoCamera, CalendarCheck, CaretRight
+  Circle, ShieldCheck, Check, Pill, FirstAid, CalendarCheck, CaretRight
 } from '@phosphor-icons/react'
 
 export default function EmergencyAlert({ onOpenSchedule, onOpenRx, onOpenCare, onOpenAppt, data, recommendation }) {
-  // Determine if we are in a pending state based on the backend flag
-  const isPending = data?.verificationStatus === "Pending Physician Review";
+  // Explicitly require physician verification flag (never treat offline Edge queue as verified!)
+  const isVerified = Boolean(data?.verifiedByDoctor);
+  const isPending = !isVerified;
 
   return (
     <div className="space-y-6">
@@ -36,7 +37,7 @@ export default function EmergencyAlert({ onOpenSchedule, onOpenRx, onOpenCare, o
           className="w-full relative z-10 py-2.5 text-white rounded-lg font-bold shadow-md transition-all flex items-center justify-center gap-2 text-sm hover:opacity-90"
           style={{ backgroundColor: data?.triageColor }}
         >
-          <CalendarPlus weight="bold" className="text-lg" /> View Emergency Slots
+          <CalendarPlus weight="bold" className="text-lg" /> Request Clinic Consultation
         </button>
       </div>
 
@@ -73,71 +74,109 @@ export default function EmergencyAlert({ onOpenSchedule, onOpenRx, onOpenCare, o
 
           {/* DYNAMIC: AI Verification Status */}
           <div className="bg-teal-50 border border-teal-100 p-3 rounded-lg flex items-start gap-3">
-            <ShieldCheck weight="fill" className="text-heal6-teal text-xl mt-0.5" />
+            <ShieldCheck weight="fill" className="text-heal6-teal text-xl mt-0.5 shrink-0" />
             <div>
-              <h3 className="text-xs font-bold text-teal-900 uppercase tracking-wider">AI Assessment Status</h3>
+              <h3 className="text-xs font-bold text-teal-900 uppercase tracking-wider">
+                {isPending ? 'Preliminary AI Screening — Awaiting Physician Review' : 'Attending Physician Verified'}
+              </h3>
               <p className="text-sm text-teal-800 mt-1">
                 {isPending
-                  ? `The AI has securely routed this ${data?.triageLabel} report to the central hospital registry. Waiting for physician sign-off.`
-                  : `Dr. Sharma has manually reviewed your scans and agrees with the AI's ${data?.ulcerationRisk}% ulceration risk calculation.`}
+                  ? `This ${data?.triageLabel || 'preliminary'} screening report has been routed to the clinic review queue. A licensed physician must review and confirm these findings.`
+                  : `${data?.reviewingPhysician || 'Your attending physician'} has reviewed your screening and signed off on the clinical assessment and care directives below.`}
               </p>
             </div>
           </div>
 
-          {/* DYNAMIC: Raw Feedback from API */}
+          {/* DYNAMIC: Clinical Notes / Preliminary Summary */}
           <div>
-            <h3 className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-2">Doctor's Raw Feedback</h3>
+            <h3 className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-2">
+              {isPending ? 'Preliminary AI Screening Note (Unverified)' : "Physician's Clinical Notes"}
+            </h3>
             <p className="text-sm text-gray-700 bg-gray-50 p-3 rounded-lg border-l-4 italic" style={{ borderColor: data?.triageColor }}>
-              "{data?.doctorFeedback}"
+              {data?.doctorFeedback
+                ? <>&ldquo;{data.doctorFeedback}&rdquo;</>
+                : 'No additional written notes recorded by physician.'}
             </p>
           </div>
 
+          {/* DYNAMIC: Physician Precautions if verified */}
+          {Array.isArray(data?.precautions) && data.precautions.length > 0 && (
+            <div className="bg-amber-50 border border-amber-200 p-3.5 rounded-lg">
+              <h3 className="text-xs font-bold text-amber-900 uppercase tracking-wider mb-1.5">Physician Precautions</h3>
+              <ul className="list-disc list-inside text-xs text-amber-900 space-y-1">
+                {data.precautions.map((item, idx) => (
+                  <li key={idx}>{item}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           {/* DYNAMIC: Action Required Timeline */}
           <div>
-            <h3 className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-2">Action Required</h3>
+            <h3 className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-2">Recommended Next Step</h3>
             <div className="flex items-center gap-3 p-3 rounded-lg border" style={{ backgroundColor: `${data?.triageColor}10`, borderColor: `${data?.triageColor}30` }}>
-              <Hospital weight="fill" className="text-xl" style={{ color: data?.triageColor }} />
+              <Hospital weight="fill" className="text-xl shrink-0" style={{ color: data?.triageColor }} />
               <div>
-                <p className="text-sm font-bold text-gray-900">Clinical Directive Issued</p>
+                <p className="text-sm font-bold text-gray-900">
+                  {isPending ? 'Preliminary Triage Guidance' : 'Physician Clinical Directive'}
+                </p>
                 <p className="text-xs font-medium" style={{ color: data?.triageColor }}>{data?.actionDeadline}</p>
               </div>
             </div>
           </div>
 
-          {/* Preliminary Orders Menu */}
-          <div className="border border-blue-100 bg-blue-50 p-4 rounded-lg relative overflow-hidden">
-            <div className="absolute top-0 right-0 w-12 h-12 bg-blue-100 rounded-bl-full opacity-50"></div>
-            <div className="flex items-center justify-between mb-3 relative z-10">
-              <h3 className="text-xs font-bold text-blue-900 uppercase tracking-wider">Preliminary Orders Ready</h3>
-              <span className="inline-flex items-center text-[10px] font-bold text-green-800 bg-green-200 px-2 py-1 rounded-md animate-pulse">
-                <Check weight="bold" className="mr-1 text-sm" /> Available to View
+          {/* Care Directives & Resources Menu */}
+          <div className={`border p-4 rounded-lg relative overflow-hidden ${isPending ? 'border-amber-200 bg-amber-50/70' : 'border-blue-100 bg-blue-50'}`}>
+            <div className="flex items-center justify-between mb-3 relative z-10 gap-2">
+              <h3 className={`text-xs font-bold uppercase tracking-wider ${isPending ? 'text-amber-900' : 'text-blue-900'}`}>
+                {isPending ? 'Care & Follow-Up Resources' : 'Physician Directives Ready'}
+              </h3>
+              <span className={`inline-flex items-center text-[10px] font-bold px-2 py-1 rounded-md ${isPending ? 'text-amber-800 bg-amber-200/80' : 'text-green-800 bg-green-200'}`}>
+                {isPending ? (
+                  <>
+                    <Circle weight="fill" className="mr-1 text-[8px] animate-pulse" /> Pending Sign-Off
+                  </>
+                ) : (
+                  <>
+                    <Check weight="bold" className="mr-1 text-sm" /> Signed by MD
+                  </>
+                )}
               </span>
             </div>
-            <p className="text-[13px] text-blue-800 leading-relaxed mb-3 relative z-10">
-              Dr. Sharma has drafted your preliminary treatment plan based on this report. Please review the items below before your consultation.
+            <p className={`text-[13px] leading-relaxed mb-3 relative z-10 ${isPending ? 'text-amber-900' : 'text-blue-800'}`}>
+              {isPending
+                ? 'No prescriptions have been issued yet. Your scan is awaiting attending physician review. You can review home care safety steps or request a clinic visit below.'
+                : `${data?.reviewingPhysician || 'Your attending physician'} has issued your reviewed care plan. Review your directives and appointments below.`}
             </p>
 
             <div className="space-y-2 relative z-10">
-              <button onClick={onOpenRx} className="w-full text-left bg-white border border-blue-200 hover:border-blue-400 p-2.5 rounded-lg flex items-center justify-between transition-all group shadow-sm">
+              <button onClick={onOpenRx} className="w-full text-left bg-white border border-blue-200 hover:border-blue-400 p-2.5 rounded-lg flex items-center justify-between transition-all group shadow-sm cursor-pointer">
                 <div className="flex items-center gap-3">
                   <div className="w-8 h-8 rounded bg-blue-50 flex items-center justify-center text-blue-600 group-hover:bg-blue-600 group-hover:text-white transition-colors"><Pill weight="fill" className="text-lg" /></div>
-                  <span className="text-sm font-bold text-gray-800">Antibiotic & Pain Medication</span>
+                  <div>
+                    <span className="text-sm font-bold text-gray-800 block">
+                      {isPending ? 'Medications & Prescriptions' : 'Prescribed Medications & Dressings'}
+                    </span>
+                    {isPending && (
+                      <span className="text-[10px] text-amber-700 font-semibold">Pending physician review — none issued yet</span>
+                    )}
+                  </div>
                 </div>
                 <CaretRight weight="bold" className="text-gray-400 group-hover:text-blue-600" />
               </button>
 
-              <button onClick={onOpenCare} className="w-full text-left bg-white border border-blue-200 hover:border-blue-400 p-2.5 rounded-lg flex items-center justify-between transition-all group shadow-sm">
+              <button onClick={onOpenCare} className="w-full text-left bg-white border border-blue-200 hover:border-blue-400 p-2.5 rounded-lg flex items-center justify-between transition-all group shadow-sm cursor-pointer">
                 <div className="flex items-center gap-3">
-                  <div className="w-8 h-8 rounded bg-blue-50 flex items-center justify-center text-blue-600 group-hover:bg-blue-600 group-hover:text-white transition-colors"><VideoCamera weight="fill" className="text-lg" /></div>
-                  <span className="text-sm font-bold text-gray-800">Home Care & Ischemia Check</span>
+                  <div className="w-8 h-8 rounded bg-blue-50 flex items-center justify-center text-blue-600 group-hover:bg-blue-600 group-hover:text-white transition-colors"><FirstAid weight="fill" className="text-lg" /></div>
+                  <span className="text-sm font-bold text-gray-800">Home Care &amp; Warning Signs Guide</span>
                 </div>
                 <CaretRight weight="bold" className="text-gray-400 group-hover:text-blue-600" />
               </button>
 
-              <button onClick={onOpenAppt} className="w-full text-left bg-white border border-blue-200 hover:border-blue-400 p-2.5 rounded-lg flex items-center justify-between transition-all group shadow-sm">
+              <button onClick={onOpenAppt} className="w-full text-left bg-white border border-blue-200 hover:border-blue-400 p-2.5 rounded-lg flex items-center justify-between transition-all group shadow-sm cursor-pointer">
                 <div className="flex items-center gap-3">
                   <div className="w-8 h-8 rounded bg-blue-50 flex items-center justify-center text-blue-600 group-hover:bg-blue-600 group-hover:text-white transition-colors"><CalendarCheck weight="fill" className="text-lg" /></div>
-                  <span className="text-sm font-bold text-gray-800">Manage Upcoming Visits</span>
+                  <span className="text-sm font-bold text-gray-800">Manage Clinic Appointments</span>
                 </div>
                 <CaretRight weight="bold" className="text-gray-400 group-hover:text-blue-600" />
               </button>
@@ -145,16 +184,17 @@ export default function EmergencyAlert({ onOpenSchedule, onOpenRx, onOpenCare, o
           </div>
         </div>
 
-        {/* Call Option & Availability Action */}
+        {/* Consultation Request Footer */}
         <div className="p-5 border-t border-gray-100 bg-gray-50">
           <div className="flex items-center justify-between mb-3 text-sm">
-            <span className="text-gray-500 font-medium">Doctor Availability:</span>
-            <span className="text-green-600 font-bold flex items-center gap-1 animate-pulse">
-              <span className="w-2 h-2 bg-green-500 rounded-full"></span> Available Now
+            <span className="text-gray-500 font-medium">Review Queue Status:</span>
+            <span className={`font-bold flex items-center gap-1.5 text-xs ${isPending ? 'text-amber-700' : 'text-emerald-700'}`}>
+              <span className={`w-2 h-2 rounded-full ${isPending ? 'bg-amber-500 animate-pulse' : 'bg-emerald-500'}`}></span>
+              {isPending ? 'Awaiting Clinician Review' : 'Reviewed by Physician'}
             </span>
           </div>
-          <button onClick={onOpenSchedule} className="w-full py-3 bg-heal6-dark hover:bg-heal6-teal text-white rounded-lg font-bold shadow-md transition-colors flex items-center justify-center gap-2">
-            <VideoCamera weight="fill" className="text-lg" /> Schedule Consultation
+          <button onClick={onOpenSchedule} className="w-full py-3 bg-heal6-dark hover:bg-heal6-teal text-white rounded-lg font-bold shadow-md transition-colors flex items-center justify-center gap-2 cursor-pointer">
+            <CalendarPlus weight="bold" className="text-lg" /> Request Clinic Consultation
           </button>
         </div>
       </div>

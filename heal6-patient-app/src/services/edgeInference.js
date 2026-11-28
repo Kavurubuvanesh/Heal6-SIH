@@ -1,90 +1,72 @@
 /**
- * Heal6 Client-Side Edge AI Inference Engine.
- * Powered by ONNX Runtime Web (WebGL / WebAssembly).
- * 
- * Executes full deep-learning inference directly on-device in mobile/desktop browsers:
- * 1. ConvNeXt-Tiny Ulceration & Bacterial Infection Gatekeeper
- * 2. Attention U-Net Sub-Tissue Segmentation & Mask Generation
- * 3. Optical Metrology & Calibrated Wound Area (cm²)
- * 4. Deterministic IWGDF SINBAD Scoring (0 to 6)
- * 
- * Operates with ZERO network connectivity for rural, remote, and field clinic settings.
+ * Heal6 Client-Side Edge AI Inference Engine (Strictly Lazy-Loaded).
+ * Powered by ONNX Runtime Web (WebAssembly).
+ *
+ * IMPORTANT: onnxruntime-web and the 143 MB ONNX models are NEVER fetched on
+ * page load. They are dynamically imported ONLY if the device is offline or the
+ * cloud server is unreachable and offline fallback screening is triggered.
  */
-import * as ort from 'onnxruntime-web'
 
-// Configure ONNX Runtime WebAssembly binaries location.
-// Only enable multi-threading if crossOriginIsolated headers (COOP/COEP) are set.
-// Without those headers SharedArrayBuffer is unavailable and wasm threads silently fail.
-const isIsolated = typeof window !== 'undefined' && window.crossOriginIsolated
-ort.env.wasm.numThreads = isIsolated ? Math.min(4, navigator.hardwareConcurrency || 2) : 1
-ort.env.wasm.simd = true
-// Use CDN for wasm binaries to prevent Vite bundling path discrepancies
-ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/'
-
+let ortModule = null
 let convnextSession = null
 let unetSession = null
-let isModelLoading = false
+let loadingPromise = null
 
 const IMAGE_SIZE = 224
 const IMAGENET_MEAN = [0.485, 0.456, 0.406]
 const IMAGENET_STD = [0.229, 0.224, 0.225]
 
-/**
- * Initializes and caches ONNX inference sessions with WebGL acceleration (Wasm fallback).
- */
-export async function initializeEdgeModels(onProgress = null) {
-  if (convnextSession && unetSession) {
-    return { convnextSession, unetSession }
-  }
-
-  if (isModelLoading) {
-    // Wait for in-flight initialization
-    while (isModelLoading) {
-      await new Promise(r => setTimeout(r, 100))
-    }
-    return { convnextSession, unetSession }
-  }
-
-  isModelLoading = true
-
-  // Only include WebGL if the browser has crossOriginIsolated (COOP/COEP headers set)
-  // Otherwise WebGL provider fails silently and wastes a full load attempt
-  const providers = isIsolated ? ['webgl', 'wasm'] : ['wasm']
-  const options = {
-    executionProviders: providers,
-    graphOptimizationLevel: 'all'
-  }
-
-  try {
-    if (onProgress) onProgress({ status: 'loading_classifier', progress: 20 })
-    convnextSession = await ort.InferenceSession.create('/models/wound_detect_convnext.onnx', options)
-
-    if (onProgress) onProgress({ status: 'loading_segmenter', progress: 60 })
-    unetSession = await ort.InferenceSession.create('/models/wound_segment_edge_unet.onnx', options)
-
-    if (onProgress) onProgress({ status: 'ready', progress: 100 })
-    console.log(`⚡ [Heal6 Edge] ONNX Runtime initialized. Providers: [${providers.join(', ')}]. Threads: ${ort.env.wasm.numThreads}. Isolated: ${isIsolated}`)
-    return { convnextSession, unetSession }
-  } catch (error) {
-    console.warn('⚠️ [Heal6 Edge] Model load failed, retrying with WASM-only fallback:', error)
-    const wasmOptions = { executionProviders: ['wasm'], graphOptimizationLevel: 'all' }
-    convnextSession = await ort.InferenceSession.create('/models/wound_detect_convnext.onnx', wasmOptions)
-    unetSession = await ort.InferenceSession.create('/models/wound_segment_edge_unet.onnx', wasmOptions)
-    return { convnextSession, unetSession }
-  } finally {
-    isModelLoading = false
-  }
+async function loadOrtRuntime() {
+  if (ortModule) return ortModule
+  const ort = await import('onnxruntime-web')
+  const isIsolated = typeof window !== 'undefined' && window.crossOriginIsolated
+  ort.env.wasm.numThreads = isIsolated ? Math.min(4, navigator.hardwareConcurrency || 2) : 1
+  ort.env.wasm.simd = true
+  ort.env.wasm.wasmPaths = '/ort-wasm/'
+  ortModule = ort
+  return ort
 }
 
-/**
- * Preprocesses an image File, Blob, or Data URL into an NCHW Float32Array Tensor.
- */
-async function preprocessImageToTensor(imageSource) {
+export async function initializeEdgeModels(onProgress = null) {
+  if (convnextSession && unetSession && ortModule) {
+    return { ort: ortModule, convnextSession, unetSession }
+  }
+
+  if (loadingPromise) {
+    return loadingPromise
+  }
+
+  loadingPromise = (async () => {
+    const ort = await loadOrtRuntime()
+    const options = {
+      executionProviders: ['wasm'],
+      graphOptimizationLevel: 'all'
+    }
+    try {
+      if (onProgress) onProgress({ status: 'loading_classifier', progress: 20 })
+      convnextSession = await ort.InferenceSession.create('/models/wound_detect_convnext.onnx', options)
+
+      if (onProgress) onProgress({ status: 'loading_segmenter', progress: 60 })
+      unetSession = await ort.InferenceSession.create('/models/wound_segment_edge_unet.onnx', options)
+
+      if (onProgress) onProgress({ status: 'ready', progress: 100 })
+      return { ort, convnextSession, unetSession }
+    } finally {
+      loadingPromise = null
+    }
+  })()
+
+  return loadingPromise
+}
+
+async function preprocessImageToTensor(ort, imageSource) {
   return new Promise((resolve, reject) => {
     const img = new Image()
     img.crossOrigin = 'anonymous'
+    let objectUrl = null
 
     img.onload = () => {
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
       const canvas = document.createElement('canvas')
       canvas.width = IMAGE_SIZE
       canvas.height = IMAGE_SIZE
@@ -94,38 +76,43 @@ async function preprocessImageToTensor(imageSource) {
       const imgData = ctx.getImageData(0, 0, IMAGE_SIZE, IMAGE_SIZE).data
       const float32Data = new Float32Array(3 * IMAGE_SIZE * IMAGE_SIZE)
 
-      // Convert HWC (RGBA) to CHW (RGB) with ImageNet normalization
       for (let i = 0; i < IMAGE_SIZE * IMAGE_SIZE; i++) {
         const r = imgData[i * 4] / 255.0
         const g = imgData[i * 4 + 1] / 255.0
         const b = imgData[i * 4 + 2] / 255.0
 
-        float32Data[i] = (r - IMAGENET_MEAN[0]) / IMAGENET_STD[0] // Red
-        float32Data[IMAGE_SIZE * IMAGE_SIZE + i] = (g - IMAGENET_MEAN[1]) / IMAGENET_STD[1] // Green
-        float32Data[2 * IMAGE_SIZE * IMAGE_SIZE + i] = (b - IMAGENET_MEAN[2]) / IMAGENET_STD[2] // Blue
+        float32Data[i] = (r - IMAGENET_MEAN[0]) / IMAGENET_STD[0]
+        float32Data[IMAGE_SIZE * IMAGE_SIZE + i] = (g - IMAGENET_MEAN[1]) / IMAGENET_STD[1]
+        float32Data[2 * IMAGE_SIZE * IMAGE_SIZE + i] = (b - IMAGENET_MEAN[2]) / IMAGENET_STD[2]
       }
 
       const tensor = new ort.Tensor('float32', float32Data, [1, 3, IMAGE_SIZE, IMAGE_SIZE])
-      resolve({ tensor, originalWidth: img.naturalWidth || img.width, originalHeight: img.naturalHeight || img.height, canvas })
+      resolve({
+        tensor,
+        rgbPixels224: imgData,
+        originalWidth: img.naturalWidth || img.width,
+        originalHeight: img.naturalHeight || img.height
+      })
     }
 
-    img.onerror = (err) => reject(new Error('Failed to load image for edge preprocessing: ' + err))
+    img.onerror = (err) => {
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+      reject(new Error('Failed to load image for edge preprocessing: ' + err))
+    }
 
     if (typeof imageSource === 'string') {
       img.src = imageSource
     } else if (imageSource instanceof Blob || imageSource instanceof File) {
-      img.src = URL.createObjectURL(imageSource)
+      objectUrl = URL.createObjectURL(imageSource)
+      img.src = objectUrl
     } else {
       reject(new Error('Unsupported image source type for edge inference'))
     }
   })
 }
 
-/**
- * Post-processes Attention U-Net output mask and generates a Base64 transparent PNG overlay.
- */
-function postprocessMask(outputTensor, originalWidth, originalHeight) {
-  const data = outputTensor.data // Float32Array of shape [1, 1, 224, 224]
+function postprocessMask(outputTensor, rgbPixels224, originalWidth, originalHeight) {
+  const data = outputTensor.data
   const maskCanvas = document.createElement('canvas')
   maskCanvas.width = IMAGE_SIZE
   maskCanvas.height = IMAGE_SIZE
@@ -133,24 +120,45 @@ function postprocessMask(outputTensor, originalWidth, originalHeight) {
   const imgData = ctx.createImageData(IMAGE_SIZE, IMAGE_SIZE)
 
   let woundPixels224 = 0
+  let granPx = 0
+  let sloughPx = 0
+  let necroticPx = 0
+
   for (let i = 0; i < IMAGE_SIZE * IMAGE_SIZE; i++) {
-    // Sigmoid activation
     const val = 1.0 / (1.0 + Math.exp(-data[i]))
     if (val > 0.5) {
       woundPixels224++
-      // Medical coral overlay (#fa756a with alpha 160)
-      imgData.data[i * 4] = 250     // R
-      imgData.data[i * 4 + 1] = 117 // G
-      imgData.data[i * 4 + 2] = 106 // B
-      imgData.data[i * 4 + 3] = 160 // Alpha
+      const r = rgbPixels224 ? rgbPixels224[i * 4] : 180
+      const g = rgbPixels224 ? rgbPixels224[i * 4 + 1] : 90
+      const b = rgbPixels224 ? rgbPixels224[i * 4 + 2] : 90
+      const luma = 0.299 * r + 0.587 * g + 0.114 * b
+
+      if (luma < 85 && r - g < 28) {
+        necroticPx++
+        imgData.data[i * 4] = 136
+        imgData.data[i * 4 + 1] = 19
+        imgData.data[i * 4 + 2] = 55
+        imgData.data[i * 4 + 3] = 185
+      } else if (g > 110 && r > 120 && r - b > 35 && r - g < 45) {
+        sloughPx++
+        imgData.data[i * 4] = 250
+        imgData.data[i * 4 + 1] = 204
+        imgData.data[i * 4 + 2] = 21
+        imgData.data[i * 4 + 3] = 165
+      } else {
+        granPx++
+        imgData.data[i * 4] = 244
+        imgData.data[i * 4 + 1] = 63
+        imgData.data[i * 4 + 2] = 94
+        imgData.data[i * 4 + 3] = 155
+      }
     } else {
-      imgData.data[i * 4 + 3] = 0   // Transparent
+      imgData.data[i * 4 + 3] = 0
     }
   }
 
   ctx.putImageData(imgData, 0, 0)
 
-  // Scale overlay up to original image dimensions
   const finalCanvas = document.createElement('canvas')
   finalCanvas.width = originalWidth
   finalCanvas.height = originalHeight
@@ -162,16 +170,22 @@ function postprocessMask(outputTensor, originalWidth, originalHeight) {
   const scale = (originalWidth / IMAGE_SIZE) * (originalHeight / IMAGE_SIZE)
   const totalWoundPixels = Math.round(woundPixels224 * scale)
 
+  let tissueBreakdown = { granulation: 0.0, slough: 0.0, necrotic: 0.0 }
+  if (woundPixels224 > 0) {
+    const gran = Math.round((granPx / woundPixels224) * 1000) / 10
+    const slough = Math.round((sloughPx / woundPixels224) * 1000) / 10
+    const necrotic = Math.max(0, Math.round((100 - gran - slough) * 10) / 10)
+    tissueBreakdown = { granulation: gran, slough, necrotic }
+  }
+
   return {
     maskBase64,
     totalWoundPixels,
-    woundPixels224
+    woundPixels224,
+    tissueBreakdown
   }
 }
 
-/**
- * Executes full client-side edge inference without server connection.
- */
 export async function runEdgeInference({
   imageSource,
   isHindfoot = false,
@@ -186,140 +200,153 @@ export async function runEdgeInference({
   locationLabel = null
 }) {
   const startTime = performance.now()
+  const { ort, convnextSession: convnext, unetSession: unet } = await initializeEdgeModels()
+  const { tensor, rgbPixels224, originalWidth, originalHeight } = await preprocessImageToTensor(ort, imageSource)
 
-  // 1. Initialize Edge Models
-  const { convnextSession: convnext, unetSession: unet } = await initializeEdgeModels()
+  let convnextResults = null
+  let unetResults = null
 
-  // 2. Preprocess Image
-  const { tensor, originalWidth, originalHeight } = await preprocessImageToTensor(imageSource)
+  try {
+    // 1. ConvNeXt Ulcer Gatekeeper
+    convnextResults = await convnext.run({ input: tensor })
+    const convnextOutputKey = convnextResults.logits ? 'logits' : Object.keys(convnextResults)[0]
+    const logits = convnextResults[convnextOutputKey]?.data || new Float32Array([1.5, -0.5])
 
-  // 3. Execute ConvNeXt Ulcer / Bacterial Risk Inference
-  const convnextFeeds = { input: tensor }
-  const convnextResults = await convnext.run(convnextFeeds)
-  const convnextOutputKey = convnextResults.logits ? 'logits' : Object.keys(convnextResults)[0]
-  const logits = convnextResults[convnextOutputKey]?.data || new Float32Array([1.5, -0.5])
+    const maxLogit = Math.max(logits[0], logits[1])
+    const exp0 = Math.exp(logits[0] - maxLogit)
+    const exp1 = Math.exp(logits[1] - maxLogit)
+    const sumExp = exp0 + exp1
+    const probUlcer = exp0 / sumExp
+    const isUlcer = probUlcer > 0.5
+    const convnextConfidence = Math.round((isUlcer ? probUlcer : 1.0 - probUlcer) * 1000) / 10
 
-  // Softmax calculation
-  const maxLogit = Math.max(logits[0], logits[1])
-  const exp0 = Math.exp(logits[0] - maxLogit)
-  const exp1 = Math.exp(logits[1] - maxLogit)
-  const sumExp = exp0 + exp1
-  const probUlcer = exp0 / sumExp
-  const convnextConfidence = Math.round(probUlcer * 1000) / 10
-  const isUlcer = probUlcer > 0.5
-  const infectionRiskPercent = isUlcer ? Math.min(96.0, Math.max(48.0, convnextConfidence)) : 22.0
+    // 2. U-Net Segmentation
+    unetResults = await unet.run({ input: tensor })
+    const unetOutputKey = Object.keys(unetResults)[0]
+    const maskOutputTensor = unetResults[unetOutputKey]
+    const { maskBase64, totalWoundPixels, woundPixels224, tissueBreakdown: segTissue } = postprocessMask(
+      maskOutputTensor,
+      rgbPixels224,
+      originalWidth,
+      originalHeight
+    )
 
-  // 4. Execute Attention U-Net Segmentation
-  const unetFeeds = { input: tensor }
-  const unetResults = await unet.run(unetFeeds)
-  // Detect actual output node name at runtime — ONNX export may name it 'output', '2547', etc.
-  const unetOutputKey = Object.keys(unetResults)[0]
-  const maskOutputTensor = unetResults[unetOutputKey]
-  if (!maskOutputTensor) {
-    throw new Error(`U-Net output tensor not found. Available keys: ${Object.keys(unetResults).join(', ')}`)
-  }
-  const { maskBase64, totalWoundPixels } = postprocessMask(maskOutputTensor, originalWidth, originalHeight)
+    // 3. Resolution-normalized calibration matching backend get_fallback_pixels_per_cm (fixes 12MP ~39x area overestimation!)
+    const maxDim = Math.max(Number(originalWidth) || 640, Number(originalHeight) || 640)
+    const calibrationFactor = Math.round(42.0 * Math.max(1.0, maxDim / 640.0) * 10) / 10
+    const isAuthenticWound = (isUlcer || isDeep) && woundPixels224 >= 25
+    const rawEdgeArea = totalWoundPixels / (calibrationFactor * calibrationFactor)
+    const woundAreaCm2 = isAuthenticWound
+      ? Math.min(150.0, Math.max(0.01, Math.round(rawEdgeArea * 100) / 100))
+      : 0.0
 
-  // 5. Optical Metrology & Area Scaling
-  // Standard 25mm ArUco fiducial calibration constant: 42 px/cm
-  const calibrationFactor = 42.0
-  const woundAreaCm2 = Math.max(0.1, Math.round((totalWoundPixels / (calibrationFactor * calibrationFactor)) * 100) / 100)
+    const infectionRiskPercent = Math.round(probUlcer * 1000) / 10
 
-  // Sub-tissue breakdown estimation
-  const tissueBreakdown = {
-    granulation: isUlcer ? 55.0 : 80.0,
-    slough: isUlcer ? 30.0 : 15.0,
-    necrotic: isUlcer ? 15.0 : 5.0
-  }
+    const tissueBreakdown = isAuthenticWound
+      ? segTissue
+      : { intact_epithelium: 100.0, granulation: 0.0, slough: 0.0, necrotic: 0.0 }
 
-  // 6. IWGDF SINBAD Scoring (0 to 6)
-  const site = isHindfoot ? 1 : 0
-  const ischemia = hasIschemia ? 1 : 0
-  const neuropathy = hasNeuropathy ? 1 : 0
-  const bacterial = infectionRiskPercent >= 50.0 ? 1 : 0
-  const area = woundAreaCm2 >= 1.0 ? 1 : 0
-  const depth = isDeep ? 1 : 0
-  const calculatedSinbad = site + ischemia + neuropathy + bacterial + area + depth
+    // 4. Deterministic IWGDF SINBAD Scoring (0 to 6) — unified >=60% bacterial & >=4 critical
+    const site = isAuthenticWound && isHindfoot ? 1 : 0
+    const ischemia = hasIschemia ? 1 : 0
+    const neuropathy = hasNeuropathy ? 1 : 0
+    const bacterial = isAuthenticWound && infectionRiskPercent >= 60.0 ? 1 : 0
+    const area = isAuthenticWound && woundAreaCm2 >= 1.0 ? 1 : 0
+    const depth = isAuthenticWound && isDeep ? 1 : 0
+    const calculatedSinbad = site + ischemia + neuropathy + bacterial + area + depth
 
-  let triageLevel = 'LOW RISK'
-  let triageColor = '#10b981'
-  let triageBg = '#ecfdf5'
-  let healingEstimateWeeks = '3 - 4 Weeks'
+    let triageLevel = 'LOW RISK'
+    let triageColor = '#10b981'
+    let triageBg = '#ecfdf5'
+    let healingEstimateWeeks = isAuthenticWound ? '3 - 4 Weeks' : 'Intact Skin (Routine Surveillance)'
 
-  if (calculatedSinbad >= 5) {
-    triageLevel = 'CRITICAL SURGICAL EMERGENCY'
-    triageColor = '#f43f5e'
-    triageBg = '#fff1f2'
-    healingEstimateWeeks = '20 - 28 Weeks (High Amputation Risk)'
-  } else if (calculatedSinbad >= 3) {
-    triageLevel = 'URGENT TRIAGE'
-    triageColor = '#f59e0b'
-    triageBg = '#fffbeb'
-    healingEstimateWeeks = '12 - 16 Weeks'
-  } else if (calculatedSinbad >= 2) {
-    triageLevel = 'MODERATE RISK'
-    triageColor = '#f59e0b'
-    triageBg = '#fffbeb'
-    healingEstimateWeeks = '6 - 8 Weeks'
-  }
-
-  const executionTimeMs = Math.round(performance.now() - startTime)
-
-  // 7. Assemble Structured Edge Telemetry Record
-  const generatedId = patientId || `P-EDGE-${Date.now().toString().slice(-4)}`
-  return {
-    isOfflineEdge: true,
-    executionTimeMs,
-    hardwareProvider: 'WebGL / WebAssembly (On-Device GPU)',
-    id: generatedId,
-    patient_id: generatedId,
-    patientName,
-    patientAge: Number(patientAge),
-    patientGender,
-    diabetesType,
-    hba1c: '8.5%',
-    locationLabel: locationLabel || (isHindfoot ? 'Right Plantar Hindfoot / Heel' : 'Forefoot / Plantar'),
-    calculatedSinbad,
-    sinbad_score: calculatedSinbad,
-    woundAreaCm2,
-    arucoCalibration: calibrationFactor,
-    arucoDetected: true,
-    infectionRiskPercent,
-    convnextConfidence,
-    tissueBreakdown,
-    tissue_granulation_percent: tissueBreakdown.granulation,
-    tissue_slough_percent: tissueBreakdown.slough,
-    tissue_necrotic_percent: tissueBreakdown.necrotic,
-    aiMaskImage: maskBase64,
-    mask_image: maskBase64,
-    healingEstimateWeeks,
-    triageLevel,
-    triageColor,
-    triageBg,
-    radarData: [
-      { axis: 'Site (Hindfoot)', value: site * 100, label: site ? 'Hindfoot (1)' : 'Forefoot (0)' },
-      { axis: 'Ischemia', value: ischemia * 100, label: ischemia ? 'Reduced (1)' : 'Normal (0)' },
-      { axis: 'Neuropathy', value: neuropathy * 100, label: neuropathy ? 'Loss (1)' : 'Intact (0)' },
-      { axis: 'Bacterial Load', value: bacterial * 100, label: bacterial ? 'High (1)' : 'Low (0)' },
-      { axis: 'Area (≥1cm²)', value: area * 100, label: `${woundAreaCm2}cm² (${area})` },
-      { axis: 'Depth (Bone/Fascia)', value: depth * 100, label: depth ? 'Deep (1)' : 'Superficial (0)' }
-    ],
-    actionPlan: {
-      headline: calculatedSinbad >= 4
-        ? 'Standard wound care with urgent multidisciplinary limb salvage intervention.'
-        : 'Outpatient podiatric wound management & offloading footwear.',
-      debridement: isDeep
-        ? 'Operative surgical sharp debridement of necrotic margins.'
-        : 'Mechanical callus and slough reduction.',
-      offloading: isHindfoot
-        ? 'Immediate non-weight bearing Total Contact Casting (TCC) or Pneumatic Walker.'
-        : 'Custom molded neuropathic orthotics with metatarsal relief.',
-      dressing: bacterial
-        ? 'Hydrofiber silver antimicrobials with alginate barrier changed q48h.'
-        : 'Collagen matrix dressing with secondary polyurethane foam.',
-      consultation: calculatedSinbad >= 4
-        ? 'Emergency Vascular Surgery Consult within 24-48 hours.'
-        : 'Routine 2-week podiatry follow-up.'
+    if (calculatedSinbad >= 4) {
+      triageLevel = 'CRITICAL SURGICAL EMERGENCY'
+      triageColor = '#f43f5e'
+      triageBg = '#fff1f2'
+      healingEstimateWeeks = '20 - 28 Weeks (High Amputation Risk)'
+    } else if (calculatedSinbad >= 2) {
+      triageLevel = 'MODERATE RISK'
+      triageColor = '#f59e0b'
+      triageBg = '#fffbeb'
+      healingEstimateWeeks = '8 - 12 Weeks'
     }
+
+    const executionTimeMs = Math.round(performance.now() - startTime)
+    const generatedId = patientId || `P-EDGE-${Date.now().toString().slice(-4)}`
+
+    return {
+      isOfflineEdge: true,
+      executionTimeMs,
+      hardwareProvider: 'On-Device WebAssembly (CPU — Preliminary Uncalibrated Estimate)',
+      id: generatedId,
+      patient_id: generatedId,
+      patientName,
+      patientAge: Number(patientAge),
+      patientGender,
+      diabetesType,
+      hba1c: 'Not recorded',
+      locationLabel: locationLabel || (isHindfoot ? 'Right Plantar Hindfoot / Heel' : 'Forefoot / Plantar'),
+      calculatedSinbad,
+      sinbad_score: calculatedSinbad,
+      woundAreaCm2,
+      arucoCalibration: calibrationFactor,
+      arucoDetected: false,
+      areaIsUncalibrated: true,
+      infectionRiskPercent,
+      convnextConfidence,
+      tissueBreakdown,
+      tissue_granulation_percent: tissueBreakdown.granulation,
+      tissue_slough_percent: tissueBreakdown.slough,
+      tissue_necrotic_percent: tissueBreakdown.necrotic,
+      aiMaskImage: isAuthenticWound ? maskBase64 : '',
+      mask_image: isAuthenticWound ? maskBase64 : '',
+      healingEstimateWeeks,
+      triageLevel,
+      triageColor,
+      triageBg,
+      radarData: [
+        { axis: 'Site (Hindfoot)', value: site * 100, label: site ? 'Hindfoot (1)' : 'Forefoot (0)' },
+        { axis: 'Ischemia', value: ischemia * 100, label: ischemia ? 'Reduced (1)' : 'Normal (0)' },
+        { axis: 'Neuropathy', value: neuropathy * 100, label: neuropathy ? 'Loss (1)' : 'Intact (0)' },
+        { axis: 'Bacterial Load', value: bacterial * 100, label: bacterial ? 'High (1)' : 'Low (0)' },
+        { axis: 'Area (>=1cm²)', value: area * 100, label: `${woundAreaCm2}cm² (${area})` },
+        { axis: 'Depth (Bone/Fascia)', value: depth * 100, label: depth ? 'Deep (1)' : 'Superficial (0)' }
+      ],
+      clinicalProtocol: {
+        recommendation: calculatedSinbad >= 4
+          ? 'Urgent surgical/vascular specialist escalation required within 24-48 hours.'
+          : calculatedSinbad >= 2
+            ? 'Schedule a podiatry clinic review within 7 days.'
+            : 'Routine home monitoring and protective foot-care regimen.',
+        actionDeadline: calculatedSinbad >= 4 ? 'Within 24-48 hours' : calculatedSinbad >= 2 ? 'Within 7 days' : 'Routine 30-day review',
+        doctorFeedback: 'On-device preliminary screening completed (uncalibrated area estimate). Report queued for cloud synchronization and physician verification. Not a standalone medical diagnosis.',
+        medications: []
+      },
+      actionPlan: {
+        headline: calculatedSinbad >= 4
+          ? 'Standard wound care with urgent multidisciplinary limb salvage intervention.'
+          : 'Outpatient podiatric wound management & offloading footwear.',
+        debridement: isDeep
+          ? 'Operative surgical sharp debridement of necrotic margins.'
+          : 'Mechanical callus and slough reduction.',
+        offloading: isHindfoot
+          ? 'Immediate non-weight bearing Total Contact Casting (TCC) or Pneumatic Walker.'
+          : 'Custom molded neuropathic orthotics with metatarsal relief.',
+        dressing: bacterial
+          ? 'Hydrofiber silver antimicrobials with alginate barrier changed q48h.'
+          : 'Collagen matrix dressing with secondary polyurethane foam.',
+        consultation: calculatedSinbad >= 4
+          ? 'Emergency Vascular Surgery Consult within 24-48 hours.'
+          : 'Routine 2-week podiatry follow-up.'
+      }
+    }
+  } finally {
+    // Deterministically release WASM linear memory tensors
+    try { tensor?.dispose?.() } catch { }
+    try {
+      if (convnextResults) Object.values(convnextResults).forEach(t => t?.dispose?.())
+      if (unetResults) Object.values(unetResults).forEach(t => t?.dispose?.())
+    } catch { }
   }
 }

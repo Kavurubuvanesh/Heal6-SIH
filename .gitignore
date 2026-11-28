@@ -73,8 +73,8 @@ desktop.ini
 .tmp.driveupload/
 
 # Scratch code export dumps
-heal6_*_code.txt
-heal6_part2_*.txt
+heal6_*.txt
+.pytest_cache/
 *.db-shm
 *.db-wal
 *.db-journal

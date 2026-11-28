@@ -1,36 +1,194 @@
 import os
+import warnings
+from typing import List
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from pydantic import BaseModel
+
+_BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_DEFAULT_SQLITE_PATH = os.path.join(_BACKEND_DIR, "heal6_clinical.db").replace("\\", "/")
+
+_DEV_FALLBACK_JWT_SECRET = "HEAL6_DEV_ONLY_LOCAL_JWT_SIGNING_KEY_DO_NOT_USE_IN_PROD_2026"
+_DEV_DEFAULT_CORS = (
+    "http://localhost:5173,http://127.0.0.1:5173,"
+    "http://localhost:5174,http://127.0.0.1:5174,"
+    "http://localhost:8081,http://127.0.0.1:8081,"
+    "http://192.168.0.199:5173,http://192.168.0.199:5174,http://192.168.0.199:8081"
+)
+
+
+def _is_production() -> bool:
+    env = (os.getenv("HEAL6_ENV") or os.getenv("ENVIRONMENT") or "development").strip().lower()
+    return env in ("prod", "production")
+
+
+def _resolve_jwt_secret() -> str:
+    secret = (os.getenv("JWT_SECRET_KEY") or os.getenv("SECRET_KEY") or "").strip()
+    lower = secret.lower()
+    is_placeholder = (
+        "change_me" in lower
+        or "changeme" in lower
+        or "heal6_clinical_jwt_secret" in lower
+        or "replace_me" in lower
+    )
+    if secret and len(secret) >= 24 and not is_placeholder:
+        return secret
+    if _is_production():
+        raise RuntimeError(
+            "FATAL: JWT_SECRET_KEY must be set (>=24 random chars, no placeholder text) in production (ENVIRONMENT=production)."
+        )
+    warnings.warn(
+        "JWT_SECRET_KEY not set — using local development signing key. Set JWT_SECRET_KEY before production deployment.",
+        RuntimeWarning,
+        stacklevel=2,
+    )
+    return _DEV_FALLBACK_JWT_SECRET
+
+
+def _resolve_jwt_expiration_hours() -> int:
+    if os.getenv("JWT_EXPIRATION_HOURS"):
+        try:
+            return max(1, int(os.getenv("JWT_EXPIRATION_HOURS", "24")))
+        except ValueError:
+            return 24
+    if os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES"):
+        try:
+            return max(1, int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "1440")) // 60)
+        except ValueError:
+            return 24
+    return 24
+
+
+def _resolve_bool_env(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _resolve_cors_origins() -> List[str]:
+    raw = (os.getenv("CORS_ORIGINS") or _DEV_DEFAULT_CORS).strip()
+    if raw == "*":
+        if _is_production():
+            raise RuntimeError("FATAL: Wildcard CORS_ORIGINS='*' is forbidden in production.")
+        return [o.strip() for o in _DEV_DEFAULT_CORS.split(",") if o.strip()]
+    return [o.strip() for o in raw.split(",") if o.strip()]
+
+
+def _resolve_doctor_invite_code() -> str:
+    code = (os.getenv("HEAL6_DOCTOR_INVITE_CODE") or "").strip()
+    if code:
+        return code
+    if _is_production():
+        return ""
+    return "HEAL6-CLINIC-2026"
+
+
+def _strip_asyncpg_incompatible_params(url: str) -> str:
+    """
+    asyncpg rejects libpq query parameters like sslmode=require and channel_binding=require
+    passed by Supabase, Neon, RDS, and Render connection strings. Strip them cleanly from
+    the URL while preserving SSL intent via connect_args.
+    """
+    parts = urlsplit(url)
+    if not parts.query:
+        return url
+    filtered = [
+        (k, v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if k.lower() not in ("sslmode", "channel_binding", "pgbouncer")
+    ]
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(filtered), parts.fragment))
+
 
 class Settings(BaseModel):
     PROJECT_NAME: str = "Heal6 Clinical Telemetry API"
-    VERSION: str = "2.4.0"
+    VERSION: str = "3.2.0"
     API_V1_STR: str = "/api/v1"
-    
-    # Cryptographic JWT Authentication Settings
-    JWT_SECRET_KEY: str = os.getenv(
-        "JWT_SECRET_KEY",
-        "HEAL6_CLINICAL_GRADE_CRYPTOGRAPHIC_SALT_2026_PRODUCTION"
-    )
-    JWT_ALGORITHM: str = "HS256"
-    JWT_EXPIRATION_HOURS: int = 24
+    ENVIRONMENT: str = (os.getenv("HEAL6_ENV") or os.getenv("ENVIRONMENT") or "development").strip().lower()
+    IS_PRODUCTION: bool = _is_production()
+    ENABLE_API_DOCS: bool = _resolve_bool_env("ENABLE_API_DOCS", default=not _is_production())
 
-    # Dual-Engine Database URL:
-    # Defaults to async SQLite for friction-free local dev,
-    # or overrides via environment variable DATABASE_URL for production PostgreSQL
-    # e.g., postgresql+asyncpg://postgres:postgres@localhost:5432/heal6_db
+    # Cryptographic JWT Authentication Settings
+    JWT_SECRET_KEY: str = _resolve_jwt_secret()
+    JWT_ALGORITHM: str = os.getenv("JWT_ALGORITHM") or os.getenv("ALGORITHM") or "HS256"
+    JWT_EXPIRATION_HOURS: int = _resolve_jwt_expiration_hours()
+    CORS_ORIGINS: List[str] = _resolve_cors_origins()
+    DOCTOR_INVITE_CODE: str = _resolve_doctor_invite_code()
+    PUBLIC_BASE_URL: str = (os.getenv("PUBLIC_BASE_URL") or "").strip().rstrip("/")
+
+    # Unified Dual-Engine Database URL (SQLite locally, PostgreSQL/Supabase in Cloud)
     DATABASE_URL: str = os.getenv(
         "DATABASE_URL",
-        "sqlite+aiosqlite:///./heal6_clinical.db"
+        f"sqlite+aiosqlite:///{_DEFAULT_SQLITE_PATH}"
     )
 
-    # In production, ensure postgresql URLs use asyncpg driver if specified as postgresql://
+    # Cloud Object Storage (local | supabase | s3)
+    STORAGE_BACKEND: str = (os.getenv("STORAGE_BACKEND") or "local").strip().lower()
+    SUPABASE_URL: str = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
+    SUPABASE_SERVICE_ROLE_KEY: str = (os.getenv("SUPABASE_SERVICE_ROLE_KEY") or "").strip()
+    SUPABASE_STORAGE_BUCKET: str = (os.getenv("SUPABASE_STORAGE_BUCKET") or "heal6-clinical-media").strip()
+
+    S3_ENDPOINT_URL: str = (os.getenv("S3_ENDPOINT_URL") or "").strip().rstrip("/")
+    S3_BUCKET: str = (os.getenv("S3_BUCKET") or "").strip()
+    S3_ACCESS_KEY_ID: str = (os.getenv("S3_ACCESS_KEY_ID") or "").strip()
+    S3_SECRET_ACCESS_KEY: str = (os.getenv("S3_SECRET_ACCESS_KEY") or "").strip()
+    S3_REGION: str = (os.getenv("S3_REGION") or "auto").strip()
+    S3_PUBLIC_BASE_URL: str = (os.getenv("S3_PUBLIC_BASE_URL") or "").strip().rstrip("/")
+
+    # AI Model Provisioning & Observability
+    HEAL6_MODELS_BASE_URL: str = (os.getenv("HEAL6_MODELS_BASE_URL") or "").strip().rstrip("/")
+    SENTRY_DSN: str = (os.getenv("SENTRY_DSN") or "").strip()
+    SENTRY_TRACES_SAMPLE_RATE: float = float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0.1"))
+
+    @property
+    def is_postgres(self) -> bool:
+        return self.DATABASE_URL.strip().lower().startswith(("postgresql", "postgres"))
+
+    @property
+    def postgres_ssl_required(self) -> bool:
+        if not self.is_postgres:
+            return False
+        explicit = os.getenv("DATABASE_SSL_REQUIRE")
+        if explicit is not None and explicit.strip() != "":
+            return explicit.strip().lower() in ("1", "true", "yes", "on")
+        url_l = self.DATABASE_URL.lower()
+        if "sslmode=disable" in url_l:
+            return False
+        if "sslmode=require" in url_l or "sslmode=verify" in url_l:
+            return True
+        host = (urlsplit(self.DATABASE_URL).hostname or "").lower()
+        if host in ("localhost", "127.0.0.1", "heal6-postgres", "postgres"):
+            return False
+        return True
+
     @property
     def async_database_url(self) -> str:
-        url = self.DATABASE_URL
-        if url.startswith("postgresql://"):
+        url = self.DATABASE_URL.strip()
+        if url.startswith("postgresql+psycopg2://"):
+            url = url.replace("postgresql+psycopg2://", "postgresql+asyncpg://", 1)
+        elif url.startswith("postgresql://"):
             url = url.replace("postgresql://", "postgresql+asyncpg://", 1)
         elif url.startswith("postgres://"):
             url = url.replace("postgres://", "postgresql+asyncpg://", 1)
+        if url.startswith("postgresql+asyncpg://"):
+            url = _strip_asyncpg_incompatible_params(url)
         return url
+
+    @property
+    def sync_database_url(self) -> str:
+        url = self.DATABASE_URL.strip()
+        if url.startswith("sqlite+aiosqlite://"):
+            return url.replace("sqlite+aiosqlite://", "sqlite://", 1)
+        if url.startswith("postgresql+asyncpg://"):
+            url = url.replace("postgresql+asyncpg://", "postgresql+psycopg2://", 1)
+        elif url.startswith("postgresql://"):
+            url = url.replace("postgresql://", "postgresql+psycopg2://", 1)
+        elif url.startswith("postgres://"):
+            url = url.replace("postgres://", "postgresql+psycopg2://", 1)
+        if url.startswith("postgresql+psycopg2://") and self.postgres_ssl_required and "sslmode=" not in url.lower():
+            sep = "&" if "?" in url else "?"
+            url = f"{url}{sep}sslmode=require"
+        return url
+
 
 settings = Settings()

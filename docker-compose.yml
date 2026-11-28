@@ -1,9 +1,13 @@
 # ==============================================================================
 # Heal6 • Enterprise Clinical Intelligence & DFU Triage Platform
-# Production Multi-Service Container Orchestration Specification
+# Production-Hardened Multi-Service Container Orchestration
+#
+# Required environment variables (set in .env before `docker compose up`):
+#   POSTGRES_PASSWORD=<strong-random-db-password>
+#   JWT_SECRET_KEY=<at-least-32-random-characters>
+#   HEAL6_DOCTOR_INVITE_CODE=<clinic-admin-invite-code>
+#   CORS_ORIGINS=https://doctor.yourdomain.com,https://patient.yourdomain.com
 # ==============================================================================
-
-version: '3.8'
 
 networks:
   heal6-network:
@@ -11,9 +15,6 @@ networks:
     driver: bridge
 
 services:
-  # ============================================================================
-  # 1. Production PostgreSQL Relational Database (Pillar 1)
-  # ============================================================================
   heal6-postgres:
     image: postgres:16-alpine
     container_name: heal6-postgres
@@ -22,11 +23,12 @@ services:
       - heal6-network
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-heal6_admin}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-heal6_secure_clinical_pass}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: ${POSTGRES_DB:-heal6_db}
       PGDATA: /var/lib/postgresql/data/pgdata
-    ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+    # Internal network only (not exposed publicly on host 0.0.0.0:5432)
+    expose:
+      - "5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -49,34 +51,52 @@ services:
           cpus: '0.25'
           memory: 256M
 
-  # ============================================================================
-  # 2. PyTorch & FastAPI Clinical Telemetry Backend (Pillars 1, 2, 3)
-  # ============================================================================
   heal6-backend:
     build:
       context: ./backend
       dockerfile: Dockerfile
+      args:
+        HEAL6_MODELS_BASE_URL: ${HEAL6_MODELS_BASE_URL:-}
     container_name: heal6-backend
     restart: unless-stopped
     networks:
       - heal6-network
     environment:
+      - ENVIRONMENT=${ENVIRONMENT:-production}
       - PYTHONUNBUFFERED=1
       - PORT=8000
-      - UVICORN_WORKERS=${UVICORN_WORKERS:-2}
-      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-heal6_admin}:${POSTGRES_PASSWORD:-heal6_secure_clinical_pass}@heal6-postgres:5432/${POSTGRES_DB:-heal6_db}
-      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:5173,http://localhost:5174,http://localhost:80}
+      - UVICORN_WORKERS=${UVICORN_WORKERS:-1}
+      - TORCH_NUM_THREADS=${TORCH_NUM_THREADS:-2}
+      - DATABASE_URL=${DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:-heal6_admin}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@heal6-postgres:5432/${POSTGRES_DB:-heal6_db}}
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:?Set JWT_SECRET_KEY (>=32 random chars)}
+      - HEAL6_DOCTOR_INVITE_CODE=${HEAL6_DOCTOR_INVITE_CODE:?Set HEAL6_DOCTOR_INVITE_CODE}
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:5173,http://localhost:5174}
+      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-}
+      - STORAGE_BACKEND=${STORAGE_BACKEND:-local}
+      - SUPABASE_URL=${SUPABASE_URL:-}
+      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY:-}
+      - SUPABASE_STORAGE_BUCKET=${SUPABASE_STORAGE_BUCKET:-heal6-clinical-media}
+      - S3_ENDPOINT_URL=${S3_ENDPOINT_URL:-}
+      - S3_BUCKET=${S3_BUCKET:-}
+      - S3_ACCESS_KEY_ID=${S3_ACCESS_KEY_ID:-}
+      - S3_SECRET_ACCESS_KEY=${S3_SECRET_ACCESS_KEY:-}
+      - S3_REGION=${S3_REGION:-auto}
+      - HEAL6_MODELS_BASE_URL=${HEAL6_MODELS_BASE_URL:-}
+      - HEAL6_GOOGLE_CLIENT_IDS=${HEAL6_GOOGLE_CLIENT_IDS:-}
+      - SENTRY_DSN=${SENTRY_DSN:-}
+    volumes:
+      - backend_storage:/app/storage
     ports:
-      - "${BACKEND_PORT:-8000}:8000"
+      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
     depends_on:
       heal6-postgres:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
       interval: 20s
-      timeout: 5s
+      timeout: 8s
       retries: 3
-      start_period: 15s
+      start_period: 30s
     logging:
       driver: "json-file"
       options:
@@ -86,18 +106,17 @@ services:
       resources:
         limits:
           cpus: '2.5'
-          memory: 2048M
+          memory: 3584M
         reservations:
           cpus: '0.5'
-          memory: 512M
+          memory: 1024M
 
-  # ============================================================================
-  # 3. Doctor Clinical Command Center (Nginx Reverse Proxy)
-  # ============================================================================
   heal6-doctor-web:
     build:
       context: ./doctor_web_frontend
       dockerfile: Dockerfile
+      args:
+        VITE_API_URL: ${DOCTOR_VITE_API_URL:-}
     container_name: heal6-doctor-web
     restart: unless-stopped
     networks:
@@ -108,7 +127,7 @@ services:
       heal6-backend:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:80/health"]
+      test: ["CMD", "wget", "-qO-", "http://localhost:80/nginx-health"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -127,13 +146,12 @@ services:
           cpus: '0.1'
           memory: 64M
 
-  # ============================================================================
-  # 4. Patient Edge Intake Portal (Nginx + Wasm + COOP/COEP Headers) (Pillar 4)
-  # ============================================================================
   heal6-patient-app:
     build:
       context: ./heal6-patient-app
       dockerfile: Dockerfile
+      args:
+        VITE_API_URL: ${PATIENT_VITE_API_URL:-}
     container_name: heal6-patient-app
     restart: unless-stopped
     networks:
@@ -144,7 +162,7 @@ services:
       heal6-backend:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:80/health"]
+      test: ["CMD", "wget", "-qO-", "http://localhost:80/nginx-health"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -163,10 +181,10 @@ services:
           cpus: '0.1'
           memory: 64M
 
-# ==============================================================================
-# Persistent Volumes
-# ==============================================================================
 volumes:
   postgres_data:
     name: heal6_postgres_data
+    driver: local
+  backend_storage:
+    name: heal6_backend_storage
     driver: local

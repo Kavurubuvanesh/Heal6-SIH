@@ -1,27 +1,20 @@
 import React, { useState } from 'react'
 import {
-  VideoCamera,
+  FirstAid,
   X,
-  PlayCircle,
-  PauseCircle,
-  PhoneCall,
   Printer,
   CheckSquare,
   Square,
-  ShieldCheck,
-  Heartbeat,
-  Info
+  Warning,
+  Heartbeat
 } from '@phosphor-icons/react'
 
-export default function CareModal({ isOpen, onClose, data }) {
-  const [isPlaying, setIsPlaying] = useState(false)
-  const [videoProgress, setVideoProgress] = useState(45)
+export default function CareModal({ isOpen, onClose }) {
   const [checkedSteps, setCheckedSteps] = useState({
-    1: true,
+    1: false,
     2: false,
     3: false
   })
-  const [callInitiated, setCallInitiated] = useState(false)
 
   if (!isOpen) return null
 
@@ -29,27 +22,22 @@ export default function CareModal({ isOpen, onClose, data }) {
     setCheckedSteps(prev => ({ ...prev, [num]: !prev[num] }))
   }
 
-  const handleNursingCall = () => {
-    setCallInitiated(true)
-    setTimeout(() => setCallInitiated(false), 5000)
-  }
-
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 no-print animate-fade-in">
-      <div className="bg-white rounded-3xl shadow-2xl w-full max-w-lg overflow-hidden border border-teal-500/20 max-h-[90vh] flex flex-col">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fade-in printable-modal-root">
+      <div className="bg-white rounded-3xl shadow-2xl w-full max-w-lg overflow-hidden border border-teal-500/20 max-h-[90vh] flex flex-col printable-modal-card">
 
         {/* Modal Header */}
         <div className="bg-teal-600 px-6 py-4 flex items-center justify-between text-white shrink-0">
           <div className="flex items-center gap-2.5">
-            <VideoCamera weight="bold" className="text-2xl" />
+            <FirstAid weight="bold" className="text-2xl" />
             <div>
-              <h3 className="font-extrabold text-base tracking-tight">Home Care & Pulse Examination Guide</h3>
-              <p className="text-xs text-teal-100">Step-by-step ischemia & offloading protocols</p>
+              <h3 className="font-extrabold text-base tracking-tight">Home Foot Care &amp; Warning Signs Guide</h3>
+              <p className="text-xs text-teal-100">General educational reference — follow your clinician&apos;s advice</p>
             </div>
           </div>
           <button
             onClick={onClose}
-            className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center transition-colors text-white font-bold"
+            className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center transition-colors text-white font-bold cursor-pointer"
           >
             <X weight="bold" className="text-lg" />
           </button>
@@ -57,58 +45,42 @@ export default function CareModal({ isOpen, onClose, data }) {
 
         {/* Modal Body */}
         <div className="p-6 overflow-y-auto space-y-5">
-          {callInitiated && (
-            <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-300 text-emerald-900 text-xs font-bold flex items-center gap-2.5 animate-in fade-in">
-              <PhoneCall weight="fill" className="text-xl text-emerald-600 animate-bounce" />
-              <div>
-                <p>Connecting to 24/7 Heal6 Nursing Hotline (1-800-555-HEAL)...</p>
-                <p className="text-[10px] text-emerald-700 font-normal">A triage nurse is reviewing your scan telemetry now.</p>
-              </div>
+          {/* Urgent Red-Flag Warning Box */}
+          <div className="p-4 rounded-2xl bg-rose-50 border border-rose-200 text-rose-950 space-y-2">
+            <div className="flex items-center gap-2">
+              <Warning weight="fill" className="text-xl text-rose-600 shrink-0" />
+              <h4 className="font-extrabold text-xs uppercase tracking-wider text-rose-800">
+                When to Seek Emergency Care Immediately
+              </h4>
             </div>
-          )}
+            <p className="text-xs text-rose-900 leading-relaxed">
+              This app does not provide a 24/7 emergency hotline. Go to the nearest <strong>Emergency Department</strong> or call your local emergency number immediately if you notice:
+            </p>
+            <ul className="list-disc list-inside text-xs text-rose-900 space-y-1">
+              <li>Fever (&ge; 38.0&deg;C / 100.4&deg;F), chills, confusion, or sudden weakness</li>
+              <li>Redness, warmth, or swelling spreading rapidly up the foot or ankle</li>
+              <li>Foul-smelling pus/drainage or sudden dark/black skin discoloration</li>
+              <li>Cold, pale, or numb toes with new severe resting pain</li>
+            </ul>
+          </div>
 
-          {/* Interactive Simulated Video Player */}
-          <div
-            onClick={() => setIsPlaying(!isPlaying)}
-            className="relative w-full aspect-video bg-slate-950 rounded-2xl overflow-hidden flex items-center justify-center group cursor-pointer border border-slate-800 shadow-inner"
-          >
-            {/* Clinical demonstration graphic */}
-            <div className="absolute inset-0 bg-gradient-to-t from-slate-950 via-slate-900/60 to-slate-950 flex items-center justify-center">
-              <Heartbeat weight="thin" className="text-teal-500/20 text-9xl absolute" />
+          {/* Circulation & Self-Check Guide */}
+          <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-2">
+            <div className="flex items-center gap-2">
+              <Heartbeat weight="fill" className="text-lg text-teal-600 shrink-0" />
+              <h4 className="font-extrabold text-xs uppercase tracking-wider text-slate-700">
+                Basic Circulation &amp; Skin Check Between Visits
+              </h4>
             </div>
-
-            {/* Play/Pause Button */}
-            <div className="w-14 h-14 bg-teal-600/90 hover:bg-teal-500 text-white rounded-full flex items-center justify-center relative z-10 group-hover:scale-110 transition-transform shadow-[0_0_25px_rgba(13,148,136,0.5)]">
-              {isPlaying ? (
-                <PauseCircle weight="fill" className="text-3xl" />
-              ) : (
-                <PlayCircle weight="fill" className="text-3xl" />
-              )}
-            </div>
-
-            {/* Video Overlays */}
-            <div className="absolute top-3 left-3 bg-slate-900/80 backdrop-blur-sm px-2.5 py-1 rounded-lg text-[10.5px] font-bold text-teal-300 border border-teal-500/30 z-10">
-              {isPlaying ? 'PLAYING TUTORIAL' : 'HOW TO PALPATE DP PULSE'}
-            </div>
-
-            <div className="absolute bottom-3 left-3 right-3 flex flex-col gap-1 z-10">
-              <div className="w-full h-1.5 bg-slate-700 rounded-full overflow-hidden">
-                <div
-                  style={{ width: `${isPlaying ? 72 : videoProgress}%` }}
-                  className="h-full bg-teal-400 transition-all duration-500"
-                />
-              </div>
-              <div className="flex justify-between text-[10.5px] text-slate-300 font-mono pt-1">
-                <span>Checking Dorsalis Pedis Pulse</span>
-                <span>{isPlaying ? '02:14 / 03:45' : '03:45'}</span>
-              </div>
-            </div>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Inspect both feet daily in good lighting (use a hand mirror or ask a family member for the soles). Check for new blisters, warmth differences between feet, drainage on socks, or color changes. Report any change promptly to your podiatry or diabetes care clinic.
+            </p>
           </div>
 
           {/* Interactive Checklist */}
           <div className="bg-teal-50 border border-teal-100 p-4 rounded-2xl space-y-3">
             <h4 className="font-extrabold text-teal-900 text-xs uppercase tracking-wider flex items-center justify-between">
-              <span>Step-by-Step Daily Checklist:</span>
+              <span>General Daily Foot-Care Checklist:</span>
               <span className="text-[10px] text-teal-700 font-mono">Tap item to check off</span>
             </h4>
 
@@ -123,7 +95,7 @@ export default function CareModal({ isOpen, onClose, data }) {
                   <Square weight="regular" className="text-slate-400 text-lg shrink-0 mt-0.5" />
                 )}
                 <div className="text-xs text-slate-800">
-                  <strong>1. Total Offloading:</strong> Keep 100% weight off the ulcerated foot. Use pneumatic walker or crutches.
+                  <strong>1. Protect &amp; Offload Pressure:</strong> Avoid walking barefoot even indoors; use footwear or offloading devices recommended by your doctor.
                 </div>
               </div>
 
@@ -137,7 +109,7 @@ export default function CareModal({ isOpen, onClose, data }) {
                   <Square weight="regular" className="text-slate-400 text-lg shrink-0 mt-0.5" />
                 )}
                 <div className="text-xs text-slate-800">
-                  <strong>2. Leg Elevation:</strong> Elevate the foot above chest level when sitting or lying down to reduce edema.
+                  <strong>2. Keep Clean &amp; Dry:</strong> Avoid soaking feet in hot water or foot baths; follow your clinician&apos;s dressing instructions.
                 </div>
               </div>
 
@@ -151,7 +123,7 @@ export default function CareModal({ isOpen, onClose, data }) {
                   <Square weight="regular" className="text-slate-400 text-lg shrink-0 mt-0.5" />
                 )}
                 <div className="text-xs text-slate-800">
-                  <strong>3. Keep Wound Clean & Dry:</strong> Avoid soaking in foot baths; apply sterile saline wash and prescribed dressings.
+                  <strong>3. Monitor Blood Sugar &amp; Attend Follow-Ups:</strong> Steady blood glucose supports skin healing; bring your report to your next clinic visit.
                 </div>
               </div>
             </div>
@@ -159,20 +131,28 @@ export default function CareModal({ isOpen, onClose, data }) {
         </div>
 
         {/* Modal Footer Actions */}
-        <div className="p-4 bg-slate-50 border-t border-slate-200 flex flex-col sm:flex-row gap-2.5 shrink-0">
+        <div className="p-4 bg-slate-50 border-t border-slate-200 flex gap-2.5 shrink-0">
           <button
-            onClick={handleNursingCall}
-            className="flex-1 py-3 bg-[#0d9488] hover:bg-[#0f766e] text-white font-bold rounded-xl text-xs flex items-center justify-center gap-2 transition-all shadow-sm cursor-pointer"
+            onClick={onClose}
+            className="flex-1 py-3 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold rounded-xl text-xs transition-colors cursor-pointer"
           >
-            <PhoneCall weight="bold" className="text-base" />
-            <span>Call 24/7 Triage Nurse</span>
+            Close
           </button>
 
           <button
-            onClick={() => window.print()}
-            className="flex-1 py-3 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold rounded-xl text-xs flex items-center justify-center gap-2 transition-colors cursor-pointer"
+            onClick={() => {
+              document.body.classList.add('printing-modal')
+              const cleanup = () => {
+                document.body.classList.remove('printing-modal')
+                window.removeEventListener('afterprint', cleanup)
+              }
+              window.addEventListener('afterprint', cleanup)
+              window.print()
+              setTimeout(cleanup, 1000)
+            }}
+            className="flex-1 py-3 bg-[#0d9488] hover:bg-[#0f766e] text-white font-bold rounded-xl text-xs flex items-center justify-center gap-2 transition-colors shadow-sm cursor-pointer"
           >
-            <Printer weight="bold" className="text-base text-teal-600" />
+            <Printer weight="bold" className="text-base" />
             <span>Print Home Instructions</span>
           </button>
         </div>

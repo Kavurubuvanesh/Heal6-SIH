@@ -2,9 +2,10 @@ import React, { useState, useRef } from 'react'
 import { ArrowClockwise, CameraPlus, CheckCircle, Trash, X, ShieldCheck } from '@phosphor-icons/react'
 import { submitPatientReverification } from '../services/api'
 
-export default function ReverifyModal({ isOpen, onClose, patientId = 'DFU-8842' }) {
+export default function ReverifyModal({ isOpen, onClose, onSubmitted, patientId = 'DFU-8842', reportNumber = null }) {
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [isSuccess, setIsSuccess] = useState(false)
+  const [errorMsg, setErrorMsg] = useState("")
   const [notes, setNotes] = useState("")
   const [extraPhotos, setExtraPhotos] = useState([])
   const fileInputRef = useRef(null)
@@ -30,10 +31,17 @@ export default function ReverifyModal({ isOpen, onClose, patientId = 'DFU-8842' 
 
   const handleSubmit = async () => {
     setIsSubmitting(true)
+    setErrorMsg("")
     try {
-      await submitPatientReverification(patientId, notes)
+      await submitPatientReverification(
+        patientId,
+        notes,
+        extraPhotos.map((p) => p.url).filter(Boolean),
+        reportNumber || null
+      )
       setIsSubmitting(false)
       setIsSuccess(true)
+      if (onSubmitted) onSubmitted()
       setTimeout(() => {
         setIsSuccess(false)
         setNotes("")
@@ -41,15 +49,8 @@ export default function ReverifyModal({ isOpen, onClose, patientId = 'DFU-8842' 
         onClose()
       }, 2000)
     } catch (err) {
-      console.error(err)
       setIsSubmitting(false)
-      setIsSuccess(true)
-      setTimeout(() => {
-        setIsSuccess(false)
-        setNotes("")
-        setExtraPhotos([])
-        onClose()
-      }, 2000)
+      setErrorMsg(err?.message || "Could not transmit re-verification request. Please check your connection and retry.")
     }
   }
 
@@ -145,6 +146,12 @@ export default function ReverifyModal({ isOpen, onClose, patientId = 'DFU-8842' 
                   placeholder="E.g., I noticed increased redness spreading up the ankle, or I forgot to mention a fever last night..."
                 ></textarea>
               </div>
+
+              {errorMsg && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
+                  {errorMsg}
+                </div>
+              )}
             </div>
 
             {/* Footer */}

@@ -15,6 +15,7 @@ Key Capabilities:
 5. Multi-round convergence and privacy budget (epsilon, delta) tracking.
 """
 
+import os
 import math
 import hmac
 import hashlib
@@ -22,8 +23,13 @@ import time
 from typing import Dict, List, Any, Optional
 import numpy as np
 
-# Secret key for HMAC-SHA256 parameter signature verification
-FEDERATED_SIGNING_SECRET = "Heal6-Federated-Clinical-Consortium-Secret-2026"
+from app.core.config import settings
+
+# Secret key for HMAC-SHA256 parameter signature verification (never ship a static public default in production)
+FEDERATED_SIGNING_SECRET = (
+    os.getenv("FEDERATED_SIGNING_SECRET", "").strip()
+    or hashlib.sha256(f"heal6-federated:{settings.JWT_SECRET_KEY}".encode("utf-8")).hexdigest()
+)
 
 # Initial Clinical Hospital Nodes in Federated Consortium
 DEFAULT_HOSPITAL_NODES: List[Dict[str, Any]] = [
@@ -96,7 +102,7 @@ class DifferentialPrivacyEngine:
         self.target_epsilon = target_epsilon
         self.target_delta = target_delta
         self.clipping_threshold = clipping_threshold
-        self.consumed_epsilon = 0.42  # Initial cumulative budget spent across preliminary rounds
+        self.consumed_epsilon = 0.54  # Matches round 3 cumulative budget in initial trajectory
 
     def clip_gradients(self, gradients: np.ndarray) -> np.ndarray:
         """
@@ -251,20 +257,20 @@ class FederatedCoordinator:
         self.current_round += 1
         total_samples = self.get_total_dataset_size()
 
-        # Simulate realistic weights delta for each hospital node
-        np.random.seed(self.current_round * 42)
+        # Simulate realistic weights delta for each hospital node using an isolated RNG
+        rng = np.random.default_rng(self.current_round * 42)
         client_updates = []
         for node in active_nodes:
             # Baseline parameter vector of length 10
-            synthetic_weights = np.random.normal(loc=0.0, scale=0.5, size=10).tolist()
+            synthetic_weights = rng.normal(loc=0.0, scale=0.5, size=10).tolist()
             client_updates.append({
                 "node_id": node["node_id"],
                 "samples": node["dataset_size"],
                 "weights": synthetic_weights
             })
             node["last_sync_round"] = self.current_round
-            node["local_accuracy"] = min(98.5, round(node["local_accuracy"] + np.random.uniform(0.5, 1.2), 1))
-            node["local_loss"] = max(0.08, round(node["local_loss"] - np.random.uniform(0.02, 0.05), 3))
+            node["local_accuracy"] = min(98.5, round(node["local_accuracy"] + float(rng.uniform(0.5, 1.2)), 1))
+            node["local_loss"] = max(0.08, round(node["local_loss"] - float(rng.uniform(0.02, 0.05)), 3))
 
         # Run FedAvg + Differential Privacy
         fedavg_result = self.execute_fedavg(client_updates)
@@ -300,7 +306,7 @@ class FederatedCoordinator:
                 "consumed_epsilon": self.dp_engine.consumed_epsilon,
                 "target_delta": self.dp_engine.target_delta,
                 "clipping_threshold": self.dp_engine.clipping_threshold,
-                "guarantee": "Zero raw clinical image/EHR data transmission (HIPAA & DISHA Compliant)"
+                "guarantee": "Gradient-only aggregation simulation (no raw images exchanged)"
             },
             "nodes_participated": [n["node_id"] for n in active_nodes],
             "total_samples_trained": total_samples

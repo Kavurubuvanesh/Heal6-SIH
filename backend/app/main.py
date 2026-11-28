@@ -1,5 +1,11 @@
-import sys
+import logging
 import os
+import sys
+import time
+import traceback
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime
 
 # Ensure UTF-8 output encoding on Windows console
 if hasattr(sys.stdout, "reconfigure"):
@@ -12,18 +18,46 @@ backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if backend_dir not in sys.path:
     sys.path.insert(0, backend_dir)
 
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
+logger = logging.getLogger("heal6.main")
+
 import torch
-from contextlib import asynccontextmanager
-from datetime import datetime
-import traceback
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.concurrency import run_in_threadpool
 
 # Pre-warm ML Models at Application Startup
 from app.ml_engine.segmentation_inference import load_segmentation_model
+from app.ml_engine.inference import load_model as load_convnext_model
+from app.ml_engine.model_registry import ensure_models_present, get_models_status
+from app.core.config import settings
+from app.core.database import init_db, check_db_connectivity
+from app.core.rate_limit import RateLimitMiddleware
+from app.services.object_storage import object_storage
 
-# 🚨 STRICT IMPORTS: No try/except blocks. If a file is broken, the server MUST crash and tell us.
+# Optional Sentry Error & Performance Monitoring (activates automatically when SENTRY_DSN is configured)
+if settings.SENTRY_DSN:
+    try:
+        import sentry_sdk
+        from sentry_sdk.integrations.fastapi import FastApiIntegration
+
+        sentry_sdk.init(
+            dsn=settings.SENTRY_DSN,
+            environment=settings.ENVIRONMENT,
+            release=f"heal6-backend@{settings.VERSION}",
+            traces_sample_rate=settings.SENTRY_TRACES_SAMPLE_RATE,
+            send_default_pii=False,
+            integrations=[FastApiIntegration()],
+        )
+        logger.info("Sentry monitoring enabled (send_default_pii=False).")
+    except Exception as sentry_err:
+        logger.warning(f"Sentry DSN provided but SDK initialization skipped: {sentry_err}")
+
+# STRICT IMPORTS: fail fast if a router module is broken
 from app.api.routes_sinbad import router as sinbad_router
 from app.api.routes_patients import router as patients_router
 from app.api.routes_auth import router as auth_router
@@ -38,79 +72,109 @@ from app.api.routes_voice import router as voice_router
 from app.api.routes_thermal import router as thermal_router
 from app.api.routes_telemetry import router as telemetry_router
 from app.core.telemetry import clinical_telemetry
-import time
 from app.db.patient_db import init_patient_db
 
-# Set PyTorch execution threads to prevent CPU thrashing
-torch.set_num_threads(4)
+# Container-aware PyTorch thread budget (avoids oversubscription on 1-2 vCPU cloud hosts)
+_default_threads = min(4, max(1, (os.cpu_count() or 2)))
+try:
+    _torch_threads = max(1, int(os.getenv("TORCH_NUM_THREADS", str(_default_threads))))
+except ValueError:
+    _torch_threads = _default_threads
+torch.set_num_threads(_torch_threads)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
-    Lifespan context manager initializes relational database and
-    loads ML models ONCE into memory at server startup, dropping API latency to <200ms.
+    Lifespan context manager initializes unified relational DB, fetches any
+    missing cloud-hosted weights, and loads ML models ONCE into memory.
     """
-    print("🚀 [STARTUP] Initializing Heal6 Diagnostic Intelligence Platform...")
+    logger.info(
+        f"Initializing Heal6 API v{settings.VERSION} "
+        f"(env={settings.ENVIRONMENT}, db={'postgres' if settings.is_postgres else 'sqlite'}, "
+        f"storage={object_storage.backend}, torch_threads={_torch_threads})"
+    )
     try:
-        from app.core.database import init_db
         await init_db()
-        init_patient_db()
-        print("✅ [STARTUP] Relational Database & Mobile Patient DB initialized.")
+        await run_in_threadpool(init_patient_db)
+        logger.info("Unified relational database initialized.")
     except Exception as db_err:
-        print(f"⚠️ [STARTUP WARNING] Database initialization failed: {db_err}")
+        logger.error(f"Database initialization failed: {db_err}")
 
     try:
-        load_segmentation_model()
-        print("✅ [STARTUP] PyTorch UNet++ Diagnostic Models loaded into memory.")
+        provision = await run_in_threadpool(ensure_models_present)
+        if provision["downloaded"]:
+            logger.info(f"Provisioned remote ML weights: {provision['downloaded']}")
+        if provision["missing"]:
+            logger.warning(f"Missing required ML weights: {provision['missing']}")
+        await run_in_threadpool(load_segmentation_model)
+        await run_in_threadpool(load_convnext_model)
+        logger.info("PyTorch UNet++ & ConvNeXt diagnostic models loaded into memory.")
     except Exception as e:
-        print(f"⚠️ [STARTUP WARNING] Model pre-warming failed: {e}")
+        logger.error(f"Model pre-warming failed (health/ready will report DEGRADED): {e}")
     yield
-    print("🛑 [SHUTDOWN] Releasing diagnostic pipeline resources...")
+    logger.info("Shutting down Heal6 diagnostic pipeline...")
 
-# Initialize Enterprise FastAPI Application
+
+# Gate interactive Swagger / OpenAPI docs in production
 app = FastAPI(
     title="Heal6 Industrial Clinical Intelligence API",
     description="Edge-to-Cloud Diabetic Foot Ulcer Triage, Mobile Telemetry & CV Engine",
-    version="3.1.0",
-    lifespan=lifespan
+    version=settings.VERSION,
+    lifespan=lifespan,
+    docs_url="/docs" if settings.ENABLE_API_DOCS else None,
+    redoc_url="/redoc" if settings.ENABLE_API_DOCS else None,
+    openapi_url="/openapi.json" if settings.ENABLE_API_DOCS else None,
 )
 
-# 1. High-Performance CORS Middleware
+# Middleware registration order: CORSMiddleware added AFTER RateLimitMiddleware so 429 responses retain CORS headers
+app.add_middleware(RateLimitMiddleware)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=settings.CORS_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "Accept", "X-Requested-With"],
 )
 
-# 1.5. Enterprise APM Latency & Prometheus Middleware
+
+# Enterprise APM Latency & Hardened Security Headers Middleware
 @app.middleware("http")
-async def apm_latency_middleware(request, call_next):
+async def apm_and_security_headers_middleware(request: Request, call_next):
     start_time = time.time()
     response = await call_next(request)
     duration = time.time() - start_time
     clinical_telemetry.record_request(request.url.path, request.method, duration, response.status_code)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Permissions-Policy", "geolocation=(self), camera=(self), microphone=()")
     return response
 
-# 1.6. Global Unhandled Exception Protection & Telemetry Logger
+
+# Global Unhandled Exception Protection (never leak raw Python tracebacks/strings to clients)
 @app.exception_handler(Exception)
 async def global_unhandled_exception_handler(request: Request, exc: Exception):
+    error_id = f"ERR-{uuid.uuid4().hex[:8].upper()}"
     tb = traceback.format_exc()
-    print(f"🔥 [CRITICAL SERVER ERROR] {request.method} {request.url.path}: {exc}\n{tb}", file=sys.stderr)
+    logger.error(f"[CRITICAL SERVER ERROR {error_id}] {request.method} {request.url.path}: {exc}\n{tb}")
     try:
         log_dir = os.path.join(backend_dir, "storage")
         os.makedirs(log_dir, exist_ok=True)
         with open(os.path.join(log_dir, "server_errors.log"), "a", encoding="utf-8") as f:
-            f.write(f"\n--- [{datetime.now().isoformat()}] {request.method} {request.url.path} ---\n{tb}\n")
+            f.write(f"\n--- [{datetime.now().isoformat()}] [{error_id}] {request.method} {request.url.path} ---\n{tb}\n")
     except Exception:
         pass
     return JSONResponse(
         status_code=500,
-        content={"detail": f"Internal Server Error: {str(exc)}", "error_type": exc.__class__.__name__}
+        content={
+            "detail": "An internal clinical server error occurred. Please retry or contact support.",
+            "errorId": error_id,
+        }
     )
 
-# 2. Attach Modular Sub-Routers
+
+# Attach Modular Sub-Routers
 app.include_router(auth_router, prefix="/api/v1/auth", tags=["Authentication & Access"])
 app.include_router(screenings_router, prefix="/api/v1", tags=["Mobile Patient Screenings & PDF Reports"])
 app.include_router(profile_router, prefix="/api/v1/profile", tags=["Mobile Patient Profile"])
@@ -125,14 +189,37 @@ app.include_router(voice_router, tags=["Multilingual Voice Telemetry"])
 app.include_router(thermal_router, tags=["Thermal Ischemia GAN"])
 app.include_router(telemetry_router, tags=["Enterprise Observability & Metrics"])
 
-# 3. System Health Check Endpoint
+
+# Honest Health & Readiness Probes (checks live DB, loaded PyTorch models, and storage)
 @app.get("/health", tags=["System Telemetry"])
 @app.get("/api/v1/health", tags=["System Telemetry"])
 async def health_check():
+    db_ok = await check_db_connectivity()
+    models_status = get_models_status()
+    storage_info = object_storage.health_info()
+    is_healthy = bool(db_ok and models_status["allModelsReady"] and storage_info["writable"])
     return {
-        "status": "ONLINE",
-        "service": "Heal6 AI Engine",
-        "version": "2.4.0",
-        "cuda_available": torch.cuda.is_available(),
-        "device": "CUDA (GPU)" if torch.cuda.is_available() else "CPU High-Performance"
+        "status": "ONLINE" if is_healthy else "DEGRADED",
+        "service": "Heal6 Clinical Engine",
+        "version": settings.VERSION,
+        "database": "connected" if db_ok else "unavailable",
+        "modelsReady": models_status["allModelsReady"],
+        "storageBackend": storage_info["backend"],
     }
+
+
+@app.get("/ready", tags=["System Telemetry"])
+@app.get("/api/v1/ready", tags=["System Telemetry"])
+async def readiness_probe():
+    db_ok = await check_db_connectivity()
+    models_status = get_models_status()
+    storage_info = object_storage.health_info()
+    ready = bool(db_ok and models_status["allModelsReady"] and storage_info["writable"])
+    payload = {
+        "ready": ready,
+        "status": "ONLINE" if ready else "DEGRADED",
+        "databaseConnected": db_ok,
+        "models": models_status,
+        "storage": storage_info,
+    }
+    return JSONResponse(status_code=200 if ready else 503, content=payload)

@@ -1,99 +1,42 @@
-import React, { useEffect, useState } from 'react';
-import { ActivityIndicator, StyleSheet, Text, View } from 'react-native';
+import React, { useEffect, useRef, useState } from 'react';
+import { ActivityIndicator, Alert, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import type { NativeStackScreenProps } from '@react-navigation/native-stack';
+import type { NativeStackNavigationProp, NativeStackScreenProps } from '@react-navigation/native-stack';
 import { Colors } from '../constants/colors';
 import { ScreeningService } from '../api/screeningService';
 import { LocationService } from '../services/locationService';
 import { OfflineStorage } from '../services/offlineStorage';
+import { OfflineSyncQueue } from '../services/offlineSyncQueue';
 import { PatientRecord } from '../types/assessment.types';
-import { TriageCategory, SinbadResponse } from '../types/sinbad.types';
-import { ScanStackParamList, ROUTES } from '../navigation/routes';
+import { SinbadResponse } from '../types/sinbad.types';
+import { RootStackParamList, ScanStackParamList, ROUTES } from '../navigation/routes';
+import { useApp } from '../context/AppContext';
 
 type Props = NativeStackScreenProps<ScanStackParamList, 'AnalysisLoading'>;
 
 export const AnalysisLoadingScreen = ({ route, navigation }: Props) => {
   const insets = useSafeAreaInsets();
+  const { profile } = useApp();
   const { imageUri, patientId, clinicalData } = route.params;
   const [step, setStep] = useState(1);
+  const [queueing, setQueueing] = useState(false);
+  const lastLocationRef = useRef<{ latitude: number | null; longitude: number | null }>({ latitude: null, longitude: null });
+  const [errorState, setErrorState] = useState<{ title: string; detail: string; isQualityIssue: boolean } | null>(null);
 
   useEffect(() => {
     executeAnalysis();
   }, []);
 
-  const localFallback = (): SinbadResponse => {
-    const score =
-      (clinicalData.site !== 'none' ? 1 : 0) +
-      (clinicalData.ischemia === 'reduced_or_absent' ? 1 : 0) +
-      (clinicalData.neuropathy === 'loss_of_sensation' ? 1 : 0) +
-      (clinicalData.bacterialInfection === 'present' ? 1 : 0) +
-      (clinicalData.area === 'greater_or_equal_1cm' ? 1 : 0) +
-      (clinicalData.depth === 'deep_ulcer_or_bone' ? 1 : 0);
-    const category: TriageCategory =
-      score >= 4 ? 'URGENT_ATTENTION' : score >= 2 ? 'ATTENTION_RECOMMENDED' : 'LOW_CONCERN';
-    const hasUlcer = clinicalData.area === 'greater_or_equal_1cm' || clinicalData.depth === 'deep_ulcer_or_bone';
-    const areaVal = hasUlcer ? (clinicalData.depth === 'deep_ulcer_or_bone' ? 2.4 : 1.2) : 0;
-    // Clinical fallback: ConvNeXt classifier confidence in "Normal/Healthy Skin" (~98.8%) if Area = 0
-    const confidence = hasUlcer ? (score >= 4 ? 96.2 : 93.8) : 98.8;
-
-    return {
-      assessmentId: `LOCAL-${Date.now()}`,
-      reportNumber: `H6-LOCAL-${Date.now()}`,
-      triageCategory: category,
-      riskLevel: score >= 4 ? 'High Risk' : score >= 2 ? 'Moderate Risk' : 'Low Risk',
-      severityTier: score >= 4 ? 'High Risk' : score >= 2 ? 'Moderate Risk' : 'Low Risk',
-      sinbadBreakdown: {
-        totalScore: score,
-        maxPossibleScore: 6,
-        category,
-        siteScore: clinicalData.site !== 'none' ? 1 : 0,
-        ischemiaScore: clinicalData.ischemia === 'reduced_or_absent' ? 1 : 0,
-        neuropathyScore: clinicalData.neuropathy === 'loss_of_sensation' ? 1 : 0,
-        infectionScore: clinicalData.bacterialInfection === 'present' ? 1 : 0,
-        areaScore: clinicalData.area === 'greater_or_equal_1cm' ? 1 : 0,
-        depthScore: clinicalData.depth === 'deep_ulcer_or_bone' ? 1 : 0,
-      },
-      aiDiagnostics: {
-        task1Classification: hasUlcer ? 'Abnormal (Ulcer)' : 'Normal (Healthy skin)',
-        convnextConfidence: confidence,
-        infectionRiskPercent: clinicalData.bacterialInfection === 'present' ? 75.0 : 12.0,
-        calculatedAreaCm2: areaVal,
-        arucoDetected: true,
-        pixelsPerCm: 118.0,
-        coveragePercentage: hasUlcer ? 4.2 : 0.0,
-        woundDetected: hasUlcer,
-        tissueBreakdown: {
-          granulation: hasUlcer ? 65.0 : 0,
-          slough: score >= 2 ? 25.0 : 0,
-          necrotic: score >= 4 ? 10.0 : 0,
-        },
-        maskImageBase64: '',
-      },
-      findings: [
-        hasUlcer
-          ? `Clinical signs observed with estimated ulcer area of ${areaVal} cm².`
-          : 'Normal plantar foot presentation with intact skin protective barrier.',
-        'Calibrated against standard 25mm ArUco fiducial marker.',
-      ],
-      recommendedActions: [
-        score >= 3
-          ? 'Urgent consultation recommended within 24 hours.'
-          : 'Maintain daily inspection and moisturization protocol.',
-      ],
-      requiresSpecialistEscalation: score >= 4,
-      generatedAt: new Date().toISOString(),
-    };
-  };
-
   const executeAnalysis = async () => {
+    setErrorState(null);
+    setStep(1);
     const location = await LocationService.getCurrentLocation();
+    lastLocationRef.current = location;
     setStep(2);
-    let result: SinbadResponse;
-    let syncStatus: 'synced' | 'pending_upload' = 'synced';
     try {
       console.log('⚡ [SCREENING] Submitting foot image to live AI backend...');
-      result = await ScreeningService.submit({
+      const result: SinbadResponse = await ScreeningService.submit({
         patientIdentifier: patientId,
         image: { uri: imageUri, type: 'image/jpeg', name: 'foot_scan.jpg' },
         clinicalData,
@@ -102,33 +45,37 @@ export const AnalysisLoadingScreen = ({ route, navigation }: Props) => {
       });
       console.log('✅ [SCREENING] Live ML pipeline result received:', result.reportNumber, result.aiDiagnostics?.task1Classification);
       setStep(3);
+
+      const record: PatientRecord = {
+        id: result.assessmentId,
+        reportNumber: result.reportNumber,
+        patientIdentifier: patientId,
+        timestamp: result.generatedAt,
+        imageUri,
+        clinicalData,
+        screeningResult: result,
+        triageStatus: result.triageCategory,
+        location,
+        syncStatus: 'synced',
+      };
+      await OfflineStorage.saveAssessment(record, profile?.email);
+      setTimeout(() => navigation.replace(ROUTES.RESULT_SUMMARY, { record, response: result }), 450);
     } catch (err: any) {
+      const httpStatus = err?.response?.status;
       const serverDetail =
         err?.response?.data?.detail ||
         (typeof err?.response?.data === 'string' ? err.response.data : null) ||
         err?.message ||
-        String(err);
-      console.warn('⚠️ [SCREENING WARNING] Live backend call failed, initiating offline fallback:', serverDetail);
-      if (__DEV__ && err?.response?.data) {
-        console.warn('⚠️ [SCREENING ERROR PAYLOAD]:', JSON.stringify(err.response.data));
-      }
-      result = localFallback();
-      syncStatus = 'pending_upload';
+        'Could not connect to the Heal6 clinical screening server.';
+      console.warn('⚠️ [SCREENING ERROR] Cloud analysis failed (fail-closed, no fake diagnosis):', serverDetail);
+
+      const isQualityIssue = httpStatus === 422 || httpStatus === 400;
+      setErrorState({
+        title: isQualityIssue ? 'Photo Could Not Be Screened' : 'Cloud Analysis Unavailable — Not Diagnosed',
+        detail: String(serverDetail),
+        isQualityIssue,
+      });
     }
-    const record: PatientRecord = {
-      id: result.assessmentId,
-      reportNumber: result.reportNumber,
-      patientIdentifier: patientId,
-      timestamp: result.generatedAt,
-      imageUri,
-      clinicalData,
-      screeningResult: result,
-      triageStatus: result.triageCategory,
-      location,
-      syncStatus,
-    };
-    await OfflineStorage.saveAssessment(record, patientId);
-    setTimeout(() => navigation.replace(ROUTES.RESULT_SUMMARY, { record, response: result }), 600);
   };
 
   const STEPS = [
@@ -140,8 +87,106 @@ export const AnalysisLoadingScreen = ({ route, navigation }: Props) => {
   const subtitles = [
     'Encoding image & capturing location metadata...',
     'Segmenting tissue & classifying wound markers...',
-    'Generating your secure clinical PDF report...',
+    'Generating your clinical screening PDF report...',
   ];
+
+  const handleQueueOffline = async () => {
+    if (queueing) return;
+    setQueueing(true);
+    try {
+      await OfflineSyncQueue.enqueueScan({
+        userEmail: profile?.email || null,
+        patientIdentifier: patientId,
+        imageUri,
+        clinicalData,
+        latitude: lastLocationRef.current.latitude,
+        longitude: lastLocationRef.current.longitude,
+      });
+      const rootNav = navigation.getParent()?.getParent<NativeStackNavigationProp<RootStackParamList>>();
+      Alert.alert(
+        'Saved to Offline Sync Queue',
+        'Your foot photo and clinical intake are safely queued on this device (no placeholder diagnosis was generated). They will upload automatically when your connection returns, or tap "Sync Now" on your Home screen.',
+        [
+          {
+            text: 'Go to Home',
+            onPress: () => {
+              if (rootNav) {
+                rootNav.navigate(ROUTES.MAIN_APP, { screen: ROUTES.HOME });
+              } else {
+                navigation.popToTop();
+              }
+            },
+          },
+        ]
+      );
+    } catch {
+      Alert.alert('Queue Failed', 'Could not store this scan in the offline queue. Please retry upload.');
+    } finally {
+      setQueueing(false);
+    }
+  };
+
+  if (errorState) {
+    return (
+      <View style={[styles.container, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
+        <View style={styles.content}>
+          <View style={[styles.brandBadge, { backgroundColor: errorState.isQualityIssue ? Colors.warning : Colors.danger }]}>
+            <Ionicons name={errorState.isQualityIssue ? 'camera-outline' : 'cloud-offline-outline'} size={30} color={Colors.white} />
+          </View>
+          <Text style={[styles.brandLabel, { color: errorState.isQualityIssue ? Colors.warning : Colors.danger }]}>
+            No Automated Result Generated
+          </Text>
+          <Text style={styles.title}>{errorState.title}</Text>
+          <Text style={styles.errorDetail}>{errorState.detail}</Text>
+
+          <View style={styles.safetyBox}>
+            <Ionicons name="shield-checkmark-outline" size={18} color="#92400E" style={{ marginTop: 1 }} />
+            <Text style={styles.safetyBoxText}>
+              For your safety, Heal6 never generates a placeholder &ldquo;Normal&rdquo; result when the photo is unclear or the server is unreachable. If you notice redness, swelling, warmth, drainage, or fever, seek medical evaluation right away.
+            </Text>
+          </View>
+
+          <View style={styles.errorActions}>
+            {!errorState.isQualityIssue && (
+              <>
+                <TouchableOpacity style={styles.retryBtn} onPress={executeAnalysis} activeOpacity={0.85}>
+                  <Ionicons name="refresh" size={18} color={Colors.white} />
+                  <Text style={styles.retryBtnText}>Retry Upload Now</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.queueBtn}
+                  onPress={handleQueueOffline}
+                  disabled={queueing}
+                  activeOpacity={0.85}
+                >
+                  <Ionicons name="cloud-upload-outline" size={18} color="#92400E" />
+                  <Text style={styles.queueBtnText}>
+                    {queueing ? 'Saving to Queue...' : 'Save & Auto-Sync When Online'}
+                  </Text>
+                </TouchableOpacity>
+              </>
+            )}
+            <TouchableOpacity
+              style={styles.backBtn}
+              onPress={() => {
+                if (errorState.isQualityIssue) {
+                  navigation.navigate(ROUTES.CAMERA_SCAN);
+                } else {
+                  navigation.goBack();
+                }
+              }}
+              activeOpacity={0.85}
+            >
+              <Ionicons name={errorState.isQualityIssue ? 'camera-outline' : 'arrow-back'} size={18} color={Colors.primaryTeal} />
+              <Text style={styles.backBtnText}>
+                {errorState.isQualityIssue ? 'Retake Photo' : 'Go Back'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </View>
+    );
+  }
 
   return (
     <View style={[styles.container, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
@@ -151,7 +196,7 @@ export const AnalysisLoadingScreen = ({ route, navigation }: Props) => {
         <View style={styles.brandBadge}>
           <Ionicons name="pulse" size={28} color={Colors.white} />
         </View>
-        <Text style={styles.brandLabel}>Heal6 AI Engine</Text>
+        <Text style={styles.brandLabel}>Heal6 Screening Engine</Text>
         <Text style={styles.title}>Analyzing Foot Scan</Text>
         <Text style={styles.subtitle}>{subtitles[Math.min(step - 1, 2)]}</Text>
 
@@ -202,7 +247,7 @@ export const AnalysisLoadingScreen = ({ route, navigation }: Props) => {
         </View>
 
         <Text style={styles.footNote}>
-          🔒 Encrypted · HIPAA-grade clinical pipeline
+          Clinical screening aid only — not a standalone medical diagnosis.
         </Text>
       </View>
     </View>
@@ -244,6 +289,75 @@ const styles = StyleSheet.create({
     maxWidth: 300,
     marginBottom: 28,
   },
+  errorDetail: {
+    color: Colors.textSecondary,
+    fontSize: 13,
+    lineHeight: 19,
+    textAlign: 'center',
+    marginTop: 10,
+    marginBottom: 18,
+    maxWidth: 320,
+  },
+  safetyBox: {
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+    backgroundColor: '#FFFBEB',
+    borderWidth: 1,
+    borderColor: '#FDE68A',
+    borderRadius: 14,
+    padding: 14,
+    marginBottom: 22,
+  },
+  safetyBoxText: {
+    flex: 1,
+    fontSize: 12,
+    lineHeight: 18,
+    color: '#78350F',
+    fontWeight: '600',
+  },
+  errorActions: {
+    width: '100%',
+    gap: 10,
+  },
+  retryBtn: {
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    backgroundColor: Colors.primaryTeal,
+    paddingVertical: 14,
+    borderRadius: 14,
+  },
+  retryBtnText: { color: Colors.white, fontSize: 14, fontWeight: '800' },
+  queueBtn: {
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    backgroundColor: '#FEF3C7',
+    borderWidth: 1.5,
+    borderColor: '#F59E0B',
+    paddingVertical: 13,
+    borderRadius: 14,
+  },
+  queueBtnText: { color: '#92400E', fontSize: 14, fontWeight: '800' },
+  backBtn: {
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    backgroundColor: Colors.white,
+    borderWidth: 1.5,
+    borderColor: Colors.primaryTeal,
+    paddingVertical: 13,
+    borderRadius: 14,
+  },
+  backBtnText: { color: Colors.primaryTeal, fontSize: 14, fontWeight: '800' },
   stepsCard: {
     width: '100%',
     backgroundColor: Colors.white,
@@ -302,6 +416,7 @@ const styles = StyleSheet.create({
     fontSize: 11,
     color: Colors.textMuted,
     fontWeight: '600',
+    textAlign: 'center',
   },
 });
 

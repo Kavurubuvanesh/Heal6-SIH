@@ -7,7 +7,7 @@ class FHIRCoding(BaseModel):
     display: Optional[str] = None
 
 class FHIRCodeableConcept(BaseModel):
-    coding: List[FHIRCoding]
+    coding: Optional[List[FHIRCoding]] = None
     text: Optional[str] = None
 
 class FHIRQuantity(BaseModel):

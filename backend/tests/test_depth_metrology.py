@@ -43,13 +43,13 @@ def test_depth_metrology_superficial_wound():
 
     # Cross section
     cs = result["cross_section_profile"]
-    assert len(cs) == 50
-    assert cs[25]["depth_mm"] >= cs[0]["depth_mm"] # Crater center is deeper than edge
+    assert len(cs) == 44
+    assert cs[22]["depth_mm"] >= cs[0]["depth_mm"] # Crater center is deeper than edge
 
     # 3D Mesh
     mesh = result["mesh_3d"]
-    assert mesh["grid_size"] == 32
-    assert len(mesh["vertices"]) == 32 * 32 * 3
+    assert mesh["grid_size"] == 44
+    assert len(mesh["vertices"]) == 44 * 44 * 3
     assert len(mesh["faces"]) > 0
 
 def test_depth_metrology_deep_subcutaneous_ulcer():

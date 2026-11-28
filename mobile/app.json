@@ -6,7 +6,9 @@
     "orientation": "portrait",
     "scheme": "heal6",
     "userInterfaceStyle": "light",
+    "icon": "./assets/icon.png",
     "splash": {
+      "image": "./assets/splash-icon.png",
       "resizeMode": "contain",
       "backgroundColor": "#F5FBFD"
     },
@@ -16,18 +18,29 @@
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.heal6.app",
+      "buildNumber": "1",
       "infoPlist": {
+        "ITSAppUsesNonExemptEncryption": false,
         "NSCameraUsageDescription": "Heal6 needs camera access to capture foot screening photographs.",
         "NSLocationWhenInUseUsageDescription": "Heal6 uses location only when available to associate a screening with its capture context."
       }
     },
     "android": {
       "package": "com.heal6.app",
+      "versionCode": 1,
+      "allowBackup": false,
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#F5FBFD"
+      },
       "permissions": [
         "CAMERA",
         "ACCESS_FINE_LOCATION",
         "ACCESS_COARSE_LOCATION"
       ]
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
     },
     "plugins": [
       [
@@ -39,9 +52,11 @@
       [
         "expo-location",
         {
-          "locationAlwaysAndWhenInUsePermission": "Heal6 uses location only when available to associate a screening with its capture context."
+          "locationWhenInUsePermission": "Heal6 uses location only when available to associate a screening with its capture context."
         }
       ],
+      "expo-secure-store",
+      "@react-native-community/datetimepicker",
       "expo-status-bar",
       "expo-web-browser"
     ]

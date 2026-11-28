@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Alert, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import React, { useState, useEffect, useCallback } from 'react';
+import { Alert, KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Colors } from '../constants/colors';
@@ -7,35 +7,94 @@ import { apiClient } from '../api/client';
 import { useApp } from '../context/AppContext';
 import { getDictionary } from '../constants/i18n';
 import { AppStorage } from '../services/appStorage';
+import { OfflineStorage } from '../services/offlineStorage';
+import { OfflineSyncQueue } from '../services/offlineSyncQueue';
 import { IsoDatePickerField } from '../components/common/IsoDatePickerField';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../navigation/routes';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'Appointment'>;
 
-export const AppointmentScreen = ({ navigation }: Props) => {
+export const AppointmentScreen = ({ route, navigation }: Props) => {
   const insets = useSafeAreaInsets();
-  const { language } = useApp();
+  const { language, profile } = useApp();
   const t = getDictionary(language);
-
-  const [reason, setReason] = useState('Screening follow-up');
-  const [date, setDate] = useState('');
-  const [notes, setNotes] = useState('');
-  const [busy, setBusy] = useState(false);
+  const isPriorityFlow = Boolean(route.params?.isPriority);
+  const passedPatientId = route.params?.patientIdentifier || '';
 
   const getPresetDate = (daysFromNow: number) => {
     const d = new Date();
     d.setDate(d.getDate() + daysFromNow);
-    return d.toISOString().split('T')[0];
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    return `${yyyy}-${mm}-${dd}`;
+  };
+
+  const [reason, setReason] = useState(isPriorityFlow ? 'Priority Consultation' : 'Screening follow-up');
+  const [date, setDate] = useState(isPriorityFlow ? getPresetDate(0) : '');
+  const [notes, setNotes] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [myAppointments, setMyAppointments] = useState<Array<{
+    id: number;
+    reason: string;
+    preferredDate: string;
+    preferredTime?: string;
+    status: string;
+  }>>([]);
+  const [cancellingId, setCancellingId] = useState<number | null>(null);
+
+  const loadAppointments = useCallback(async () => {
+    try {
+      const { data } = await apiClient.get('/api/v1/appointments');
+      if (Array.isArray(data)) {
+        setMyAppointments(data);
+      }
+    } catch {
+      // ignore offline
+    }
+  }, []);
+
+  useEffect(() => {
+    loadAppointments();
+  }, [loadAppointments]);
+
+  const handleCancelBooking = (aptId: number) => {
+    Alert.alert(
+      'Cancel Appointment Request',
+      'Are you sure you want to cancel this clinic appointment request?',
+      [
+        { text: 'Keep', style: 'cancel' },
+        {
+          text: 'Cancel Request',
+          style: 'destructive',
+          onPress: async () => {
+            setCancellingId(aptId);
+            try {
+              await apiClient.delete(`/api/v1/appointments/${aptId}`);
+              setMyAppointments((prev) =>
+                prev.map((a) => (a.id === aptId ? { ...a, status: 'CANCELLED' } : a))
+              );
+            } catch {
+              Alert.alert('Cancel Failed', 'Could not reach the clinic server. Please try again.');
+            } finally {
+              setCancellingId(null);
+            }
+          },
+        },
+      ]
+    );
   };
 
   const presetDates = [
+    ...(isPriorityFlow ? [{ label: 'Today (Urgent)', value: getPresetDate(0) }] : []),
     { label: t.presetTomorrow || 'Tomorrow', value: getPresetDate(1) },
     { label: t.presetIn3Days || 'In 3 Days', value: getPresetDate(3) },
     { label: t.presetNextWeek || 'Next Week', value: getPresetDate(7) },
   ];
 
   const reasons = [
+    { key: 'Priority Consultation', label: 'Priority Consultation' },
     { key: 'Screening follow-up', label: t.reasonFollowUp || 'Screening follow-up' },
     { key: 'New concern / Ulcer', label: t.reasonNewConcern || 'New concern / Ulcer' },
     { key: 'Routine foot care', label: t.reasonRoutineCare || 'Routine foot care' },
@@ -46,6 +105,16 @@ export const AppointmentScreen = ({ navigation }: Props) => {
       return Alert.alert('Missing Date', 'Please choose or enter a preferred date (YYYY-MM-DD).');
     }
     setBusy(true);
+    let resolvedPatientId = passedPatientId;
+    if (!resolvedPatientId) {
+      try {
+        const local = await OfflineStorage.getAllAssessments(profile?.email || null);
+        resolvedPatientId = local[0]?.patientIdentifier || '';
+      } catch {
+        // backend also auto-resolves patient_identifier from user_id
+      }
+    }
+
     const appointmentData = {
       reason,
       date,
@@ -57,16 +126,35 @@ export const AppointmentScreen = ({ navigation }: Props) => {
         reason,
         preferred_date: date,
         notes,
+        patient_identifier: resolvedPatientId || undefined,
+        patient_name: profile?.name || undefined,
       });
       await AppStorage.setLastAppointment(appointmentData);
-      Alert.alert(t.requestSaved || 'Request Saved', t.appointmentBookedAlert || 'Your appointment request has been scheduled in the clinic triage queue.', [
-        { text: t.done || 'Done', onPress: () => navigation.goBack() },
-      ]);
-    } catch {
+      Alert.alert(
+        isPriorityFlow || reason === 'Priority Consultation' ? 'Priority Request Sent Live' : (t.requestSaved || 'Request Saved'),
+        isPriorityFlow || reason === 'Priority Consultation'
+          ? 'Your priority consultation request has been dispatched live to your attending physician in the clinic portal.'
+          : (t.appointmentBookedAlert || 'Your appointment request has been scheduled in the clinic triage queue.'),
+        [{ text: t.done || 'Done', onPress: () => navigation.goBack() }]
+      );
+    } catch (err: any) {
+      const status = err?.response?.status;
+      if (status && status >= 400 && status < 500 && status !== 408 && status !== 429) {
+        Alert.alert('Request Rejected', err?.response?.data?.detail || 'Please review your appointment details and try again.');
+        return;
+      }
+      await OfflineSyncQueue.enqueueAppointment({
+        userEmail: profile?.email || null,
+        patientIdentifier: resolvedPatientId || undefined,
+        patientName: profile?.name || undefined,
+        reason,
+        preferredDate: date,
+        notes,
+      });
       await AppStorage.setLastAppointment(appointmentData);
       Alert.alert(
-        'Saved Locally',
-        'Your appointment request was queued locally and saved to your device. Please contact your clinic for urgent queries.',
+        'Queued for Auto-Sync',
+        'Could not reach the clinic server right now. Your appointment request is queued on your phone and will transmit automatically when connection returns (or tap "Sync Now" on Home). If urgent, contact your clinic directly.',
         [{ text: t.done || 'Done', onPress: () => navigation.goBack() }]
       );
     } finally {
@@ -75,6 +163,7 @@ export const AppointmentScreen = ({ navigation }: Props) => {
   };
 
   return (
+    <KeyboardAvoidingView style={styles.container} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
     <ScrollView
       style={styles.container}
       contentContainerStyle={[
@@ -160,10 +249,50 @@ export const AppointmentScreen = ({ navigation }: Props) => {
 
       <TouchableOpacity style={styles.button} disabled={busy} onPress={submit} activeOpacity={0.85}>
         <Text style={styles.buttonText}>
-          {busy ? (t.savingAppointment || 'Saving...') : (t.confirmAppointmentBtn || 'Confirm Appointment Request')}
+          {busy ? (t.savingAppointment || 'Saving...') : (t.confirmAppointmentBtn || 'Submit Appointment Request')}
         </Text>
       </TouchableOpacity>
+
+      {myAppointments.length > 0 && (
+        <View style={styles.myApptsSection}>
+          <Text style={styles.label}>Your Recent Clinic Requests</Text>
+          {myAppointments.slice(0, 6).map((apt) => {
+            const st = String(apt.status || 'REQUESTED').toUpperCase();
+            const badgeBg =
+              st === 'CONFIRMED' ? '#DCFCE7' : st === 'COMPLETED' ? '#CCFBF1' : st === 'CANCELLED' ? '#FEE2E2' : '#FEF3C7';
+            const badgeFg =
+              st === 'CONFIRMED' ? '#15803D' : st === 'COMPLETED' ? '#0F766E' : st === 'CANCELLED' ? '#B91C1C' : '#B45309';
+            return (
+              <View key={apt.id} style={styles.apptCard}>
+                <View style={styles.apptCardTop}>
+                  <View style={{ flex: 1, paddingRight: 8 }}>
+                    <Text style={styles.apptReason}>{apt.reason}</Text>
+                    <Text style={styles.apptDate}>
+                      {apt.preferredDate}{apt.preferredTime ? ` · ${apt.preferredTime}` : ''}
+                    </Text>
+                  </View>
+                  <View style={[styles.statusBadge, { backgroundColor: badgeBg }]}>
+                    <Text style={[styles.statusBadgeText, { color: badgeFg }]}>{st}</Text>
+                  </View>
+                </View>
+                {st !== 'CANCELLED' && st !== 'COMPLETED' && (
+                  <TouchableOpacity
+                    style={styles.cancelApptBtn}
+                    disabled={cancellingId === apt.id}
+                    onPress={() => handleCancelBooking(apt.id)}
+                  >
+                    <Text style={styles.cancelApptText}>
+                      {cancellingId === apt.id ? 'Cancelling...' : 'Cancel Request'}
+                    </Text>
+                  </TouchableOpacity>
+                )}
+              </View>
+            );
+          })}
+        </View>
+      )}
     </ScrollView>
+    </KeyboardAvoidingView>
   );
 };
 
@@ -222,6 +351,30 @@ const styles = StyleSheet.create({
     elevation: 3,
   },
   buttonText: { color: Colors.white, fontWeight: '900', fontSize: 15 },
+  myApptsSection: { marginTop: 22 },
+  apptCard: {
+    backgroundColor: Colors.white,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: Colors.border,
+    padding: 12,
+    marginBottom: 10,
+  },
+  apptCardTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  apptReason: { fontSize: 13.5, fontWeight: '800', color: Colors.textPrimary },
+  apptDate: { fontSize: 12, fontWeight: '600', color: Colors.textSecondary, marginTop: 3 },
+  statusBadge: { paddingHorizontal: 8, paddingVertical: 4, borderRadius: 8 },
+  statusBadgeText: { fontSize: 10, fontWeight: '900' },
+  cancelApptBtn: {
+    marginTop: 10,
+    paddingVertical: 7,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#FECACA',
+    backgroundColor: '#FEF2F2',
+    alignItems: 'center',
+  },
+  cancelApptText: { fontSize: 12, fontWeight: '800', color: '#B91C1C' },
 });
 
 export default AppointmentScreen;

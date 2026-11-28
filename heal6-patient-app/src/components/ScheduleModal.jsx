@@ -1,86 +1,101 @@
 import React, { useState } from 'react'
-import { Siren, X, User, FirstAid, Clock, VideoCamera, CalendarCheck, Check, CaretRight, ShieldCheck } from '@phosphor-icons/react'
+import { CalendarCheck, X, User, FirstAid, Clock, Check, Warning, Stethoscope } from '@phosphor-icons/react'
+import { bookPatientAppointment } from '../services/api'
 
 export default function ScheduleModal({ isOpen, onClose, onConfirm, data }) {
-  const [selectedSlot, setSelectedSlot] = useState('telehealth')
-  const [selectedTime, setSelectedTime] = useState('8:15 PM')
+  const [selectedSlot, setSelectedSlot] = useState('urgent_clinic')
+  const [preferredDate, setPreferredDate] = useState(() => new Date().toISOString().slice(0, 10))
+  const [preferredTime, setPreferredTime] = useState('10:00 AM')
   const [isBooking, setIsBooking] = useState(false)
+  const [bookingError, setBookingError] = useState('')
 
   if (!isOpen) return null
 
   const availableSlots = [
     {
-      id: 'telehealth',
-      title: 'Urgent Video Consultation',
-      provider: 'Dr. S. Sharma (Lead Podiatrist)',
-      department: 'Diabetic Foot & Limb Salvage Unit',
-      timeText: 'Available Today, 8:15 PM',
-      type: 'Virtual HD Telehealth',
-      icon: VideoCamera,
-      badgeColor: 'bg-green-100 text-green-700 border-green-200',
-      fastTrack: true
-    },
-    {
-      id: 'debridement',
-      title: 'Emergency Sharp Debridement',
-      provider: 'Operating Theater 2 - Surgical Team',
-      department: 'Ambulatory Wound Surgical Center',
-      timeText: 'Today, 9:30 PM (Pre-Op Fasting Required)',
-      type: 'In-Person Surgical',
-      icon: FirstAid,
-      badgeColor: 'bg-amber-100 text-amber-700 border-amber-200',
-      fastTrack: data?.ulcerationRisk > 60
+      id: 'urgent_clinic',
+      title: 'Urgent Podiatry Clinic Evaluation',
+      department: 'Diabetic Foot & Wound Care Clinic',
+      description: 'In-person physician assessment, wound exam, and vascular pulse check.',
+      type: 'In-Person Clinic Visit',
+      icon: Stethoscope,
+      badgeColor: 'bg-rose-50 text-rose-700 border-rose-200',
+      fastTrack: Number(data?.ulcerationRisk || 0) >= 60
     },
     {
       id: 'offloading',
-      title: 'Total Contact Casting (TCC) & Offloading',
-      provider: 'Dr. M. Patel (Biomechanics Specialist)',
-      department: 'Orthotic & Pressure Relief Center',
-      timeText: 'Tomorrow, 9:00 AM',
-      type: 'In-Person Specialist',
+      title: 'Wound Care & Offloading Consultation',
+      department: 'Podiatry & Orthotics Unit',
+      description: 'Dressing plan review and pressure-offloading footwear evaluation.',
+      type: 'In-Person Specialist Visit',
+      icon: FirstAid,
+      badgeColor: 'bg-amber-50 text-amber-700 border-amber-200',
+      fastTrack: false
+    },
+    {
+      id: 'routine_followup',
+      title: 'Routine Diabetic Foot Follow-Up',
+      department: 'Preventive Foot Care Clinic',
+      description: 'Standard preventive screening review and neuropathy follow-up.',
+      type: 'Outpatient Clinic Visit',
       icon: User,
-      badgeColor: 'bg-blue-100 text-blue-700 border-blue-200',
+      badgeColor: 'bg-teal-50 text-teal-700 border-teal-200',
       fastTrack: false
     }
   ]
 
-  const handleBookingSubmit = () => {
+  const handleBookingSubmit = async () => {
     setIsBooking(true)
+    setBookingError('')
     const slotDetails = availableSlots.find(s => s.id === selectedSlot) || availableSlots[0]
 
-    setTimeout(() => {
-      setIsBooking(false)
+    try {
+      const saved = await bookPatientAppointment({
+        patientIdentifier: data?.id || '',
+        patientName: data?.name || 'Patient',
+        reason: `${slotDetails.title} (${slotDetails.department})`,
+        preferredDate,
+        preferredTime,
+        notes: `Requested from Patient Portal — Triage: ${data?.triageLabel || 'Assessed'}`
+      })
       if (onConfirm) {
         onConfirm({
-          id: `APPT-${Math.floor(1000 + Math.random() * 9000)}`,
+          rawId: saved?.id || saved?.appointmentId || null,
+          id: saved?.id ? `APPT-${saved.id}` : `APPT-${Date.now().toString().slice(-4)}`,
           title: slotDetails.title,
-          provider: slotDetails.provider,
-          timeText: selectedTime ? `Today, ${selectedTime}` : slotDetails.timeText,
+          provider: slotDetails.department,
+          preferredDate,
+          preferredTime,
+          timeText: `${preferredDate} at ${preferredTime}`,
           type: slotDetails.type,
-          status: 'CONFIRMED'
+          status: saved?.status || 'REQUESTED'
         })
       }
-    }, 600)
+    } catch (err) {
+      setBookingError(err?.message || 'Could not submit appointment request to the clinic server. Please try again.')
+    } finally {
+      setIsBooking(false)
+    }
   }
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 no-print animate-fade-in">
-      <div className="bg-white rounded-3xl shadow-2xl w-full max-w-lg overflow-hidden border border-heal6-coral/30 max-h-[90vh] flex flex-col">
+      <div className="bg-white rounded-3xl shadow-2xl w-full max-w-lg overflow-hidden border border-teal-500/20 max-h-[90vh] flex flex-col">
 
         {/* Modal Header */}
-        <div className="bg-gradient-to-r from-[#f43f5e] to-red-600 px-6 py-4 flex items-center justify-between text-white shrink-0">
+        <div className="bg-[#0F594E] px-6 py-4 flex items-center justify-between text-white shrink-0">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-full bg-white/20 flex items-center justify-center">
-              <Siren weight="bold" className="text-xl" />
+            <div className="w-8 h-8 rounded-full bg-white/15 flex items-center justify-center">
+              <CalendarCheck weight="bold" className="text-xl" />
             </div>
             <div>
-              <h3 className="font-extrabold text-base tracking-tight">Fast-Track Emergency Scheduling</h3>
-              <p className="text-xs text-rose-100">Directly connected to Hospital Triage Gateway</p>
+              <h3 className="font-extrabold text-base tracking-tight">Request Clinic Consultation</h3>
+              <p className="text-xs text-teal-100">Submits a real visit request to the Heal6 Doctor Portal</p>
             </div>
           </div>
           <button
             onClick={onClose}
-            className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center transition-colors text-white font-bold"
+            className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center transition-colors text-white font-bold cursor-pointer"
           >
             <X weight="bold" className="text-lg" />
           </button>
@@ -88,16 +103,16 @@ export default function ScheduleModal({ isOpen, onClose, onConfirm, data }) {
 
         {/* Modal Body */}
         <div className="p-6 overflow-y-auto space-y-5">
-          <div className="bg-rose-50 border border-rose-200/80 rounded-2xl p-3.5 flex items-start gap-3">
-            <ShieldCheck weight="fill" className="text-[#f43f5e] text-xl shrink-0 mt-0.5" />
+          <div className="bg-rose-50 border border-rose-200 rounded-2xl p-3.5 flex items-start gap-3">
+            <Warning weight="fill" className="text-rose-600 text-xl shrink-0 mt-0.5" />
             <p className="text-xs text-rose-900 leading-relaxed">
-              Based on your calculated <strong>{data?.triageLabel || "URGENT"}</strong> status and <strong>{Number(data?.ulcerationRisk || 78).toFixed(1)}%</strong> infection risk, hospital triage has reserved priority intervention slots.
+              <strong>Emergency Notice:</strong> If you have fever, chills, rapidly spreading redness, or severe pain, do not wait for an appointment — go to the nearest Emergency Department immediately.
             </p>
           </div>
 
           <div>
             <label className="text-xs font-extrabold text-slate-700 uppercase tracking-wider block mb-2.5">
-              Select Care Intervention Slot:
+              1. Select Consultation Type:
             </label>
 
             <div className="space-y-2.5">
@@ -109,43 +124,35 @@ export default function ScheduleModal({ isOpen, onClose, onConfirm, data }) {
                   <div
                     key={slot.id}
                     onClick={() => setSelectedSlot(slot.id)}
-                    className={`p-4 rounded-2xl border-2 transition-all cursor-pointer flex items-start justify-between gap-3 shadow-2xs ${
-                      isSelected
+                    className={`p-4 rounded-2xl border-2 transition-all cursor-pointer flex items-start justify-between gap-3 shadow-2xs ${isSelected
                         ? 'border-[#0d9488] bg-teal-50/70 shadow-sm'
                         : 'border-slate-200 bg-white hover:border-slate-300'
-                    }`}
+                      }`}
                   >
                     <div className="flex items-start gap-3.5">
-                      <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
-                        isSelected ? 'bg-[#0d9488] text-white' : 'bg-slate-100 text-slate-600'
-                      }`}>
+                      <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${isSelected ? 'bg-[#0d9488] text-white' : 'bg-slate-100 text-slate-600'
+                        }`}>
                         <Icon weight="fill" className="text-xl" />
                       </div>
 
                       <div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
                           <h4 className="font-extrabold text-slate-900 text-sm">{slot.title}</h4>
                           {slot.fastTrack && (
-                            <span className="text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-[#f43f5e] text-white">
+                            <span className="text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-rose-600 text-white">
                               Priority
                             </span>
                           )}
                         </div>
-                        <p className="text-xs text-slate-600 mt-0.5 font-medium">{slot.provider}</p>
-                        <span className="text-[11px] text-slate-400 font-mono block mt-0.5">{slot.department}</span>
-
-                        <div className="mt-2 flex items-center gap-2">
-                          <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10.5px] font-bold border ${slot.badgeColor}`}>
-                            <Clock weight="bold" className="text-xs" />
-                            {slot.timeText}
-                          </span>
-                        </div>
+                        <p className="text-xs text-slate-600 mt-0.5">{slot.description}</p>
+                        <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold border mt-2 ${slot.badgeColor}`}>
+                          {slot.type}
+                        </span>
                       </div>
                     </div>
 
-                    <div className={`w-5 h-5 rounded-full border-2 flex items-center justify-center shrink-0 mt-1 transition-colors ${
-                      isSelected ? 'border-[#0d9488] bg-[#0d9488] text-white' : 'border-slate-300'
-                    }`}>
+                    <div className={`w-5 h-5 rounded-full border-2 flex items-center justify-center shrink-0 mt-1 transition-colors ${isSelected ? 'border-[#0d9488] bg-[#0d9488] text-white' : 'border-slate-300'
+                      }`}>
                       {isSelected && <Check weight="bold" className="text-xs" />}
                     </div>
                   </div>
@@ -153,6 +160,47 @@ export default function ScheduleModal({ isOpen, onClose, onConfirm, data }) {
               })}
             </div>
           </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="text-[11px] font-extrabold text-slate-600 uppercase tracking-wider block mb-1.5">
+                2. Preferred Date
+              </label>
+              <input
+                type="date"
+                value={preferredDate}
+                onChange={(e) => setPreferredDate(e.target.value)}
+                className="w-full px-3 py-2.5 rounded-xl border border-slate-300 text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-teal-500"
+              />
+            </div>
+            <div>
+              <label className="text-[11px] font-extrabold text-slate-600 uppercase tracking-wider block mb-1.5">
+                3. Preferred Time
+              </label>
+              <select
+                value={preferredTime}
+                onChange={(e) => setPreferredTime(e.target.value)}
+                className="w-full px-3 py-2.5 rounded-xl border border-slate-300 text-xs font-bold text-slate-800 bg-white focus:outline-none focus:ring-2 focus:ring-teal-500"
+              >
+                <option>09:00 AM</option>
+                <option>10:00 AM</option>
+                <option>11:30 AM</option>
+                <option>02:00 PM</option>
+                <option>04:00 PM</option>
+              </select>
+            </div>
+          </div>
+
+          <p className="text-[11px] text-slate-500 flex items-center gap-1.5">
+            <Clock weight="bold" className="text-teal-600 shrink-0" />
+            Clinic staff will review your requested time and confirm final scheduling.
+          </p>
+
+          {bookingError && (
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
+              {bookingError}
+            </div>
+          )}
         </div>
 
         {/* Modal Footer Buttons */}
@@ -161,19 +209,19 @@ export default function ScheduleModal({ isOpen, onClose, onConfirm, data }) {
             onClick={onClose}
             className="flex-1 py-3 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold rounded-xl text-xs transition-colors cursor-pointer"
           >
-            Dismiss
+            Cancel
           </button>
           <button
             onClick={handleBookingSubmit}
             disabled={isBooking}
-            className="flex-1 py-3 bg-[#0d9488] hover:bg-[#0f766e] text-white font-bold rounded-xl text-xs shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer"
+            className="flex-1 py-3 bg-[#0d9488] hover:bg-[#0f766e] text-white font-bold rounded-xl text-xs shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
           >
             {isBooking ? (
-              <span className="animate-pulse">Confirming with Hospital...</span>
+              <span className="animate-pulse">Submitting Request...</span>
             ) : (
               <>
                 <CalendarCheck weight="bold" className="text-base" />
-                <span>Confirm Fast-Track Booking</span>
+                <span>Submit Appointment Request</span>
               </>
             )}
           </button>

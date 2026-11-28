@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { View, Text, StyleSheet, ScrollView, TextInput, TouchableOpacity, Alert } from 'react-native';
+import { View, Text, StyleSheet, ScrollView, TextInput, TouchableOpacity, Alert, KeyboardAvoidingView, Platform } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
@@ -22,14 +22,18 @@ export const ClinicalIntakeScreen = ({ route, navigation }: Props) => {
     .filter(([_, v]) => Boolean(v))
     .map(([k]) => k.charAt(0).toUpperCase() + k.slice(1));
 
-  const [patientId, setPatientId] = useState(profile?.name ? `PT-${profile.name.replace(/\s+/g, '').toUpperCase().slice(0, 6)}` : '');
+  // Collision-free per-account patient identifier (never PT-<first6chars> of name!)
+  const defaultPatientId = profile?.id
+    ? `PT-U${String(profile.id).padStart(5, '0')}`
+    : `PT-${Math.random().toString(36).slice(2, 10).toUpperCase()}`;
+  const [patientId, setPatientId] = useState(defaultPatientId);
 
   const hasInfection = Boolean(symptomFlags?.redness || symptomFlags?.warmth || symptomFlags?.swelling);
   const hasNeuropathy = Boolean(symptomFlags?.numbness || symptomFlags?.tingling);
   const hasUlcer = Boolean(symptomFlags?.ulcer);
 
   const [clinicalData, setClinicalData] = useState<SinbadClinicalData>(() => ({
-    site: 'forefoot',
+    site: hasUlcer ? 'forefoot' : 'none',
     ischemia: 'normal_pulse',
     neuropathy: hasNeuropathy ? 'loss_of_sensation' : 'protective_sensation_intact',
     bacterialInfection: hasInfection ? 'present' : 'none',
@@ -74,8 +78,9 @@ export const ClinicalIntakeScreen = ({ route, navigation }: Props) => {
   );
 
   return (
-    <View style={styles.container}>
+    <KeyboardAvoidingView style={styles.container} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
       <ScrollView
+        keyboardShouldPersistTaps="handled"
         contentContainerStyle={[
           styles.content,
           {
@@ -91,8 +96,8 @@ export const ClinicalIntakeScreen = ({ route, navigation }: Props) => {
           </View>
           <View style={styles.progressLabels}>
             <Text style={styles.progressStepDone}>{t.stepPhoto || '✓ Photo'}</Text>
-            <Text style={styles.progressStepActive}>{t.stepSinbad || 'Clinical SINBAD'}</Text>
-            <Text style={styles.progressStepNext}>{t.stepAnalysis || 'Analysis'}</Text>
+            <Text style={styles.progressStepActive}>{t.stepSinbad || 'Quick Foot Check'}</Text>
+            <Text style={styles.progressStepNext}>{t.stepAnalysis || 'Results'}</Text>
           </View>
         </View>
 
@@ -100,83 +105,93 @@ export const ClinicalIntakeScreen = ({ route, navigation }: Props) => {
           <View style={styles.calibrationCard}>
             <View style={styles.calibrationHeader}>
               <Ionicons name="sparkles" size={16} color={Colors.primaryTeal} />
-              <Text style={styles.calibrationTitle}>{t.calibratedFromSymptoms || 'Calibrated from Home Symptoms'}</Text>
+              <Text style={styles.calibrationTitle}>{t.calibratedFromSymptoms || 'Pre-filled from Your Symptoms'}</Text>
             </View>
             <Text style={styles.calibrationSubtitle}>
-              {t.calibratedSubtitle || 'Default SINBAD indicators adjusted based on: '}{activeSymptomNames.join(', ')}
+              {t.calibratedSubtitle || 'Answers pre-selected based on: '}{activeSymptomNames.join(', ')}
             </Text>
           </View>
         )}
 
         <View style={styles.inputGroup}>
-          <Text style={styles.label}>{t.patientIdentifierLabel || 'Patient Identifier / MRN *'}</Text>
-          <TextInput style={styles.textInput} placeholder="e.g., PT-88231" value={patientId} onChangeText={setPatientId} />
+          <Text style={styles.label}>{t.patientIdentifierLabel || 'Your Clinic Reference ID (Auto-filled)'}</Text>
+          <TextInput style={styles.textInput} placeholder="e.g., PT-U00005" value={patientId} onChangeText={setPatientId} />
         </View>
 
         {renderSelectGroup(
-          t.siteGroup || '1. Site of Ulcer/Lesion',
+          t.siteGroup || '1. Where on your foot is the sore or spot?',
           clinicalData.site,
           [
-            { label: t.siteForefoot || 'Forefoot', value: 'forefoot' },
-            { label: t.siteMidfoot || 'Midfoot/Hindfoot', value: 'midfoot' },
-            { label: t.siteNone || 'None Visible', value: 'none' },
+            { label: t.siteForefoot || 'Toes or Ball of Foot', value: 'forefoot' },
+            { label: t.siteMidfoot || 'Arch or Heel', value: 'midfoot' },
+            { label: t.siteNone || 'No Sore Visible', value: 'none' },
           ],
           (site) => setClinicalData((prev: SinbadClinicalData) => ({ ...prev, site }))
         )}
 
         {renderSelectGroup(
-          t.ischemiaGroup || '2. Ischemia (Pedal Pulses)',
+          t.ischemiaGroup || '2. Foot Circulation (Blood Flow)',
           clinicalData.ischemia,
           [
-            { label: t.ischemiaNormal || 'Normal Pulses', value: 'normal_pulse' },
-            { label: t.ischemiaReduced || 'Reduced / Absent Pulse', value: 'reduced_or_absent' },
+            { label: t.ischemiaNormal || 'Feet Feel Warm / Normal', value: 'normal_pulse' },
+            { label: t.ischemiaReduced || 'Cold Foot / Poor Circulation', value: 'reduced_or_absent' },
           ],
           (ischemia) => setClinicalData((prev: SinbadClinicalData) => ({ ...prev, ischemia }))
         )}
 
         {renderSelectGroup(
-          t.neuropathyGroup || '3. Neuropathy (Monofilament Test)',
+          t.neuropathyGroup || '3. Foot Feeling / Sensation',
           clinicalData.neuropathy,
           [
-            { label: t.neuropathyIntact || 'Sensation Intact', value: 'protective_sensation_intact' },
-            { label: t.neuropathyLoss || 'Loss of Sensation', value: 'loss_of_sensation' },
+            { label: t.neuropathyIntact || 'Normal Feeling', value: 'protective_sensation_intact' },
+            { label: t.neuropathyLoss || 'Numbness or Tingling', value: 'loss_of_sensation' },
           ],
-          (neuropathy) => setClinicalData((prev: SinbadClinicalData) => ({ ...prev, neuropathy }))
+          (neuropathy) =>
+            setClinicalData((prev: SinbadClinicalData) => ({
+              ...prev,
+              neuropathy,
+              has_neuropathy: neuropathy === 'loss_of_sensation',
+            }))
         )}
 
         {renderSelectGroup(
-          t.infectionGroup || '4. Bacterial Infection',
+          t.infectionGroup || '4. Signs of Infection (Redness, Swelling, Warmth, Pus)',
           clinicalData.bacterialInfection,
           [
-            { label: t.infectionNone || 'None', value: 'none' },
-            { label: t.infectionPresent || 'Present / Signs of Infection', value: 'present' },
+            { label: t.infectionNone || 'None Noticed', value: 'none' },
+            { label: t.infectionPresent || 'Yes — Red, Swollen, or Draining', value: 'present' },
           ],
-          (bacterialInfection) => setClinicalData((prev: SinbadClinicalData) => ({ ...prev, bacterialInfection }))
+          (bacterialInfection) =>
+            setClinicalData((prev: SinbadClinicalData) => ({
+              ...prev,
+              bacterialInfection,
+              has_infection: bacterialInfection === 'present',
+            }))
         )}
 
         {renderSelectGroup(
-          t.areaGroup || '5. Area of Lesion',
+          t.areaGroup || '5. Approximate Size of the Spot',
           clinicalData.area,
           [
-            { label: t.areaLess || '< 1 cm²', value: 'less_than_1cm' },
-            { label: t.areaGreater || '≥ 1 cm²', value: 'greater_or_equal_1cm' },
+            { label: t.areaLess || 'Small (smaller than a fingernail)', value: 'less_than_1cm' },
+            { label: t.areaGreater || 'Larger (fingernail size or bigger)', value: 'greater_or_equal_1cm' },
           ],
           (area) => setClinicalData((prev: SinbadClinicalData) => ({ ...prev, area }))
         )}
 
         {renderSelectGroup(
-          t.depthGroup || '6. Depth',
+          t.depthGroup || '6. How Deep Does It Look?',
           clinicalData.depth,
           [
-            { label: t.depthSuperficial || 'Superficial (Skin/Subcutaneous)', value: 'superficial' },
-            { label: t.depthDeep || 'Deep (Tendon/Bone)', value: 'deep_ulcer_or_bone' },
+            { label: t.depthSuperficial || 'Surface Skin Only', value: 'superficial' },
+            { label: t.depthDeep || 'Deep Open Wound', value: 'deep_ulcer_or_bone' },
           ],
           (depth) => setClinicalData((prev: SinbadClinicalData) => ({ ...prev, depth }))
         )}
 
         <Heal6Button title={t.proceedToAnalysis || 'Proceed to Analysis'} onPress={handleNext} style={{ marginTop: 20, marginBottom: 30 }} />
       </ScrollView>
-    </View>
+    </KeyboardAvoidingView>
   );
 };
 

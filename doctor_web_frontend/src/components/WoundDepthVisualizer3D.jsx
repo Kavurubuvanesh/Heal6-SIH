@@ -40,6 +40,11 @@ export default function WoundDepthVisualizer3D({
   const pointsRef = useRef(null)
   const clipPlaneRef = useRef(null)
   const animFrameIdRef = useRef(null)
+  const onProfileGeneratedRef = useRef(onProfileGenerated)
+
+  useEffect(() => {
+    onProfileGeneratedRef.current = onProfileGenerated
+  }, [onProfileGenerated])
 
   // Interaction State - default to 'rgb' (Natural Real Patient Photo Mapping)
   const [renderMode, setRenderMode] = useState('surface') // 'surface' | 'wireframe' | 'points'
@@ -47,7 +52,12 @@ export default function WoundDepthVisualizer3D({
   const [depthExaggeration, setDepthExaggeration] = useState(1.5)
   const [sliceDepthMm, setSliceDepthMm] = useState(10.0) // 0 to 10mm
   const [isAutoRotate, setIsAutoRotate] = useState(true)
+  const isAutoRotateRef = useRef(true)
   const [isHovered, setIsHovered] = useState(false)
+
+  useEffect(() => {
+    isAutoRotateRef.current = isAutoRotate
+  }, [isAutoRotate])
   
   // Image & Texture State
   const [patientTexture, setPatientTexture] = useState(null)
@@ -55,17 +65,28 @@ export default function WoundDepthVisualizer3D({
   const [loadedRawImg, setLoadedRawImg] = useState(null)
   const [loadedMaskImg, setLoadedMaskImg] = useState(null)
 
-  // Mouse drag orbit tracking
+  // Mouse & touch drag / pinch-to-zoom orbit tracking
   const isDraggingRef = useRef(false)
   const prevMousePosRef = useRef({ x: 0, y: 0 })
+  const pinchStartDistRef = useRef(null)
+  const textureRef = useRef(null)
   const rotationRef = useRef({ x: 0.5, y: -0.6 })
   const targetRotationRef = useRef({ x: 0.5, y: -0.6 })
   const zoomRef = useRef(42)
   const targetZoomRef = useRef(42)
 
-  // Load real patient scan texture whenever rawImageSrc updates
+  // Load real patient scan texture whenever rawImageSrc updates & dispose old GPU textures
   useEffect(() => {
+    let cancelled = false
+    const disposeCurrentTexture = () => {
+      if (textureRef.current) {
+        textureRef.current.dispose()
+        textureRef.current = null
+      }
+    }
+
     if (!rawImageSrc) {
+      disposeCurrentTexture()
       setPatientTexture(null)
       setTextureLoaded(false)
       setLoadedRawImg(null)
@@ -75,6 +96,8 @@ export default function WoundDepthVisualizer3D({
     const img = new Image()
     img.crossOrigin = 'anonymous'
     img.onload = () => {
+      if (cancelled) return
+      disposeCurrentTexture()
       const tex = new THREE.Texture(img)
       tex.wrapS = THREE.ClampToEdgeWrapping
       tex.wrapT = THREE.ClampToEdgeWrapping
@@ -82,17 +105,25 @@ export default function WoundDepthVisualizer3D({
       tex.magFilter = THREE.LinearFilter
       tex.colorSpace = THREE.SRGBColorSpace
       tex.needsUpdate = true
+      textureRef.current = tex
       setPatientTexture(tex)
       setTextureLoaded(true)
       setLoadedRawImg(img)
     }
     img.onerror = (err) => {
+      if (cancelled) return
       console.warn('[3D Metrology] Failed to load patient image texture:', err)
+      disposeCurrentTexture()
       setPatientTexture(null)
       setTextureLoaded(false)
       setLoadedRawImg(null)
     }
     img.src = rawImageSrc
+
+    return () => {
+      cancelled = true
+      disposeCurrentTexture()
+    }
   }, [rawImageSrc])
 
   // Load mask image if provided
@@ -347,14 +378,14 @@ export default function WoundDepthVisualizer3D({
     }
 
     // Extract true 1D cross-section transect passing through the deepest ulcer point
-    if (onProfileGenerated) {
+    if (onProfileGeneratedRef.current) {
       const transectPoints = []
       for (let c = 0; c < gridSize; c++) {
         const xMm = Number(((c / (gridSize - 1)) * widthMm).toFixed(1))
         const dMm = Number(depthGrid[deepestR][c].toFixed(2))
         transectPoints.push({ x_mm: xMm, depth_mm: dMm })
       }
-      onProfileGenerated(transectPoints)
+      onProfileGeneratedRef.current(transectPoints)
     }
 
     return {
@@ -367,7 +398,7 @@ export default function WoundDepthVisualizer3D({
       faces,
       deepestPoint: { r: deepestR, c: deepestC, depth: maxRecordedDepth }
     }
-  }, [loadedMaskImg, loadedRawImg, hotspot, onProfileGenerated])
+  }, [loadedMaskImg, loadedRawImg, hotspot])
 
   // -------------------------------------------------------------
   // 2. Colormap Generator: Maps depth (0.0 to 1.0) to RGB
@@ -506,7 +537,7 @@ export default function WoundDepthVisualizer3D({
       rotationRef.current.y += (targetRotationRef.current.y - rotationRef.current.y) * 0.1
       zoomRef.current += (targetZoomRef.current - zoomRef.current) * 0.1
 
-      if (isAutoRotate && !isDraggingRef.current) {
+      if (isAutoRotateRef.current && !isDraggingRef.current) {
         targetRotationRef.current.y += 0.006
       }
 
@@ -552,7 +583,27 @@ export default function WoundDepthVisualizer3D({
       window.removeEventListener('resize', handleResize)
       container.removeEventListener('wheel', handleWheelNative)
       if (animFrameIdRef.current) cancelAnimationFrame(animFrameIdRef.current)
+      ;[meshRef, wireframeRef, pointsRef].forEach((ref) => {
+        if (ref.current) {
+          ref.current.geometry?.dispose?.()
+          if (Array.isArray(ref.current.material)) {
+            ref.current.material.forEach((m) => m?.dispose?.())
+          } else {
+            ref.current.material?.dispose?.()
+          }
+          ref.current = null
+        }
+      })
+      gridHelper.geometry?.dispose?.()
+      if (Array.isArray(gridHelper.material)) {
+        gridHelper.material.forEach((m) => m?.dispose?.())
+      } else {
+        gridHelper.material?.dispose?.()
+      }
+      bonePlaneGeo.dispose()
+      bonePlaneMat.dispose()
       renderer.dispose()
+      rendererRef.current = null
     }
   }, [])
 
@@ -704,6 +755,44 @@ export default function WoundDepthVisualizer3D({
     isDraggingRef.current = false
   }
 
+  const getTouchDistance = (touches) => {
+    const dx = touches[0].clientX - touches[1].clientX
+    const dy = touches[0].clientY - touches[1].clientY
+    return Math.hypot(dx, dy)
+  }
+
+  const handleTouchStart = (e) => {
+    if (e.touches.length === 1) {
+      isDraggingRef.current = true
+      pinchStartDistRef.current = null
+      prevMousePosRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY }
+    } else if (e.touches.length === 2) {
+      isDraggingRef.current = false
+      pinchStartDistRef.current = getTouchDistance(e.touches)
+    }
+  }
+
+  const handleTouchMove = (e) => {
+    if (e.touches.length === 1 && isDraggingRef.current) {
+      const touch = e.touches[0]
+      const deltaX = touch.clientX - prevMousePosRef.current.x
+      const deltaY = touch.clientY - prevMousePosRef.current.y
+      prevMousePosRef.current = { x: touch.clientX, y: touch.clientY }
+      targetRotationRef.current.y += deltaX * 0.01
+      targetRotationRef.current.x = Math.max(0.1, Math.min(1.4, targetRotationRef.current.x + deltaY * 0.01))
+    } else if (e.touches.length === 2 && pinchStartDistRef.current) {
+      const dist = getTouchDistance(e.touches)
+      const delta = (pinchStartDistRef.current - dist) * 0.08
+      pinchStartDistRef.current = dist
+      targetZoomRef.current = Math.max(16, Math.min(75, targetZoomRef.current + delta))
+    }
+  }
+
+  const handleTouchEnd = () => {
+    isDraggingRef.current = false
+    pinchStartDistRef.current = null
+  }
+
   const handleResetCamera = () => {
     targetRotationRef.current = { x: 0.5, y: -0.6 }
     targetZoomRef.current = 42
@@ -732,6 +821,10 @@ export default function WoundDepthVisualizer3D({
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        onTouchEnd={handleTouchEnd}
+        onTouchCancel={handleTouchEnd}
         onMouseEnter={() => setIsHovered(true)}
         onMouseLeave={() => {
           setIsHovered(false)

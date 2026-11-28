@@ -1,4 +1,5 @@
 import React from 'react'
+import ClinicalSelect from './ClinicalSelect'
 import {
   MapPin,
   HeartCrack,
@@ -13,19 +14,25 @@ import {
   Calendar,
   Tag,
   Stethoscope,
-  ClipboardList
+  ClipboardList,
+  RotateCcw,
+  UserCheck
 } from 'lucide-react'
 
 export default function ClinicalFormCard({
-  patientName = 'Rajesh Verma',
+  existingPatients = [],
+  linkedPatientId = null,
+  onSelectExistingPatient,
+  onClearIntake,
+  patientName = '',
   setPatientName,
-  patientAge = 64,
+  patientAge = '',
   setPatientAge,
   patientGender = 'Male',
   setPatientGender,
-  diabetesType = 'Type 2 DM (14 yrs)',
+  diabetesType = 'Type 2 DM',
   setDiabetesType,
-  locationLabel = 'Right Plantar Hindfoot Ulcer',
+  locationLabel = '',
   setLocationLabel,
   siteHindfoot,
   setSiteHindfoot,
@@ -39,6 +46,13 @@ export default function ClinicalFormCard({
   isAnalyzing,
   analysisStep = ''
 }) {
+  const existingPatientOptions = [
+    { value: '', label: 'New Walk-In Patient (Create Fresh MRN)' },
+    ...existingPatients.map((p) => ({
+      value: p.id,
+      label: `${p.name || 'Patient'} (${p.id})`
+    }))
+  ]
   const toggleItems = [
     {
       id: 'site',
@@ -103,12 +117,54 @@ export default function ClinicalFormCard({
 
       {/* 1. Patient Details & Clinical Registry Fields */}
       <div className="bg-white/60 dark:bg-[#0c1524]/60 rounded-2xl p-3.5 border border-slate-200/70 dark:border-white/5 space-y-3">
-        <div className="flex items-center gap-2">
-          <ClipboardList className="w-3.5 h-3.5 text-[#12464e] dark:text-[#aceba7]" />
-          <span className="text-[11px] font-mono font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
-            Patient & Registry Intake Details
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <ClipboardList className="w-3.5 h-3.5 text-[#12464e] dark:text-[#aceba7]" />
+            <span className="text-[11px] font-mono font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
+              Patient &amp; Registry Intake Details
+            </span>
+          </div>
+          {onClearIntake && (
+            <button
+              type="button"
+              onClick={onClearIntake}
+              className="inline-flex items-center gap-1 text-[10px] font-bold px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/10 transition-colors cursor-pointer"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>Clear / New Walk-In</span>
+            </button>
+          )}
         </div>
+
+        {/* Optional Follow-Up Link to Existing Patient (never carries over old foot photograph) */}
+        {onSelectExistingPatient && existingPatients.length > 0 && (
+          <div className="p-2.5 rounded-xl bg-slate-50/90 dark:bg-[#0e120f]/70 border border-slate-200/80 dark:border-white/10 space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-[10px] font-mono font-semibold uppercase text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                <UserCheck className="w-3 h-3 text-[#12464e] dark:text-[#aceba7]" />
+                <span>Link to Existing Patient (Optional Follow-Up)</span>
+              </label>
+              {linkedPatientId && (
+                <span className="text-[9.5px] font-mono font-bold px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                  Linked: {linkedPatientId}
+                </span>
+              )}
+            </div>
+            <ClinicalSelect
+              size="sm"
+              value={linkedPatientId || ''}
+              onChange={(val) => onSelectExistingPatient(val)}
+              options={existingPatientOptions}
+              placeholder="New Walk-In Patient (Create Fresh MRN)"
+              buttonClassName="dark:bg-[#0e120f]/90"
+            />
+            {linkedPatientId && (
+              <p className="text-[10px] text-emerald-700 dark:text-emerald-300/90 font-medium">
+                Demographics loaded for {linkedPatientId}. Upload today&apos;s fresh foot photograph on the left before running analysis.
+              </p>
+            )}
+          </div>
+        )}
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
           {/* Patient Name */}
@@ -122,7 +178,7 @@ export default function ClinicalFormCard({
                 type="text"
                 value={patientName}
                 onChange={(e) => setPatientName && setPatientName(e.target.value)}
-                placeholder="e.g. Rajesh Verma"
+                placeholder="Enter patient full name"
                 className="w-full pl-8 pr-3 py-1.5 rounded-xl border border-slate-200 dark:border-white/10 dark:bg-[#0e120f]/80 text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-hidden focus:border-[#aceba7] transition-all"
               />
             </div>
@@ -137,7 +193,8 @@ export default function ClinicalFormCard({
               <input
                 type="number"
                 value={patientAge}
-                onChange={(e) => setPatientAge && setPatientAge(Number(e.target.value))}
+                placeholder="Years"
+                onChange={(e) => setPatientAge && setPatientAge(e.target.value === '' ? '' : Number(e.target.value))}
                 className="w-full px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-white/10 dark:bg-[#0e120f]/80 text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-hidden focus:border-[#aceba7] transition-all font-mono"
               />
             </div>
@@ -145,15 +202,13 @@ export default function ClinicalFormCard({
               <label className="block text-[10px] font-mono font-semibold uppercase text-slate-500 dark:text-slate-400 mb-1">
                 Gender
               </label>
-              <select
+              <ClinicalSelect
+                size="sm"
                 value={patientGender}
-                onChange={(e) => setPatientGender && setPatientGender(e.target.value)}
-                className="w-full px-2 py-1.5 rounded-xl border border-slate-200 dark:border-white/10 dark:bg-[#0e120f]/80 text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-hidden focus:border-[#aceba7] transition-all cursor-pointer"
-              >
-                <option value="Male">Male</option>
-                <option value="Female">Female</option>
-                <option value="Other">Other</option>
-              </select>
+                onChange={(val) => setPatientGender && setPatientGender(val)}
+                options={['Male', 'Female', 'Other']}
+                buttonClassName="dark:bg-[#0e120f]/80"
+              />
             </div>
           </div>
 

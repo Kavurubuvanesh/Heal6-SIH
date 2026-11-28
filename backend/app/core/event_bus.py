@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import time
 from typing import List, Dict, Any, Set
 from fastapi import WebSocket, WebSocketDisconnect
 
@@ -41,8 +42,8 @@ class EventBus:
         logger.info(f"🔌 [WS DISCONNECT] Terminal disconnected. Total active: {len(self.active_websockets)}")
 
     async def register_sse(self) -> asyncio.Queue:
-        """Registers a new SSE client queue."""
-        queue = asyncio.Queue()
+        """Registers a new bounded SSE client queue."""
+        queue: asyncio.Queue = asyncio.Queue(maxsize=64)
         async with self._lock:
             self.sse_queues.add(queue)
         logger.info(f"📡 [SSE REGISTER] SSE stream client registered. Total: {len(self.sse_queues)}")
@@ -57,27 +58,31 @@ class EventBus:
     async def broadcast(self, event_type: str, payload: Dict[str, Any]):
         """
         Broadcasts a structured event payload across all active WebSockets
-        and SSE subscriber queues simultaneously.
+        and SSE subscriber queues simultaneously without holding locks across I/O.
         """
         message = {
             "type": event_type,
             "data": payload,
-            "timestamp": asyncio.get_event_loop().time()
+            "timestamp": time.time()
         }
         json_str = json.dumps(message)
 
-        # 1. Dispatch to WebSockets
-        disconnected_ws = []
+        # 1. Dispatch to WebSockets outside lock
         async with self._lock:
-            for ws in list(self.active_websockets):
-                try:
-                    await ws.send_text(json_str)
-                except Exception as err:
-                    logger.warning(f"⚠️ [WS SEND FAILED] {err}, marking for removal.")
-                    disconnected_ws.append(ws)
+            ws_targets = list(self.active_websockets)
 
-            for dead_ws in disconnected_ws:
-                self.active_websockets.discard(dead_ws)
+        disconnected_ws = []
+        for ws in ws_targets:
+            try:
+                await asyncio.wait_for(ws.send_text(json_str), timeout=5.0)
+            except Exception as err:
+                logger.warning(f"⚠️ [WS SEND FAILED] {err}, marking for removal.")
+                disconnected_ws.append(ws)
+
+        if disconnected_ws:
+            async with self._lock:
+                for dead_ws in disconnected_ws:
+                    self.active_websockets.discard(dead_ws)
 
         # 2. Dispatch to SSE Subscribers
         disconnected_sse = []
@@ -86,17 +91,37 @@ class EventBus:
                 try:
                     queue.put_nowait(json_str)
                 except asyncio.QueueFull:
-                    logger.warning("⚠️ [SSE QUEUE FULL] Subscriber queue overflow.")
+                    logger.warning("⚠️ [SSE QUEUE FULL] Dropping oldest event for slow subscriber.")
+                    try:
+                        queue.get_nowait()
+                        queue.put_nowait(json_str)
+                    except Exception:
+                        disconnected_sse.append(queue)
                 except Exception:
                     disconnected_sse.append(queue)
 
             for dead_queue in disconnected_sse:
                 self.sse_queues.discard(dead_queue)
 
+    @staticmethod
+    def _compact_patient_for_stream(patient_record: dict) -> dict:
+        """Strips heavy 3D mesh/duplicate base64 payloads from WS/SSE frames to keep real-time broadcasts fast on 4G/5G."""
+        if not isinstance(patient_record, dict):
+            return patient_record
+        compact = dict(patient_record)
+        for heavy_key in ("mesh3d", "gradcamOverlay", "gradcamHeatmap", "depthMapBase64", "image", "aiMaskImage"):
+            compact.pop(heavy_key, None)
+        if isinstance(compact.get("actionPlan"), dict):
+            ap = dict(compact["actionPlan"])
+            ap.pop("volumetricMetrology", None)
+            ap.pop("gradcamTelemetry", None)
+            compact["actionPlan"] = ap
+        return compact
+
     async def broadcast_patient_intake(self, patient_record: dict):
         """Specialized high-priority broadcast when a patient scan is processed."""
-        # 1. General queue update event
-        await self.broadcast("PATIENT_INTAKE_PROCESSED", patient_record)
+        # 1. General queue update event (compacted for low-latency real-time streaming)
+        await self.broadcast("PATIENT_INTAKE_PROCESSED", self._compact_patient_for_stream(patient_record))
 
         # 2. If SINBAD >= 4, trigger Emergency Critical Alert broadcast
         sinbad_score = patient_record.get("calculatedSinbad", 0)
@@ -130,6 +155,10 @@ class EventBus:
             "patientId": patient_id,
             "patientNotes": notes
         })
+
+    async def broadcast_appointment_requested(self, appointment_data: dict):
+        """Broadcasts patient-initiated consultation or priority appointment request."""
+        await self.broadcast("APPOINTMENT_REQUESTED", appointment_data)
 
 # Global singleton event bus
 event_bus = EventBus()

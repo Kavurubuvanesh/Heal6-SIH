@@ -3,9 +3,12 @@ Automated Unit Tests for Computational Thermal Ischemia Prediction (Phase 13)
 """
 
 import io
+import os
+import sys
 from PIL import Image
 import numpy as np
-import pytest
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from app.ml_engine.thermal_gan import thermal_ischemia_engine
 
@@ -43,3 +46,10 @@ def test_ironbow_colormap_mapping():
 
     assert rgb_output.shape == (10, 10, 3)
     assert rgb_output.dtype == np.uint8
+
+
+if __name__ == "__main__":
+    print("Running Computational Thermal Ischemia Tests...")
+    test_thermal_inference_and_metrics()
+    test_ironbow_colormap_mapping()
+    print("ALL THERMAL GAN TESTS PASSED!")

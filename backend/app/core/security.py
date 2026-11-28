@@ -1,17 +1,19 @@
 """
 Heal6 Cryptographic Security & JWT Authentication Subsystem
 ===========================================================
-Production-grade security module providing:
-1. Bcrypt password hashing and verification with adaptive salt work factor.
-2. JSON Web Token (JWT) cryptographic signing with HS256 algorithm and 24h expiration.
-3. Fast authorization bearer token parsing and claim validation.
+Provides:
+1. Bcrypt password hashing and constant-time verification.
+2. HS256 JWT issuance and validation for clinicians, mobile patients, web patient sessions, and signed media tokens.
+3. Strict role-based and patient-ownership authorization dependencies.
 """
 
+import os
 import bcrypt
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any
 from jose import jwt, JWTError
-from fastapi import HTTPException, Security, status, Depends
+from fastapi import HTTPException, Header, status, Depends
+from fastapi.concurrency import run_in_threadpool
 from fastapi.security import OAuth2PasswordBearer
 from app.core.config import settings
 
@@ -20,20 +22,17 @@ oauth2_scheme = OAuth2PasswordBearer(
     auto_error=False
 )
 
+
 def hash_password(password: str) -> str:
-    """
-    Cryptographically hashes a plain-text password using bcrypt with standard salt rounds.
-    Truncates to 72 bytes per bcrypt standard specification.
-    """
+    """Cryptographically hashes a password using bcrypt (12 rounds, 72-byte limit)."""
     password_bytes = password.encode('utf-8')[:72]
     salt = bcrypt.gensalt(rounds=12)
     hashed = bcrypt.hashpw(password_bytes, salt)
     return hashed.decode('utf-8')
 
+
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    """
-    Verifies a plain-text password against a stored bcrypt hash in constant time.
-    """
+    """Verifies a plain-text password against a stored bcrypt hash in constant time."""
     try:
         plain_bytes = plain_password.encode('utf-8')[:72]
         hashed_bytes = hashed_password.encode('utf-8')
@@ -41,78 +40,199 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
     except Exception:
         return False
 
+
 def create_access_token(data: Dict[str, Any], expires_delta: Optional[timedelta] = None) -> str:
-    """
-    Creates a cryptographically signed HS256 JWT access token.
-    """
+    """Creates a cryptographically signed HS256 JWT access token."""
     to_encode = data.copy()
     now_utc = datetime.now(timezone.utc)
-    if expires_delta:
-        expire = now_utc + expires_delta
-    else:
-        expire = now_utc + timedelta(hours=settings.JWT_EXPIRATION_HOURS)
-
+    expire = now_utc + (expires_delta or timedelta(hours=settings.JWT_EXPIRATION_HOURS))
     to_encode.update({
         "exp": expire,
         "iat": now_utc,
         "iss": "Heal6 Clinical Telemetry Security Engine"
     })
-    encoded_jwt = jwt.encode(to_encode, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
-    return encoded_jwt
+    return jwt.encode(to_encode, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
+
 
 def decode_access_token(token: str) -> Optional[Dict[str, Any]]:
-    """
-    Decodes and cryptographically verifies an HS256 JWT token.
-    Returns None if expired, malformed, or forged.
-    """
+    """Decodes and cryptographically verifies an HS256 JWT token."""
+    if not token:
+        return None
     try:
-        payload = jwt.decode(
+        return jwt.decode(
             token,
             settings.JWT_SECRET_KEY,
             algorithms=[settings.JWT_ALGORITHM]
         )
-        return payload
     except JWTError:
         return None
 
-# Canonical verified medical staff registry (Pre-seeded with hashed credentials for HIPAA-compliant clinic access)
-VERIFIED_STAFF_REGISTRY = {
-    "dr.sharma@heal6.health": {
-        "name": "Dr. Sharma",
-        "email": "dr.sharma@heal6.health",
-        "password_hash": "",
-        "plain_fallback": "Heal6@Podiatry2026",
-        "role": "Consultant Endocrinologist & DFU Specialist",
-        "department": "Endocrinology & Diabetic Foot Unit (Suite B)",
-        "license": "MED-IND-2018-84920",
-        "facility": "Heal6 Podiatric & Limb Preservation Center"
-    },
-    "dr.chen@heal6.health": {
-        "name": "Dr. Marcus Chen",
-        "email": "dr.chen@heal6.health",
-        "password_hash": "",
-        "plain_fallback": "Vascular@STAT2026",
-        "role": "Chief of Vascular Surgery & Limb Salvage",
-        "department": "Vascular Surgery & Limb Salvage Team",
-        "license": "MED-IND-2014-49281",
-        "facility": "Heal6 Podiatric & Limb Preservation Center"
-    },
-    "dr.alvarez@heal6.health": {
-        "name": "Dr. Elena Alvarez",
-        "email": "dr.alvarez@heal6.health",
-        "password_hash": "",
-        "plain_fallback": "Podiatry@Clinic2026",
-        "role": "Senior Podiatric Surgeon",
-        "department": "Podiatric Surgical Clinic (Terminal 04)",
-        "license": "MED-IND-2016-72819",
-        "facility": "Heal6 Podiatric & Limb Preservation Center"
-    }
-}
 
-# Precompute authentic bcrypt hashes for all staff upon module initialization
-for staff in VERIFIED_STAFF_REGISTRY.values():
-    if not staff["password_hash"] or not staff["password_hash"].startswith("$2b$"):
-        staff["password_hash"] = hash_password(staff["plain_fallback"])
+def create_media_token(report_number: str, purpose: str = "media", expires_minutes: int = 120) -> str:
+    """Issues a short-lived signed JWT scoped strictly to a single report's image/PDF."""
+    return create_access_token(
+        data={"typ": "media", "rep": report_number, "purpose": purpose},
+        expires_delta=timedelta(minutes=expires_minutes),
+    )
+
+
+def verify_media_token(token: Optional[str], report_number: str, purpose: Optional[str] = None) -> bool:
+    """Validates a short-lived report media token."""
+    if not token:
+        return False
+    payload = decode_access_token(token)
+    if not payload or payload.get("typ") != "media":
+        return False
+    if payload.get("rep") != report_number:
+        return False
+    if purpose and payload.get("purpose") not in (purpose, "media"):
+        return False
+    return True
+
+
+def create_web_patient_token(patient_id: str, expires_hours: int = 24) -> str:
+    """Issues a scoped JWT for a walk-in Patient Web session, restricted strictly to one patient_id."""
+    return create_access_token(
+        data={
+            "sub": f"web:{patient_id}",
+            "patient_id": patient_id,
+            "role": "web_patient",
+        },
+        expires_delta=timedelta(hours=expires_hours),
+    )
+
+
+# Seeded staff registry (in production, only populated from environment or database — never hardcoded defaults)
+VERIFIED_STAFF_REGISTRY: Dict[str, Dict[str, Any]] = {}
+
+
+def _bootstrap_staff_registry() -> None:
+    seed_pw = (os.getenv("HEAL6_SEED_DOCTOR_PASSWORD") or "").strip()
+    if settings.IS_PRODUCTION:
+        if seed_pw:
+            VERIFIED_STAFF_REGISTRY["dr.sharma@heal6.health"] = {
+                "name": "Dr. Sharma",
+                "email": "dr.sharma@heal6.health",
+                "password_hash": hash_password(seed_pw),
+                "role": "Consultant Endocrinologist & DFU Specialist",
+                "department": "Endocrinology & Diabetic Foot Unit (Suite B)",
+                "license": "MED-IND-2018-84920",
+                "facility": "Heal6 Podiatric & Limb Preservation Center",
+            }
+        return
+
+    # Local development staff seed (overridable via HEAL6_SEED_DOCTOR_PASSWORD)
+    dev_sharma_pw = seed_pw or "Heal6@Podiatry2026"
+    dev_chen_pw = (os.getenv("HEAL6_DEV_CHEN_PASSWORD") or "Vascular@STAT2026").strip()
+    dev_alvarez_pw = (os.getenv("HEAL6_DEV_ALVAREZ_PASSWORD") or "Podiatry@Clinic2026").strip()
+
+    seed_entries = [
+        (
+            "dr.sharma@heal6.health",
+            {
+                "name": "Dr. Sharma",
+                "email": "dr.sharma@heal6.health",
+                "password_hash": hash_password(dev_sharma_pw),
+                "role": "Consultant Endocrinologist & DFU Specialist",
+                "department": "Endocrinology & Diabetic Foot Unit (Suite B)",
+                "license": "MED-IND-2018-84920",
+                "facility": "Heal6 Podiatric & Limb Preservation Center",
+            },
+        ),
+        (
+            "dr.chen@heal6.health",
+            {
+                "name": "Dr. Marcus Chen",
+                "email": "dr.chen@heal6.health",
+                "password_hash": hash_password(dev_chen_pw),
+                "role": "Chief of Vascular Surgery & Limb Salvage",
+                "department": "Vascular Surgery & Limb Salvage Team",
+                "license": "MED-IND-2014-49281",
+                "facility": "Heal6 Podiatric & Limb Preservation Center",
+            },
+        ),
+        (
+            "dr.alvarez@heal6.health",
+            {
+                "name": "Dr. Elena Alvarez",
+                "email": "dr.alvarez@heal6.health",
+                "password_hash": hash_password(dev_alvarez_pw),
+                "role": "Senior Podiatric Surgeon",
+                "department": "Podiatric Surgical Clinic (Terminal 04)",
+                "license": "MED-IND-2016-72819",
+                "facility": "Heal6 Podiatric & Limb Preservation Center",
+            },
+        ),
+    ]
+    for email_key, profile in seed_entries:
+        VERIFIED_STAFF_REGISTRY[email_key] = profile
+
+
+_bootstrap_staff_registry()
+
+
+def _sync_registered_doctor_from_db(email: str) -> Optional[Dict[str, Any]]:
+    """Loads a custom-registered doctor from SQLite into memory if server restarted."""
+    try:
+        from app.db.patient_db import fetchone
+        row = fetchone(
+            "SELECT id, email, name, password_hash FROM users WHERE LOWER(email) = ? AND auth_provider = 'doctor'",
+            (email.lower(),)
+        )
+        if row:
+            doc = {
+                "name": row["name"] or email.split("@")[0],
+                "email": row["email"].lower(),
+                "password_hash": row["password_hash"] or "",
+                "role": "Attending Podiatric & DFU Specialist",
+                "department": "Endocrinology & Diabetic Foot Unit",
+                "license": f"MED-IND-2026-{10000 + int(row['id'])}",
+                "facility": "Heal6 Podiatric & Limb Preservation Center"
+            }
+            VERIFIED_STAFF_REGISTRY[doc["email"]] = doc
+            return doc
+    except Exception:
+        pass
+    return None
+
+
+def resolve_doctor_from_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Synchronously validates a doctor JWT and returns the clinician profile, or None."""
+    if not token:
+        return None
+    payload = decode_access_token(token)
+    if payload is None:
+        return None
+    if payload.get("typ") == "media" or payload.get("role") in ("patient", "web_patient"):
+        return None
+
+    email: Optional[str] = payload.get("sub")
+    if not email or "@" not in str(email):
+        return None
+
+    email_key = str(email).strip().lower()
+    doctor = VERIFIED_STAFF_REGISTRY.get(email_key) or _sync_registered_doctor_from_db(email_key)
+    if doctor is None:
+        return None
+
+    return {
+        "name": doctor["name"],
+        "email": doctor["email"],
+        "role": doctor["role"],
+        "department": payload.get("department", doctor["department"]),
+        "license": payload.get("license", doctor["license"]),
+        "facility": doctor["facility"]
+    }
+
+
+def extract_bearer_token(authorization: Optional[str]) -> Optional[str]:
+    if not authorization:
+        return None
+    parts = authorization.split(" ", 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    return parts[1].strip() or None
+
 
 async def get_current_doctor(token: Optional[str] = Depends(oauth2_scheme)) -> Dict[str, Any]:
     """
@@ -121,26 +241,156 @@ async def get_current_doctor(token: Optional[str] = Depends(oauth2_scheme)) -> D
     """
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Could not validate medical credentials or session token expired.",
+        detail="Clinician authentication required. Please sign in to the Doctor Portal.",
         headers={"WWW-Authenticate": "Bearer"},
     )
-    if not token:
+    doctor = await run_in_threadpool(resolve_doctor_from_token, token)
+    if doctor is None:
         raise credentials_exception
+    return doctor
+
+
+async def get_optional_doctor(token: Optional[str] = Depends(oauth2_scheme)) -> Optional[Dict[str, Any]]:
+    return await run_in_threadpool(resolve_doctor_from_token, token)
+
+
+def verify_patient_ownership_sync(user_id: int, patient_id: str) -> bool:
+    """Checks whether mobile user_id owns patient_id (via mobile_reports or canonical PT-{id} / PT-U{id:05d})."""
+    target = (patient_id or "").strip().lower()
+    if not target:
+        return False
+    if target in (f"pt-{user_id}", f"pt-u{user_id:05d}"):
+        return True
+    try:
+        from app.db.patient_db import fetchone
+        rep = fetchone(
+            "SELECT 1 FROM mobile_reports WHERE user_id = ? AND LOWER(TRIM(patient_identifier)) = ? LIMIT 1",
+            (user_id, target),
+        )
+        if rep:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def assert_patient_identifier_claimable_sync(user_id: int, patient_identifier: str) -> None:
+    """
+    Ensures an authenticated mobile patient (`user_id`) cannot claim or attach
+    screenings/appointments to a `patient_identifier` already owned by another
+    registered user, a walk-in Patient Web record, or a clinic intake record.
+    Raises HTTP 403 if the identifier belongs to someone else.
+    """
+    import re
+    from app.db.patient_db import fetchone
+
+    target = (patient_identifier or "").strip().lower()
+    if not target:
+        return
+
+    # Block claiming another account's canonical identifier (pt-<other> or pt-u<other>)
+    m = re.fullmatch(r"pt-(?:u0*)?(\d+)", target)
+    if m and int(m.group(1)) != int(user_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: this patient identifier belongs to another account.",
+        )
+
+    # Block if any mobile_reports row for this patient_identifier belongs to a different user or walk-in (user_id IS NULL)
+    other_rep = fetchone(
+        "SELECT 1 FROM mobile_reports WHERE LOWER(TRIM(patient_identifier)) = ? AND (user_id IS NULL OR user_id != ?) LIMIT 1",
+        (target, user_id),
+    )
+    if other_rep:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: this patient record belongs to another patient.",
+        )
+
+    # Check if this user already owns the identifier (via canonical ID or an existing report)
+    if target in (f"pt-{user_id}", f"pt-u{user_id:05d}"):
+        return
+    owned_by_me = fetchone(
+        "SELECT 1 FROM mobile_reports WHERE LOWER(TRIM(patient_identifier)) = ? AND user_id = ? LIMIT 1",
+        (target, user_id),
+    )
+    if owned_by_me:
+        return
+
+    # Otherwise, reject if a clinic intake / doctor-created patient already exists with this ID
+    try:
+        existing_clinic_patient = fetchone(
+            "SELECT 1 FROM patients WHERE LOWER(TRIM(id)) = ? LIMIT 1",
+            (target,),
+        )
+    except Exception:
+        existing_clinic_patient = None
+
+    if existing_clinic_patient:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: this patient record already exists under another patient or clinic intake.",
+        )
+
+
+async def authorize_doctor_or_patient_access(
+    patient_id: str,
+    authorization: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    """
+    Authorizes EITHER:
+    - an authenticated clinician (full clinical access), OR
+    - an authenticated mobile patient who owns `patient_id`, OR
+    - a scoped Patient Web session token issued for `patient_id`.
+    Raises 401 if unauthenticated, or 403 if authenticated as a different patient.
+    """
+    token = extract_bearer_token(authorization)
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required to access this clinical record.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    doctor = await run_in_threadpool(resolve_doctor_from_token, token)
+    if doctor:
+        return {"actor_role": "doctor", "doctor": doctor}
 
     payload = decode_access_token(token)
-    if payload is None:
-        raise credentials_exception
+    if not payload or payload.get("typ") == "media":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired access token.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
-    email: Optional[str] = payload.get("sub")
-    if email is None or email not in VERIFIED_STAFF_REGISTRY:
-        raise credentials_exception
+    role = payload.get("role")
+    if role == "web_patient":
+        scoped_pid = str(payload.get("patient_id") or "").strip().lower()
+        if scoped_pid and scoped_pid == (patient_id or "").strip().lower():
+            return {"actor_role": "web_patient", "patient_id": patient_id}
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: session token is scoped to a different patient record.",
+        )
 
-    doctor = VERIFIED_STAFF_REGISTRY[email]
-    return {
-        "name": doctor["name"],
-        "email": doctor["email"],
-        "role": doctor["role"],
-        "department": payload.get("department", doctor["department"]),
-        "license": doctor["license"],
-        "facility": doctor["facility"]
-    }
+    sub = payload.get("sub")
+    if sub is not None:
+        try:
+            uid = int(sub)
+        except (TypeError, ValueError):
+            uid = None
+        if uid is not None:
+            owns = await run_in_threadpool(verify_patient_ownership_sync, uid, patient_id)
+            if owns:
+                return {"actor_role": "patient", "user_id": uid}
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied: you do not have permission to access this patient record.",
+            )
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate credentials.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )

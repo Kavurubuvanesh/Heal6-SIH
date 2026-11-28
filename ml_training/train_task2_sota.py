@@ -9,12 +9,15 @@ from PIL import Image
 import numpy as np
 import segmentation_models_pytorch as smp
 
+from pathlib import Path
+
 # ==========================================
 # 1. INDUSTRIAL HYPERPARAMETERS & CONFIG
 # ==========================================
-IMAGE_DIR = "ml_training/data/task2_advancement/DFUTissue/Labeled/Padded/Images/TrainVal"
-MASK_DIR = "ml_training/data/task2_advancement/DFUTissue/Labeled/Padded/Palette/TrainVal"
-SAVE_DIR = "backend/models"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+IMAGE_DIR = str(REPO_ROOT / "ml_training" / "data" / "task2_advancement" / "DFUTissue" / "Labeled" / "Padded" / "Images" / "TrainVal")
+MASK_DIR = str(REPO_ROOT / "ml_training" / "data" / "task2_advancement" / "DFUTissue" / "Labeled" / "Padded" / "Palette" / "TrainVal")
+SAVE_DIR = str(REPO_ROOT / "backend" / "models")
 MODEL_SAVE_PATH = os.path.join(SAVE_DIR, "heal6_tissue_sota_best.pth")
 
 NUM_CLASSES = 4  # 0: Background, 1: Granulation, 2: Slough, 3: Necrotic
@@ -82,12 +85,12 @@ class DFUTissueDataset(Dataset):
         image = Image.open(img_path).convert("RGB")
         mask = Image.open(mask_path).convert("RGB")
 
-        # Clinical Data Augmentation (Train only)
+        # Clinical Data Augmentation (Train only, Pillow 10+ compatible enums)
         if self.is_train and np.random.rand() > 0.5:
-            image = image.transpose(Image.FLIP_LEFT_RIGHT)
-            mask = mask.transpose(Image.FLIP_LEFT_RIGHT)
+            image = image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+            mask = mask.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
 
-        mask_resized = mask.resize(IMG_SIZE, Image.NEAREST)
+        mask_resized = mask.resize(IMG_SIZE, Image.Resampling.NEAREST)
         mask_np = np.array(mask_resized)
 
         image_tensor = self.img_transform(image)
@@ -166,7 +169,7 @@ def train_industrial_engine():
         print(f"❌ Error: Image path '{IMAGE_DIR}' not found. Please verify directory.")
         return
 
-    all_files = [f for f in os.listdir(IMAGE_DIR) if f.endswith(('.png', '.jpg', '.jpeg'))]
+    all_files = sorted(f for f in os.listdir(IMAGE_DIR) if f.lower().endswith(('.png', '.jpg', '.jpeg')))
     total_samples = len(all_files)
     val_size = int(total_samples * VAL_SPLIT)
     train_size = total_samples - val_size

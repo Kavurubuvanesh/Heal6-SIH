@@ -4,14 +4,9 @@ import {
   Crop,
   Check,
   X,
-  ArrowsOut,
-  ArrowsIn,
   MagnifyingGlassPlus,
   Sparkle,
-  Target,
-  ArrowClockwise,
   WarningCircle,
-  ShieldCheck,
   Scan
 } from '@phosphor-icons/react'
 
@@ -23,72 +18,65 @@ export default function ScannerCropperModal({
 }) {
   const [mode, setMode] = useState(initialImageSrc ? 'crop' : 'camera')
   const [imageSrc, setImageSrc] = useState(initialImageSrc)
-  const [zoom, setZoom] = useState(1.2)
+  const [zoom, setZoom] = useState(1.15)
   const [pan, setPan] = useState({ x: 0, y: 0 })
   const [isDragging, setIsDragging] = useState(false)
   const [dragStart, setDragStart] = useState({ x: 0, y: 0 })
-  const [cameraStream, setCameraStream] = useState(null)
   const [cameraError, setCameraError] = useState(null)
   const [isAutoCentering, setIsAutoCentering] = useState(false)
 
   const videoRef = useRef(null)
-  const canvasRef = useRef(null)
   const containerRef = useRef(null)
   const fileInputRef = useRef(null)
-
-  // Sync initial image
-  useEffect(() => {
-    if (initialImageSrc) {
-      setImageSrc(initialImageSrc)
-      setMode('crop')
-      setZoom(1.15)
-      setPan({ x: 0, y: 0 })
-    } else {
-      setMode('camera')
-    }
-  }, [initialImageSrc, isOpen])
-
-  // Camera lifecycle management
-  const startCamera = useCallback(async () => {
-    setCameraError(null)
-    try {
-      if (cameraStream) {
-        cameraStream.getTracks().forEach(track => track.stop())
-      }
-      const constraints = {
-        video: {
-          facingMode: { ideal: 'environment' },
-          width: { ideal: 1920 },
-          height: { ideal: 1080 }
-        }
-      }
-      const stream = await navigator.mediaDevices.getUserMedia(constraints)
-      setCameraStream(stream)
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream
-      }
-    } catch (err) {
-      console.warn('[Heal6 Scanner] Camera access note:', err)
-      setCameraError('Camera unavailable or permission denied. Please select or upload a photo to frame.')
-      setMode('crop')
-    }
-  }, [cameraStream])
+  const cameraStreamRef = useRef(null)
 
   const stopCamera = useCallback(() => {
-    if (cameraStream) {
-      cameraStream.getTracks().forEach(track => track.stop())
-      setCameraStream(null)
+    if (cameraStreamRef.current) {
+      cameraStreamRef.current.getTracks().forEach(track => track.stop())
+      cameraStreamRef.current = null
     }
-  }, [cameraStream])
+  }, [])
 
+  // Camera lifecycle management (async only; avoids synchronous setState inside effect)
   useEffect(() => {
-    if (isOpen && mode === 'camera') {
-      startCamera()
-    } else {
+    if (!isOpen || mode !== 'camera') {
+      stopCamera()
+      return
+    }
+    let cancelled = false
+    const constraints = {
+      video: {
+        facingMode: { ideal: 'environment' },
+        width: { ideal: 1920 },
+        height: { ideal: 1080 }
+      }
+    }
+    navigator.mediaDevices
+      .getUserMedia(constraints)
+      .then((stream) => {
+        if (cancelled) {
+          stream.getTracks().forEach(track => track.stop())
+          return
+        }
+        stopCamera()
+        cameraStreamRef.current = stream
+        setCameraError(null)
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return
+        console.warn('[Heal6 Scanner] Camera access note:', err)
+        setCameraError('Camera unavailable or permission denied. Please select or upload a photo below to frame it.')
+        setMode('crop')
+      })
+
+    return () => {
+      cancelled = true
       stopCamera()
     }
-    return () => stopCamera()
-  }, [isOpen, mode])
+  }, [isOpen, mode, stopCamera])
 
   if (!isOpen) return null
 
@@ -231,16 +219,15 @@ export default function ScannerCropperModal({
       ctx.fillRect(0, 0, cropSize, cropSize)
 
       // Calculate source crop window based on pan and zoom
-      const containerSize = 320 // Size of onscreen viewfinder
+      const containerSize = containerRef.current?.clientWidth || 320
       const displayedWidth = containerSize * zoom
-      const displayedHeight = (img.height / img.width) * displayedWidth
 
       // Scale between container coordinates and raw image coordinates
       const scaleToRaw = img.width / displayedWidth
 
-      // Viewfinder center in image coordinates
-      const centerX = (containerSize / 2 - pan.x) * scaleToRaw
-      const centerY = (containerSize / 2 - pan.y) * scaleToRaw
+      // Image is centered inside the square viewfinder, so center in image coords is (img.width/2, img.height/2) minus pan
+      const centerX = img.width / 2 - pan.x * scaleToRaw
+      const centerY = img.height / 2 - pan.y * scaleToRaw
       const rawCropDimension = containerSize * scaleToRaw
 
       const srcX = centerX - rawCropDimension / 2
@@ -324,16 +311,25 @@ export default function ScannerCropperModal({
         </div>
 
         {/* Scanner Viewport */}
-        <div className="p-6 flex flex-col items-center justify-center bg-slate-950/60 select-none">
+        <div className="p-6 flex flex-col items-center justify-center bg-slate-950/60 select-none gap-3">
+          {cameraError && (
+            <div className="w-full max-w-[320px] px-3 py-2 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-200 text-[11px] flex items-start gap-2">
+              <WarningCircle weight="fill" className="text-amber-400 text-base shrink-0 mt-0.5" />
+              <span>{cameraError}</span>
+            </div>
+          )}
+
           {/* Square Clinical Viewfinder HUD */}
           <div
             ref={containerRef}
             onMouseDown={handlePointerDown}
             onMouseMove={handlePointerMove}
             onMouseUp={handlePointerUp}
+            onMouseLeave={handlePointerUp}
             onTouchStart={handlePointerDown}
             onTouchMove={handlePointerMove}
             onTouchEnd={handlePointerUp}
+            onTouchCancel={handlePointerUp}
             className="relative w-[300px] h-[300px] sm:w-[320px] sm:h-[320px] rounded-2xl overflow-hidden bg-slate-900 border-2 border-teal-500/40 shadow-inner flex items-center justify-center cursor-grab active:cursor-grabbing"
           >
             {/* Viewfinder Corners */}

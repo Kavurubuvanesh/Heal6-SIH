@@ -1,0 +1,111 @@
+"""
+In-memory sliding-window per-IP rate limiter middleware for Heal6 FastAPI.
+Protects authentication endpoints against brute-force attacks and ML/benchmark
+endpoints against denial-of-service floods.
+"""
+
+import os
+import time
+import threading
+from collections import defaultdict, deque
+from typing import Tuple
+from fastapi import Request
+from fastapi.responses import JSONResponse
+from starlette.middleware.base import BaseHTTPMiddleware
+
+_MAX_TRACKED_KEYS = 10_000
+_TRUST_PROXY_HEADERS = (os.getenv("TRUST_PROXY_HEADERS") or "false").strip().lower() in ("1", "true", "yes")
+
+
+class SlidingWindowRateLimiter:
+    def __init__(self):
+        self._buckets = defaultdict(deque)
+        self._lock = threading.Lock()
+        self._last_evict = time.monotonic()
+
+    def _evict_stale_locked(self, now: float, max_age: float = 120.0):
+        if len(self._buckets) < 500 and (now - self._last_evict) < 60.0:
+            return
+        self._last_evict = now
+        stale_keys = [
+            k for k, q in self._buckets.items()
+            if not q or (now - q[-1]) > max_age
+        ]
+        for k in stale_keys:
+            self._buckets.pop(k, None)
+        # Hard cap to prevent OOM DoS under spoofed/distributed IP floods
+        if len(self._buckets) > _MAX_TRACKED_KEYS:
+            ordered = sorted(self._buckets.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0)
+            for k, _ in ordered[: len(self._buckets) - (_MAX_TRACKED_KEYS // 2)]:
+                self._buckets.pop(k, None)
+
+    def check(self, key: str, limit: int, window_seconds: int) -> Tuple[bool, int]:
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            self._evict_stale_locked(now, max_age=max(120.0, float(window_seconds) * 2))
+            q = self._buckets[key]
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if len(q) >= limit:
+                retry_after = max(1, int(window_seconds - (now - q[0])))
+                return False, retry_after
+            q.append(now)
+            return True, 0
+
+    def reset(self):
+        with self._lock:
+            self._buckets.clear()
+
+
+rate_limiter = SlidingWindowRateLimiter()
+
+
+def _client_ip(request: Request) -> str:
+    peer = request.client.host if (request.client and request.client.host) else "unknown"
+    # Never trust spoofable leftmost X-Forwarded-For unless explicitly behind a trusted reverse proxy
+    if _TRUST_PROXY_HEADERS or peer in ("127.0.0.1", "::1"):
+        fwd = request.headers.get("x-forwarded-for", "")
+        if fwd:
+            hops = [h.strip() for h in fwd.split(",") if h.strip()]
+            if hops:
+                # Use rightmost proxy-appended client hop rather than attacker-controlled leftmost header
+                return hops[-1]
+    return peer
+
+
+def _policy_for_path(path: str, method: str) -> Tuple[str, int, int]:
+    """Returns (bucket_name, max_requests, window_seconds)."""
+    if method == "OPTIONS":
+        return ("exempt", 0, 0)
+    if path in ("/health", "/api/v1/health"):
+        return ("health", 300, 60)
+    if path.startswith("/api/v1/auth/") and method == "POST":
+        return ("auth", 15, 60)
+    if path in (
+        "/api/v1/screenings",
+        "/api/v1/sinbad/analyze-wound",
+        "/api/v1/telemetry/benchmark",
+        "/api/v1/thermal/predict",
+        "/api/v1/thermal/predict-base64",
+    ) and method == "POST":
+        return ("ml_heavy", 25, 60)
+    return ("general", 240, 60)
+
+
+class RateLimitMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        bucket, limit, window = _policy_for_path(request.url.path, request.method)
+        if bucket != "exempt" and limit > 0:
+            ip = _client_ip(request)
+            allowed, retry_after = rate_limiter.check(f"{bucket}:{ip}", limit, window)
+            if not allowed:
+                return JSONResponse(
+                    status_code=429,
+                    content={
+                        "detail": "Too many requests. Please slow down and try again shortly.",
+                        "retryAfterSeconds": retry_after,
+                    },
+                    headers={"Retry-After": str(retry_after)},
+                )
+        return await call_next(request)

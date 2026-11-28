@@ -20,6 +20,7 @@ interface Props {
   placeholder?: string;
   style?: any;
   allowFuture?: boolean;
+  showAgeHint?: boolean;
   maximumDate?: Date;
   minimumDate?: Date;
 }
@@ -31,18 +32,21 @@ export const IsoDatePickerField: React.FC<Props> = ({
   placeholder = 'YYYY-MM-DD',
   style,
   allowFuture = false,
+  showAgeHint,
   maximumDate,
   minimumDate,
 }) => {
+  const shouldShowAgeHint = showAgeHint !== undefined ? showAgeHint : !allowFuture;
   const { language } = useApp();
   const t = getDictionary(language);
 
   const [showNativePicker, setShowNativePicker] = useState(false);
   const [showCustomModal, setShowCustomModal] = useState(false);
 
-  // Parse existing value or fallback to a sensible adult default (e.g., 1985-06-15)
+  // Parse existing value or fallback to today (when future allowed) or adult default for DOB
   const parseDate = (str: string): Date => {
-    if (!str) return new Date(1985, 5, 15);
+    const fallback = allowFuture ? new Date() : new Date(1985, 5, 15);
+    if (!str) return fallback;
     const parts = str.split('-');
     if (parts.length === 3) {
       const y = parseInt(parts[0], 10);
@@ -53,7 +57,7 @@ export const IsoDatePickerField: React.FC<Props> = ({
       }
     }
     const d = new Date(str);
-    return isNaN(d.getTime()) ? new Date(1985, 5, 15) : d;
+    return isNaN(d.getTime()) ? fallback : d;
   };
 
   const currentDate = parseDate(value);
@@ -69,8 +73,11 @@ export const IsoDatePickerField: React.FC<Props> = ({
 
   // Robust cross-platform handler supporting both (event, date) signatures without throwing
   const handlePickerChange = (event: any, selectedDate?: Date) => {
-    setShowNativePicker(false);
+    if (Platform.OS !== 'ios') {
+      setShowNativePicker(false);
+    }
     if (event?.type === 'dismissed') {
+      setShowNativePicker(false);
       return;
     }
 
@@ -116,9 +123,9 @@ export const IsoDatePickerField: React.FC<Props> = ({
     }
   };
 
-  // Calculate age if valid
+  // Calculate age only when this picker represents a Date of Birth (never for appointment dates)
   let calculatedAge: number | null = null;
-  if (value && /^\d{4}-\d{2}-\d{2}$/.test(value)) {
+  if (shouldShowAgeHint && value && /^\d{4}-\d{2}-\d{2}$/.test(value)) {
     const [y, m, d] = value.split('-').map(Number);
     const today = new Date();
     let age = today.getFullYear() - y;
@@ -144,10 +151,18 @@ export const IsoDatePickerField: React.FC<Props> = ({
   }, [value]);
 
   const maxYearAllowed = allowFuture ? new Date().getFullYear() + 5 : new Date().getFullYear();
+  const maxDaysInMonth = new Date(modalYear, modalMonth, 0).getDate();
+
+  useEffect(() => {
+    if (modalDay > maxDaysInMonth) {
+      setModalDay(maxDaysInMonth);
+    }
+  }, [modalYear, modalMonth, maxDaysInMonth, modalDay]);
 
   const commitCustomModal = () => {
+    const safeDay = Math.min(modalDay, maxDaysInMonth);
     const mStr = String(modalMonth).padStart(2, '0');
-    const dStr = String(modalDay).padStart(2, '0');
+    const dStr = String(safeDay).padStart(2, '0');
     onChange(`${modalYear}-${mStr}-${dStr}`);
     setShowCustomModal(false);
   };
@@ -309,16 +324,16 @@ export const IsoDatePickerField: React.FC<Props> = ({
                 <View style={styles.stepperRow}>
                   <TouchableOpacity
                     style={styles.stepBtn}
-                    onPress={() => setModalDay((d) => (d > 1 ? d - 1 : 31))}
+                    onPress={() => setModalDay((d) => (d > 1 ? d - 1 : maxDaysInMonth))}
                   >
                     <Ionicons name="remove" size={15} color={Colors.textPrimary} />
                   </TouchableOpacity>
                   <Text style={styles.stepValue}>
-                    {String(modalDay).padStart(2, '0')}
+                    {String(Math.min(modalDay, maxDaysInMonth)).padStart(2, '0')}
                   </Text>
                   <TouchableOpacity
                     style={styles.stepBtn}
-                    onPress={() => setModalDay((d) => (d < 31 ? d + 1 : 1))}
+                    onPress={() => setModalDay((d) => (d < maxDaysInMonth ? d + 1 : 1))}
                   >
                     <Ionicons name="add" size={15} color={Colors.textPrimary} />
                   </TouchableOpacity>

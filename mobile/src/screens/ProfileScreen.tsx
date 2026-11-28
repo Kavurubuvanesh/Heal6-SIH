@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Alert, ScrollView, StyleSheet, Switch, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { Alert, KeyboardAvoidingView, Modal, Platform, ScrollView, StyleSheet, Switch, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { BottomTabScreenProps } from '@react-navigation/bottom-tabs';
@@ -11,6 +11,8 @@ import { AppStorage, Language } from '../services/appStorage';
 import { getDictionary } from '../constants/i18n';
 import { UserProfile } from '../types/profile.types';
 import { AuthService } from '../api/authService';
+import { OfflineStorage } from '../services/offlineStorage';
+import { OfflineSyncQueue } from '../services/offlineSyncQueue';
 
 import { IsoDatePickerField } from '../components/common/IsoDatePickerField';
 
@@ -40,6 +42,8 @@ export const ProfileScreen = ({ navigation }: Props) => {
   const { language, setLanguage, profile, setProfile, refreshProfile, signOut } = useApp();
   const t = getDictionary(language);
   const [draft, setDraft] = useState<UserProfile>(profile || defaults);
+  const [privacyOpen, setPrivacyOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
     refreshProfile();
@@ -69,9 +73,43 @@ export const ProfileScreen = ({ navigation }: Props) => {
     root?.replace(ROUTES.AUTH);
   };
 
+  const confirmDeleteAccount = () => {
+    Alert.alert(
+      'Delete Account & Clinical Data?',
+      'This will permanently erase your account, profile, screening reports, photos, and appointments from the Heal6 server. This action cannot be undone.',
+      [
+        { text: t.cancel || 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete Permanently',
+          style: 'destructive',
+          onPress: async () => {
+            setDeleting(true);
+            try {
+              const deletedEmail = profile?.email || draft.email || null;
+              await AuthService.deleteAccount();
+              await Promise.all([
+                OfflineStorage.clearUserAssessments(deletedEmail).catch(() => {}),
+                OfflineSyncQueue.clearAllForUser(deletedEmail).catch(() => {}),
+              ]);
+              await signOut();
+              const root = navigation.getParent<NativeStackNavigationProp<RootStackParamList>>();
+              root?.replace(ROUTES.AUTH);
+            } catch (e: any) {
+              Alert.alert('Deletion Failed', e?.response?.data?.detail || 'Could not delete account right now. Please try again.');
+            } finally {
+              setDeleting(false);
+            }
+          },
+        },
+      ]
+    );
+  };
+
   return (
+    <KeyboardAvoidingView style={styles.container} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
     <ScrollView
       style={styles.container}
+      keyboardShouldPersistTaps="handled"
       contentContainerStyle={[
         styles.content,
         {
@@ -247,6 +285,31 @@ export const ProfileScreen = ({ navigation }: Props) => {
         </TouchableOpacity>
       </View>
 
+      {/* Privacy & Data Rights */}
+      <View style={styles.card}>
+        <Text style={styles.sectionTitle}>Privacy & Data Rights</Text>
+        <TouchableOpacity
+          style={styles.policyBtn}
+          onPress={() => setPrivacyOpen(true)}
+          activeOpacity={0.85}
+        >
+          <Ionicons name="shield-checkmark-outline" size={19} color={Colors.primaryDark} />
+          <Text style={styles.policyText}>Privacy Policy & Screening Notice</Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={styles.deleteBtn}
+          disabled={deleting}
+          onPress={confirmDeleteAccount}
+          activeOpacity={0.85}
+        >
+          <Ionicons name="trash-outline" size={19} color="#B91C1C" />
+          <Text style={styles.deleteText}>
+            {deleting ? 'Deleting Account...' : 'Delete My Account & All Data'}
+          </Text>
+        </TouchableOpacity>
+      </View>
+
       {/* Account / Logout */}
       <View style={styles.card}>
         <Text style={styles.sectionTitle}>Account</Text>
@@ -264,7 +327,32 @@ export const ProfileScreen = ({ navigation }: Props) => {
           <Text style={styles.logoutText}>{t.logout}</Text>
         </TouchableOpacity>
       </View>
+
+      <Modal
+        visible={privacyOpen}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setPrivacyOpen(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <Text style={styles.sectionTitle}>Privacy Policy & Clinical Notice</Text>
+            <ScrollView style={{ maxHeight: 300, marginBottom: 14 }}>
+              <Text style={styles.modalBody}>
+                • Screening Aid Only: Heal6 is a visual triage and clinical communication tool — never a replacement for an in-person medical diagnosis or emergency care.{'\n\n'}
+                • Secure Storage: Your login credentials are protected in device secure storage, and report images/PDFs require signed access tokens.{'\n\n'}
+                • Clinician Access & Audit Trail: Only authenticated clinic staff can review your submitted screenings, and all chart reviews and exports are logged.{'\n\n'}
+                • Full Data Deletion: Use "Delete My Account & All Data" at any time to permanently erase your account, profile, screening history, appointments, and stored scan files.
+              </Text>
+            </ScrollView>
+            <TouchableOpacity style={styles.saveBtn} onPress={() => setPrivacyOpen(false)}>
+              <Text style={styles.saveText}>Close</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
     </ScrollView>
+    </KeyboardAvoidingView>
   );
 };
 
@@ -395,6 +483,42 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   logoutText: { color: Colors.danger, fontWeight: '900' },
+  policyBtn: {
+    height: 46,
+    borderRadius: 12,
+    backgroundColor: Colors.primaryLight,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    marginBottom: 10,
+  },
+  policyText: { color: Colors.primaryDark, fontWeight: '800', fontSize: 13 },
+  deleteBtn: {
+    height: 46,
+    borderRadius: 12,
+    backgroundColor: '#FEF2F2',
+    borderWidth: 1,
+    borderColor: '#FECACA',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+  },
+  deleteText: { color: '#B91C1C', fontWeight: '900', fontSize: 13 },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(15, 23, 42, 0.55)',
+    justifyContent: 'center',
+    padding: 20,
+  },
+  modalCard: {
+    backgroundColor: Colors.white,
+    borderRadius: 20,
+    padding: 20,
+    maxHeight: '80%',
+  },
+  modalBody: { fontSize: 13, lineHeight: 20, color: Colors.textSecondary },
 });
 
 export default ProfileScreen;

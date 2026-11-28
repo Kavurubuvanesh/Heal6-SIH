@@ -10,17 +10,18 @@ Endpoints for multi-center privacy-preserving clinical AI aggregation:
 6. POST /api/v1/federated/reset: Resets simulation state for demonstration.
 """
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 from typing import Dict, Any, List, Optional
 import json
 
+from app.core.security import get_current_doctor
 from app.ml_engine.federated_engine import (
     get_federated_coordinator,
     FEDERATED_SIGNING_SECRET
 )
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(get_current_doctor)])
 
 
 class ClientUpdatePayload(BaseModel):
@@ -57,11 +58,11 @@ async def get_federated_status():
             "clipping_threshold": coord.dp_engine.clipping_threshold,
             "status": "OPTIMAL_GUARANTEE" if coord.dp_engine.consumed_epsilon < coord.dp_engine.target_epsilon else "BUDGET_EXHAUSTED"
         },
-        "privacy_compliance": {
-            "hipaa_safe_harbor": True,
-            "gdpr_article_9": True,
-            "disha_india_compliant": True,
-            "raw_phi_transmitted": False
+        "privacy_architecture": {
+            "raw_phi_transmitted": False,
+            "gradient_clipping_enabled": True,
+            "differential_privacy_simulation": True,
+            "certification_status": "Architecture simulation — independent regulatory audit pending"
         }
     }
 
@@ -96,10 +97,10 @@ async def initiate_round():
             "success": True,
             "data": round_result
         }
-    except Exception as e:
+    except Exception:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Federated Round Execution Error: {str(e)}"
+            detail="Federated round execution failed."
         )
 
 

@@ -26,8 +26,17 @@ backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if backend_dir not in sys.path:
     sys.path.insert(0, backend_dir)
 
+# Ensure isolated test database when executed directly
+if "DATABASE_URL" not in os.environ:
+    import tempfile as _tf
+    _tmp_db = os.path.join(_tf.mkdtemp(prefix="heal6_fhir_test_"), "test.db").replace("\\", "/")
+    os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{_tmp_db}"
+    os.environ["HEAL6_PATIENT_DB_PATH"] = _tmp_db
+    os.environ["HEAL6_FORCE_SQLITE_PATIENT_DB"] = "1"
+
 from app.main import app
-from app.core.database import init_db, AsyncSessionLocal
+from app.core.security import create_access_token
+from app.core.database import init_db, AsyncSessionLocal, engine as _fhir_engine
 from app.crud.crud_patient import get_patient_by_id
 from app.api.routes_patients import add_or_update_patient_in_db
 from app.crud.crud_assessment import get_patient_latest_assessment
@@ -109,12 +118,18 @@ async def test_fhir_bundle_serializer():
             assert validated_bundle.resourceType == "Bundle"
             assert len(validated_bundle.entry) == len(bundle_dict["entry"])
 
-            # 3. LOINC & SNOMED CT Terminology Validation
+            # 3. HL7 FHIR R4 Document Bundle Composition & Terminology Validation
             resource_types = [e["resource"]["resourceType"] for e in bundle_dict["entry"]]
+            assert resource_types[0] == "Composition", "FHIR R4 document Bundle entry[0] MUST be Composition"
             assert "DiagnosticReport" in resource_types
             assert "Patient" in resource_types
             assert "Condition" in resource_types
             assert resource_types.count("Observation") >= 7
+            # Verify all fullUrl entries are valid RFC 4122 urn:uuid URIs
+            import uuid as _uuid_mod
+            for e in bundle_dict["entry"]:
+                assert e["fullUrl"].startswith("urn:uuid:")
+                _uuid_mod.UUID(e["fullUrl"].replace("urn:uuid:", ""))
 
             # Check LOINC Wound Area
             obs_codes = []
@@ -137,10 +152,14 @@ async def test_fhir_endpoints():
         await add_or_update_patient_in_db(db, TEST_PATIENT_PAYLOAD)
 
     try:
+        doc_token = create_access_token(
+            data={"sub": "dr.sharma@heal6.health", "name": "Dr. Sharma", "role": "Attending Specialist"}
+        )
+        hdrs = {"Authorization": f"Bearer {doc_token}"}
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             # 1. Test FHIR Patient Resource
-            resp_patient = await client.get("/api/v1/fhir/Patient/DFU-TEST-8842")
+            resp_patient = await client.get("/api/v1/fhir/Patient/DFU-TEST-8842", headers=hdrs)
             assert resp_patient.status_code == 200
             patient_data = resp_patient.json()
             assert patient_data["resourceType"] == "Patient"
@@ -148,23 +167,24 @@ async def test_fhir_endpoints():
             assert "Robert Vance" in patient_data["name"][0]["text"]
 
             # 2. Test FHIR DiagnosticReport Resource
-            resp_report = await client.get("/api/v1/fhir/DiagnosticReport/DFU-TEST-8842")
+            resp_report = await client.get("/api/v1/fhir/DiagnosticReport/DFU-TEST-8842", headers=hdrs)
             assert resp_report.status_code == 200
             report_data = resp_report.json()
             assert report_data["resourceType"] == "DiagnosticReport"
-            assert report_data["code"]["coding"][0]["code"] == "72230-6"
+            assert report_data["code"]["coding"][0]["code"] == "39135-9"
             assert "SINBAD Score" in report_data["conclusion"]
 
             # 3. Test Full FHIR Bundle Endpoint
-            resp_bundle = await client.get("/api/v1/fhir/Bundle/DFU-TEST-8842")
+            resp_bundle = await client.get("/api/v1/fhir/Bundle/DFU-TEST-8842", headers=hdrs)
             assert resp_bundle.status_code == 200
             assert resp_bundle.headers["content-type"].startswith("application/fhir+json")
             bundle_data = resp_bundle.json()
             assert bundle_data["resourceType"] == "Bundle"
             assert bundle_data["type"] == "document"
+            assert bundle_data["entry"][0]["resource"]["resourceType"] == "Composition"
 
             # 4. Test FHIR Bundle Download Endpoint
-            resp_dl = await client.get("/api/v1/fhir/Bundle/DFU-TEST-8842/download")
+            resp_dl = await client.get("/api/v1/fhir/Bundle/DFU-TEST-8842/download", headers=hdrs)
             assert resp_dl.status_code == 200
             assert "attachment" in resp_dl.headers.get("content-disposition", "")
     finally:
@@ -172,11 +192,16 @@ async def test_fhir_endpoints():
 
 
 if __name__ == "__main__":
-    print("================================================================")
-    print("🔬 RUNNING HEAL6 HL7 / FHIR R4 INTEROPERABILITY TEST SUITE")
-    print("================================================================")
-    asyncio.run(test_fhir_bundle_serializer())
-    asyncio.run(test_fhir_endpoints())
-    print("================================================================")
-    print("🎉 ALL HL7 / FHIR R4 TESTS PASSED PERFECTLY!")
-    print("================================================================")
+    async def _run_all():
+        try:
+            print("================================================================")
+            print("🔬 RUNNING HEAL6 HL7 / FHIR R4 INTEROPERABILITY TEST SUITE")
+            print("================================================================")
+            await test_fhir_bundle_serializer()
+            await test_fhir_endpoints()
+            print("================================================================")
+            print("🎉 ALL HL7 / FHIR R4 TESTS PASSED PERFECTLY!")
+            print("================================================================")
+        finally:
+            await _fhir_engine.dispose()
+    asyncio.run(_run_all())

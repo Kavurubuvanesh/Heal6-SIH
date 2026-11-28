@@ -1,22 +1,45 @@
+"""
+Unified Dual-Engine Clinical & Patient Database Layer
+=====================================================
+Supports BOTH:
+  - Local Development: SQLite (`heal6_clinical.db` with WAL + busy_timeout)
+  - Public Cloud Production: PostgreSQL / Supabase (`DATABASE_URL=postgresql://...`)
+
+All 9 operational tables (users, profiles, mobile_reports, appointments,
+pdf_tokens, doctor_reviews, clinical_audit_log, password_reset_codes,
+vascular_referrals) now share the SAME PostgreSQL database as the 4 SQLAlchemy
+ORM tables in cloud deployments so zero data is lost on container restarts.
+"""
+
 import json
 import os
+import re
 import sqlite3
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Optional, Dict, List
 
-# Locate the clinical database in the backend directory
-DB_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-DB_PATH = os.path.join(DB_DIR, 'heal6_clinical.db')
+from sqlalchemy import create_engine, text as sa_text
+from app.core.config import settings
 
-SCHEMA = '''
+# Locate local fallback DB (used when DATABASE_URL is SQLite)
+DB_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+DB_PATH = os.getenv("HEAL6_PATIENT_DB_PATH", os.path.join(DB_DIR, "heal6_clinical.db"))
+
+# Use PostgreSQL automatically whenever DATABASE_URL points to Postgres (unless a test explicitly overrides HEAL6_PATIENT_DB_PATH)
+_USE_POSTGRES = settings.is_postgres and not os.getenv("HEAL6_FORCE_SQLITE_PATIENT_DB")
+_PG_ENGINE = None
+
+SQLITE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   email TEXT UNIQUE NOT NULL,
   name TEXT NOT NULL,
   password_hash TEXT,
-  auth_provider TEXT NOT NULL DEFAULT 'test',
+  auth_provider TEXT NOT NULL DEFAULT 'email',
   google_sub TEXT UNIQUE,
+  consent_accepted_at TEXT DEFAULT '',
   created_at TEXT NOT NULL
 );
 
@@ -42,7 +65,7 @@ CREATE TABLE IF NOT EXISTS profiles (
 
 CREATE TABLE IF NOT EXISTS mobile_reports (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  user_id INTEGER NOT NULL,
+  user_id INTEGER,
   report_number TEXT UNIQUE NOT NULL,
   assessment_id TEXT UNIQUE NOT NULL,
   patient_identifier TEXT NOT NULL,
@@ -56,10 +79,14 @@ CREATE TABLE IF NOT EXISTS mobile_reports (
 
 CREATE TABLE IF NOT EXISTS appointments (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  user_id INTEGER NOT NULL,
+  user_id INTEGER,
+  patient_identifier TEXT DEFAULT '',
+  patient_name TEXT DEFAULT '',
   reason TEXT NOT NULL,
   preferred_date TEXT NOT NULL,
+  preferred_time TEXT DEFAULT '',
   notes TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'CONFIRMED',
   created_at TEXT NOT NULL,
   FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
 );
@@ -83,18 +110,256 @@ CREATE TABLE IF NOT EXISTS doctor_reviews (
   call_back_days INTEGER,
   created_at TEXT NOT NULL
 );
-'''
 
-import time
+CREATE TABLE IF NOT EXISTS clinical_audit_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  actor_role TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  actor_name TEXT NOT NULL DEFAULT '',
+  action TEXT NOT NULL,
+  resource_type TEXT NOT NULL DEFAULT '',
+  resource_id TEXT NOT NULL DEFAULT '',
+  details_json TEXT NOT NULL DEFAULT '{}',
+  ip_address TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS password_reset_codes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL,
+  email TEXT NOT NULL,
+  code_hash TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  used INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS vascular_referrals (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  referral_code TEXT NOT NULL UNIQUE,
+  patient_id TEXT NOT NULL,
+  patient_name TEXT,
+  department TEXT NOT NULL,
+  department_label TEXT NOT NULL,
+  priority TEXT NOT NULL,
+  clinical_notes TEXT NOT NULL,
+  physician_name TEXT NOT NULL,
+  sinbad_score INTEGER DEFAULT 0,
+  wound_area_cm2 REAL DEFAULT 0.0,
+  infection_risk_percent REAL DEFAULT 0.0,
+  location_label TEXT,
+  status TEXT NOT NULL DEFAULT 'DISPATCHED',
+  fhir_json TEXT,
+  created_at TEXT NOT NULL
+);
+"""
+
+POSTGRES_STATEMENTS = [
+    """CREATE TABLE IF NOT EXISTS users (
+      id BIGSERIAL PRIMARY KEY,
+      email TEXT UNIQUE NOT NULL,
+      name TEXT NOT NULL,
+      password_hash TEXT,
+      auth_provider TEXT NOT NULL DEFAULT 'email',
+      google_sub TEXT UNIQUE,
+      consent_accepted_at TEXT DEFAULT '',
+      created_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS profiles (
+      user_id BIGINT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL DEFAULT '',
+      age TEXT NOT NULL DEFAULT '',
+      gender TEXT NOT NULL DEFAULT '',
+      date_of_birth TEXT NOT NULL DEFAULT '',
+      height_cm TEXT NOT NULL DEFAULT '',
+      weight_kg TEXT NOT NULL DEFAULT '',
+      blood_group TEXT NOT NULL DEFAULT '',
+      diabetes_type TEXT NOT NULL DEFAULT 'type2',
+      diabetes_duration_years TEXT NOT NULL DEFAULT '',
+      previous_ulcer INTEGER NOT NULL DEFAULT 0,
+      symptoms TEXT NOT NULL DEFAULT '',
+      allergies TEXT NOT NULL DEFAULT '',
+      phone TEXT NOT NULL DEFAULT '',
+      emergency_contact TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS mobile_reports (
+      id BIGSERIAL PRIMARY KEY,
+      user_id BIGINT REFERENCES users(id) ON DELETE CASCADE,
+      report_number TEXT UNIQUE NOT NULL,
+      assessment_id TEXT UNIQUE NOT NULL,
+      patient_identifier TEXT NOT NULL,
+      generated_at TEXT NOT NULL,
+      image_path TEXT NOT NULL,
+      latitude DOUBLE PRECISION,
+      longitude DOUBLE PRECISION,
+      payload_json TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS appointments (
+      id BIGSERIAL PRIMARY KEY,
+      user_id BIGINT REFERENCES users(id) ON DELETE CASCADE,
+      patient_identifier TEXT DEFAULT '',
+      patient_name TEXT DEFAULT '',
+      reason TEXT NOT NULL,
+      preferred_date TEXT NOT NULL,
+      preferred_time TEXT DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'CONFIRMED',
+      created_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS pdf_tokens (
+      token TEXT PRIMARY KEY,
+      report_number TEXT NOT NULL,
+      expires_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS doctor_reviews (
+      id BIGSERIAL PRIMARY KEY,
+      patient_identifier TEXT NOT NULL,
+      report_number TEXT,
+      physician_name TEXT NOT NULL,
+      doctor_notes TEXT,
+      review_status TEXT NOT NULL,
+      prescriptions_json TEXT,
+      precautions_json TEXT,
+      follow_up_date TEXT,
+      call_back_days INTEGER,
+      created_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS clinical_audit_log (
+      id BIGSERIAL PRIMARY KEY,
+      actor_role TEXT NOT NULL,
+      actor_id TEXT NOT NULL,
+      actor_name TEXT NOT NULL DEFAULT '',
+      action TEXT NOT NULL,
+      resource_type TEXT NOT NULL DEFAULT '',
+      resource_id TEXT NOT NULL DEFAULT '',
+      details_json TEXT NOT NULL DEFAULT '{}',
+      ip_address TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS password_reset_codes (
+      id BIGSERIAL PRIMARY KEY,
+      user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      email TEXT NOT NULL,
+      code_hash TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      used INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS vascular_referrals (
+      id BIGSERIAL PRIMARY KEY,
+      referral_code TEXT NOT NULL UNIQUE,
+      patient_id TEXT NOT NULL,
+      patient_name TEXT,
+      department TEXT NOT NULL,
+      department_label TEXT NOT NULL,
+      priority TEXT NOT NULL,
+      clinical_notes TEXT NOT NULL,
+      physician_name TEXT NOT NULL,
+      sinbad_score INTEGER DEFAULT 0,
+      wound_area_cm2 DOUBLE PRECISION DEFAULT 0.0,
+      infection_risk_percent DOUBLE PRECISION DEFAULT 0.0,
+      location_label TEXT,
+      status TEXT NOT NULL DEFAULT 'DISPATCHED',
+      fhir_json TEXT,
+      created_at TEXT NOT NULL
+    )""",
+]
+
+# Tables that have an auto-generated numeric `id` column (for Postgres INSERT ... RETURNING id)
+_TABLES_WITH_ID = {
+    "users",
+    "mobile_reports",
+    "appointments",
+    "doctor_reviews",
+    "clinical_audit_log",
+    "password_reset_codes",
+    "vascular_referrals",
+}
+
+
+class RowDict(dict):
+    """Dict-like row supporting both row['col'], row[0], and row.keys() cleanly across SQLite and Postgres."""
+
+    def __init__(self, mapping: Dict[str, Any]):
+        super().__init__(mapping)
+        self._values = list(mapping.values())
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return self._values[key]
+        return super().__getitem__(key)
+
+
+def _get_pg_engine():
+    global _PG_ENGINE
+    if _PG_ENGINE is None:
+        _PG_ENGINE = create_engine(
+            settings.sync_database_url,
+            pool_size=5,
+            max_overflow=10,
+            pool_pre_ping=True,
+            pool_recycle=300,
+            future=True,
+        )
+    return _PG_ENGINE
+
+
+def _translate_sql_for_postgres(sql: str, params: tuple, want_returning_id: bool = False):
+    """
+    Safely converts SQLite-style `?` placeholders and `INSERT OR IGNORE` statements
+    to PostgreSQL-compatible SQLAlchemy named parameters (`:p0`, `:p1`, ...).
+    """
+    pg_sql = sql.strip()
+    is_insert_or_ignore = bool(re.match(r"^INSERT\s+OR\s+IGNORE\s+INTO\s+", pg_sql, re.IGNORECASE))
+    if is_insert_or_ignore:
+        pg_sql = re.sub(r"^INSERT\s+OR\s+IGNORE\s+INTO\s+", "INSERT INTO ", pg_sql, count=1, flags=re.IGNORECASE)
+
+    # Convert double-quoted empty strings `!= ""` to single-quoted `!= ''`
+    pg_sql = pg_sql.replace('!= ""', "!= ''").replace('= ""', "= ''")
+
+    # Replace `?` placeholders outside single-quoted string literals
+    out_chars: List[str] = []
+    in_single_quote = False
+    p_idx = 0
+    i = 0
+    n = len(pg_sql)
+    while i < n:
+        ch = pg_sql[i]
+        if ch == "'":
+            in_single_quote = not in_single_quote
+            out_chars.append(ch)
+        elif ch == "?" and not in_single_quote:
+            out_chars.append(f":p{p_idx}")
+            p_idx += 1
+        else:
+            out_chars.append(ch)
+        i += 1
+    pg_sql = "".join(out_chars)
+
+    if is_insert_or_ignore and "ON CONFLICT" not in pg_sql.upper():
+        pg_sql = f"{pg_sql} ON CONFLICT DO NOTHING"
+
+    if want_returning_id and pg_sql.upper().startswith("INSERT INTO") and "RETURNING" not in pg_sql.upper():
+        m = re.match(r"^INSERT\s+INTO\s+([A-Za-z0-9_]+)", pg_sql, re.IGNORECASE)
+        if m and m.group(1).lower() in _TABLES_WITH_ID:
+            pg_sql = f"{pg_sql} RETURNING id"
+
+    bind_dict = {f"p{idx}": val for idx, val in enumerate(params)}
+    return pg_sql, bind_dict
+
 
 @contextmanager
 def connect():
+    """Low-level SQLite connection context manager (for local SQLite operations)."""
     conn = sqlite3.connect(DB_PATH, timeout=60.0)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA busy_timeout=60000;")
+        conn.execute("PRAGMA foreign_keys=ON;")
     except Exception:
         pass
     try:
@@ -102,11 +367,115 @@ def connect():
     finally:
         conn.close()
 
+
 def init_patient_db():
+    """Initializes all 9 clinical/patient operational tables on either PostgreSQL or SQLite."""
+    if _USE_POSTGRES:
+        eng = _get_pg_engine()
+        with eng.begin() as conn:
+            for stmt in POSTGRES_STATEMENTS:
+                conn.execute(sa_text(stmt))
+            for col_sql in [
+                "ALTER TABLE appointments ADD COLUMN IF NOT EXISTS patient_identifier TEXT DEFAULT ''",
+                "ALTER TABLE appointments ADD COLUMN IF NOT EXISTS patient_name TEXT DEFAULT ''",
+                "ALTER TABLE appointments ADD COLUMN IF NOT EXISTS preferred_time TEXT DEFAULT ''",
+                "ALTER TABLE appointments ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'CONFIRMED'",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS consent_accepted_at TEXT DEFAULT ''",
+            ]:
+                try:
+                    conn.execute(sa_text(col_sql))
+                except Exception:
+                    pass
+        return
+
     for attempt in range(5):
         try:
             with connect() as conn:
-                conn.executescript(SCHEMA)
+                conn.executescript(SQLITE_SCHEMA)
+                for col_sql in [
+                    "ALTER TABLE appointments ADD COLUMN patient_identifier TEXT DEFAULT ''",
+                    "ALTER TABLE appointments ADD COLUMN patient_name TEXT DEFAULT ''",
+                    "ALTER TABLE appointments ADD COLUMN preferred_time TEXT DEFAULT ''",
+                    "ALTER TABLE appointments ADD COLUMN status TEXT NOT NULL DEFAULT 'CONFIRMED'",
+                    "ALTER TABLE users ADD COLUMN consent_accepted_at TEXT DEFAULT ''",
+                ]:
+                    try:
+                        conn.execute(col_sql)
+                    except sqlite3.OperationalError:
+                        pass
+
+                # Migrate legacy mobile_reports table if user_id still has NOT NULL constraint
+                cols = conn.execute("PRAGMA table_info(mobile_reports)").fetchall()
+                user_id_col = next((c for c in cols if c["name"] == "user_id"), None)
+                if user_id_col and user_id_col["notnull"] == 1:
+                    conn.execute("PRAGMA foreign_keys=OFF;")
+                    conn.executescript(
+                        """
+                        CREATE TABLE mobile_reports_new (
+                          id INTEGER PRIMARY KEY AUTOINCREMENT,
+                          user_id INTEGER,
+                          report_number TEXT UNIQUE NOT NULL,
+                          assessment_id TEXT UNIQUE NOT NULL,
+                          patient_identifier TEXT NOT NULL,
+                          generated_at TEXT NOT NULL,
+                          image_path TEXT NOT NULL,
+                          latitude REAL,
+                          longitude REAL,
+                          payload_json TEXT NOT NULL,
+                          FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+                        );
+                        INSERT INTO mobile_reports_new(
+                          id, user_id, report_number, assessment_id, patient_identifier,
+                          generated_at, image_path, latitude, longitude, payload_json
+                        )
+                        SELECT id, user_id, report_number, assessment_id, patient_identifier,
+                               generated_at, image_path, latitude, longitude, payload_json
+                        FROM mobile_reports;
+                        DROP TABLE mobile_reports;
+                        ALTER TABLE mobile_reports_new RENAME TO mobile_reports;
+                        """
+                    )
+                    conn.execute("PRAGMA foreign_keys=ON;")
+
+                # Migrate legacy appointments table if user_id still has NOT NULL constraint (allows walk-in Patient Web bookings!)
+                appt_cols = conn.execute("PRAGMA table_info(appointments)").fetchall()
+                appt_uid_col = next((c for c in appt_cols if c["name"] == "user_id"), None)
+                if appt_uid_col and appt_uid_col["notnull"] == 1:
+                    conn.execute("PRAGMA foreign_keys=OFF;")
+                    conn.executescript(
+                        """
+                        CREATE TABLE appointments_new (
+                          id INTEGER PRIMARY KEY AUTOINCREMENT,
+                          user_id INTEGER,
+                          patient_identifier TEXT DEFAULT '',
+                          patient_name TEXT DEFAULT '',
+                          reason TEXT NOT NULL,
+                          preferred_date TEXT NOT NULL,
+                          preferred_time TEXT DEFAULT '',
+                          notes TEXT NOT NULL DEFAULT '',
+                          status TEXT NOT NULL DEFAULT 'CONFIRMED',
+                          created_at TEXT NOT NULL,
+                          FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+                        );
+                        INSERT INTO appointments_new(
+                          id, user_id, patient_identifier, patient_name, reason,
+                          preferred_date, preferred_time, notes, status, created_at
+                        )
+                        SELECT id, user_id,
+                               COALESCE(patient_identifier, ''),
+                               COALESCE(patient_name, ''),
+                               reason, preferred_date,
+                               COALESCE(preferred_time, ''),
+                               COALESCE(notes, ''),
+                               COALESCE(status, 'CONFIRMED'),
+                               created_at
+                        FROM appointments;
+                        DROP TABLE appointments;
+                        ALTER TABLE appointments_new RENAME TO appointments;
+                        """
+                    )
+                    conn.execute("PRAGMA foreign_keys=ON;")
+
                 conn.commit()
                 break
         except sqlite3.OperationalError as e:
@@ -115,7 +484,50 @@ def init_patient_db():
                 continue
             raise
 
+
+def resolve_mobile_user_id(patient_identifier: str, patient_name: str = "") -> Optional[int]:
+    """
+    Resolves the authenticated mobile user_id owning a given patient_identifier (MRN)
+    strictly by exact MRN/canonical ID (never by fuzzy/name-only matching, which can
+    leak clinic scans onto another patient who shares the same name).
+    """
+    pid = (patient_identifier or "").strip()
+    if pid:
+        row = fetchone(
+            "SELECT user_id FROM mobile_reports WHERE patient_identifier = ? AND user_id IS NOT NULL ORDER BY id DESC LIMIT 1",
+            (pid,),
+        )
+        if row and row["user_id"] is not None:
+            return int(row["user_id"])
+
+        row_ci = fetchone(
+            "SELECT user_id FROM mobile_reports WHERE LOWER(patient_identifier) = LOWER(?) AND user_id IS NOT NULL ORDER BY id DESC LIMIT 1",
+            (pid,),
+        )
+        if row_ci and row_ci["user_id"] is not None:
+            return int(row_ci["user_id"])
+
+        m = re.fullmatch(r"pt-(?:u0*)?(\d+)", pid.lower())
+        if m:
+            candidate_uid = int(m.group(1))
+            u_row = fetchone("SELECT id FROM users WHERE id = ? AND auth_provider != 'doctor' LIMIT 1", (candidate_uid,))
+            if u_row:
+                return candidate_uid
+
+    return None
+
+
 def execute(sql: str, params: tuple = ()) -> int:
+    if _USE_POSTGRES:
+        pg_sql, bind = _translate_sql_for_postgres(sql, params, want_returning_id=True)
+        eng = _get_pg_engine()
+        with eng.begin() as conn:
+            res = conn.execute(sa_text(pg_sql), bind)
+            if res.returns_rows:
+                first = res.fetchone()
+                return int(first[0]) if first and first[0] is not None else 0
+            return int(res.rowcount or 0)
+
     last_err = None
     for attempt in range(5):
         try:
@@ -134,7 +546,15 @@ def execute(sql: str, params: tuple = ()) -> int:
         raise last_err
     return 0
 
-def fetchone(sql: str, params: tuple = ()) -> Optional[sqlite3.Row]:
+
+def fetchone(sql: str, params: tuple = ()) -> Optional[Any]:
+    if _USE_POSTGRES:
+        pg_sql, bind = _translate_sql_for_postgres(sql, params, want_returning_id=False)
+        eng = _get_pg_engine()
+        with eng.connect() as conn:
+            row = conn.execute(sa_text(pg_sql), bind).mappings().fetchone()
+            return RowDict(dict(row)) if row is not None else None
+
     last_err = None
     for attempt in range(5):
         try:
@@ -152,7 +572,15 @@ def fetchone(sql: str, params: tuple = ()) -> Optional[sqlite3.Row]:
         raise last_err
     return None
 
-def fetchall(sql: str, params: tuple = ()) -> List[sqlite3.Row]:
+
+def fetchall(sql: str, params: tuple = ()) -> List[Any]:
+    if _USE_POSTGRES:
+        pg_sql, bind = _translate_sql_for_postgres(sql, params, want_returning_id=False)
+        eng = _get_pg_engine()
+        with eng.connect() as conn:
+            rows = conn.execute(sa_text(pg_sql), bind).mappings().fetchall()
+            return [RowDict(dict(r)) for r in rows]
+
     last_err = None
     for attempt in range(5):
         try:
@@ -170,41 +598,155 @@ def fetchall(sql: str, params: tuple = ()) -> List[sqlite3.Row]:
         raise last_err
     return []
 
+
 def profile_dict(user_id: int) -> Optional[Dict[str, Any]]:
-    row = fetchone('SELECT * FROM profiles WHERE user_id = ?', (user_id,))
+    row = fetchone("SELECT * FROM profiles WHERE user_id = ?", (user_id,))
+    user_row = fetchone("SELECT id, email, name FROM users WHERE id = ?", (user_id,))
+    user_email = user_row["email"] if user_row else ""
     if not row:
-        user_row = fetchone('SELECT * FROM users WHERE id = ?', (user_id,))
         if user_row:
             return {
-                'name': user_row['name'] or '',
-                'age': '',
-                'gender': '',
-                'dateOfBirth': '',
-                'heightCm': '',
-                'weightKg': '',
-                'bloodGroup': '',
-                'diabetesType': 'type2',
-                'diabetesDurationYears': '',
-                'previousUlcer': False,
-                'symptoms': [],
-                'allergies': '',
-                'phone': '',
-                'emergencyContact': '',
+                "id": user_id,
+                "email": user_email,
+                "name": user_row["name"] or "",
+                "age": "",
+                "gender": "",
+                "dateOfBirth": "",
+                "heightCm": "",
+                "weightKg": "",
+                "bloodGroup": "",
+                "diabetesType": "type2",
+                "diabetesDurationYears": "",
+                "previousUlcer": False,
+                "symptoms": [],
+                "allergies": "",
+                "phone": "",
+                "emergencyContact": "",
             }
         return None
     return {
-        'name': row['name'],
-        'age': row['age'],
-        'gender': row['gender'],
-        'dateOfBirth': row['date_of_birth'],
-        'heightCm': row['height_cm'],
-        'weightKg': row['weight_kg'],
-        'bloodGroup': row['blood_group'],
-        'diabetesType': row['diabetes_type'],
-        'diabetesDurationYears': row['diabetes_duration_years'],
-        'previousUlcer': bool(row['previous_ulcer']),
-        'symptoms': [s for s in row['symptoms'].split(',') if s] if row['symptoms'] else [],
-        'allergies': row['allergies'],
-        'phone': row['phone'],
-        'emergencyContact': row['emergency_contact'],
+        "id": user_id,
+        "email": user_email,
+        "name": row["name"],
+        "age": row["age"],
+        "gender": row["gender"],
+        "dateOfBirth": row["date_of_birth"],
+        "heightCm": row["height_cm"],
+        "weightKg": row["weight_kg"],
+        "bloodGroup": row["blood_group"],
+        "diabetesType": row["diabetes_type"],
+        "diabetesDurationYears": row["diabetes_duration_years"],
+        "previousUlcer": bool(row["previous_ulcer"]),
+        "symptoms": [s.strip() for s in row["symptoms"].split(",") if s.strip()] if row["symptoms"] else [],
+        "allergies": row["allergies"],
+        "phone": row["phone"],
+        "emergencyContact": row["emergency_contact"],
+    }
+
+
+def record_audit_event(
+    actor_role: str,
+    actor_id: str,
+    actor_name: str,
+    action: str,
+    resource_type: str = "",
+    resource_id: str = "",
+    details: Optional[Dict[str, Any]] = None,
+    ip_address: str = "",
+) -> None:
+    """Appends an immutable entry to clinical_audit_log (best-effort, never breaks primary workflow)."""
+    try:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        execute(
+            """INSERT INTO clinical_audit_log(
+                   actor_role, actor_id, actor_name, action,
+                   resource_type, resource_id, details_json, ip_address, created_at
+               ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                str(actor_role or "unknown"),
+                str(actor_id or ""),
+                str(actor_name or ""),
+                str(action or ""),
+                str(resource_type or ""),
+                str(resource_id or ""),
+                json.dumps(details or {}),
+                str(ip_address or ""),
+                now_iso,
+            ),
+        )
+    except Exception:
+        pass
+
+
+def list_audit_events(limit: int = 100) -> List[Dict[str, Any]]:
+    try:
+        safe_limit = max(1, min(int(limit or 100), 500))
+        rows = fetchall(
+            "SELECT * FROM clinical_audit_log ORDER BY id DESC LIMIT ?",
+            (safe_limit,),
+        )
+        return [
+            {
+                "id": r["id"],
+                "actorRole": r["actor_role"],
+                "actorId": r["actor_id"],
+                "actorName": r["actor_name"],
+                "action": r["action"],
+                "resourceType": r["resource_type"],
+                "resourceId": r["resource_id"],
+                "details": json.loads(r["details_json"] or "{}"),
+                "ipAddress": r["ip_address"],
+                "createdAt": r["created_at"],
+            }
+            for r in rows
+        ]
+    except Exception:
+        return []
+
+
+def delete_patient_account_data(user_id: int) -> Dict[str, Any]:
+    """
+    Permanently deletes an authenticated mobile patient's account, profile,
+    screening reports, PDF tokens, appointments, referrals, password reset codes,
+    and stored files across local/cloud object storage.
+    """
+    from app.services.object_storage import object_storage
+
+    reps = fetchall(
+        "SELECT report_number, patient_identifier, image_path FROM mobile_reports WHERE user_id = ?",
+        (user_id,),
+    )
+    patient_ids = sorted({str(r["patient_identifier"]) for r in reps if r["patient_identifier"]})
+    deleted_reports = len(reps)
+    deleted_files = 0
+
+    for r in reps:
+        rep_num = r["report_number"]
+        if rep_num:
+            if object_storage.delete_object(f"reports/{rep_num}.pdf"):
+                deleted_files += 1
+            execute("DELETE FROM pdf_tokens WHERE report_number = ?", (rep_num,))
+            execute("DELETE FROM doctor_reviews WHERE report_number = ?", (rep_num,))
+        img_raw = r["image_path"]
+        if img_raw:
+            if object_storage.delete_object(img_raw):
+                deleted_files += 1
+
+    for pid in patient_ids:
+        execute("DELETE FROM doctor_reviews WHERE patient_identifier = ?", (pid,))
+        execute("DELETE FROM vascular_referrals WHERE patient_id = ?", (pid,))
+
+    appts = fetchall("SELECT id FROM appointments WHERE user_id = ?", (user_id,))
+    deleted_appointments = len(appts)
+    execute("DELETE FROM appointments WHERE user_id = ?", (user_id,))
+    execute("DELETE FROM password_reset_codes WHERE user_id = ?", (user_id,))
+    execute("DELETE FROM mobile_reports WHERE user_id = ?", (user_id,))
+    execute("DELETE FROM profiles WHERE user_id = ?", (user_id,))
+    execute("DELETE FROM users WHERE id = ?", (user_id,))
+
+    return {
+        "deletedReports": deleted_reports,
+        "deletedAppointments": deleted_appointments,
+        "deletedFiles": deleted_files,
+        "patientIdentifiers": patient_ids,
     }

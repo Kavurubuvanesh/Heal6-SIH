@@ -31,11 +31,6 @@ import {
 } from 'lucide-react'
 import Heal6Logo from './Heal6Logo'
 import DoctorAuthModal from './DoctorAuthModal'
-import ArchitectureHubModal from './ArchitectureHubModal'
-import FhirExportModal from './FhirExportModal'
-import ClinicalRAGScribeModal from './ClinicalRAGScribeModal'
-import FederatedLearningModal from './FederatedLearningModal'
-import { PATIENT_CASES } from '../data/clinicalCases'
 
 const NAV_ITEMS = [
   { id: 'hero', label: 'Homepage' },
@@ -47,10 +42,6 @@ const NAV_ITEMS = [
 
 export default function LandingPage({ onEnterWorkstation }) {
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false)
-  const [isArchitectureModalOpen, setIsArchitectureModalOpen] = useState(false)
-  const [isFhirModalOpen, setIsFhirModalOpen] = useState(false)
-  const [isScribeModalOpen, setIsScribeModalOpen] = useState(false)
-  const [isFederatedModalOpen, setIsFederatedModalOpen] = useState(false)
   const [activeNav, setActiveNav] = useState('hero')
   const [hoveredNav, setHoveredNav] = useState(null)
 
@@ -311,12 +302,12 @@ export default function LandingPage({ onEnterWorkstation }) {
 
               <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold bg-white/80 dark:bg-[#0c1524]/85 backdrop-blur-xl/80 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 shadow-xs backdrop-blur-xs">
                 <span>🔬</span>
-                <span>86.3% Dice Similarity</span>
+                <span>ConvNeXt + UNet++ Screening Aid</span>
               </span>
 
               <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold bg-white/80 dark:bg-[#0c1524]/85 backdrop-blur-xl/80 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 shadow-xs backdrop-blur-xs">
                 <span>⚡</span>
-                <span>320ms Real-Time Inference</span>
+                <span>Automated Screening Aid</span>
               </span>
             </motion.div>
           </motion.div>
@@ -440,15 +431,15 @@ export default function LandingPage({ onEnterWorkstation }) {
           </motion.div>
 
           <motion.div variants={itemVariants} className="flex flex-col p-2 sm:px-4 pt-4 md:pt-2">
-            <span className="text-[11px] font-bold uppercase text-slate-400 dark:text-slate-500">Infection Model</span>
-            <span className="text-sm md:text-base font-bold text-slate-900 dark:text-white mt-0.5">ConvNeXt-V2 Large</span>
+            <span className="text-[11px] font-bold uppercase text-slate-400 dark:text-slate-500">Ulcer & Tissue AI</span>
+            <span className="text-sm md:text-base font-bold text-slate-900 dark:text-white mt-0.5">ConvNeXt-Tiny + UNet++</span>
             <span className="text-[11px] text-amber-700 dark:text-amber-400 font-bold mt-0.5">Human-in-the-Loop Safe</span>
           </motion.div>
 
           <motion.div variants={itemVariants} className="flex flex-col p-2 sm:px-4 pt-4 md:pt-2">
-            <span className="text-[11px] font-bold uppercase text-slate-400 dark:text-slate-500">Limb Salvage Impact</span>
-            <span className="text-sm md:text-base font-bold text-slate-900 dark:text-white mt-0.5">-48% Amputation</span>
-            <span className="text-[11px] text-emerald-700 dark:text-emerald-400 font-bold mt-0.5">Accelerated Healing</span>
+            <span className="text-[11px] font-bold uppercase text-slate-400 dark:text-slate-500">Clinical Handoff</span>
+            <span className="text-sm md:text-base font-bold text-slate-900 dark:text-white mt-0.5">Live Triage Sync</span>
+            <span className="text-[11px] text-emerald-700 dark:text-emerald-400 font-bold mt-0.5">Physician Sign-Off Required</span>
           </motion.div>
         </motion.div>
       </section>
@@ -490,7 +481,7 @@ export default function LandingPage({ onEnterWorkstation }) {
             transition={{ delay: 0.2 }}
             className="text-sm sm:text-base text-slate-600 dark:text-slate-300 leading-relaxed font-normal"
           >
-            Engineered for mission-critical hospital networks — combining full-stack relational persistence, standardized HL7 FHIR exchange, ambient multi-modal clinical intelligence, and zero-PII federated training.
+            Engineered for clinical diabetic foot teams — combining relational persistence, standardized HL7 FHIR R4 exchange, IWGDF 2023 guideline decision support, and role-based audit controls.
           </motion.p>
         </div>
 
@@ -540,10 +531,10 @@ export default function LandingPage({ onEnterWorkstation }) {
             </div>
 
             <button
-              onClick={() => setIsArchitectureModalOpen(true)}
+              onClick={handleOpenAuth}
               className="w-full py-2.5 px-4 rounded-xl text-xs font-bold text-[#0e120f] bg-[#aceba7] hover:bg-[#bbf0b7] transition-all flex items-center justify-center gap-2 shadow-sm shadow-[#aceba7]/20 cursor-pointer group-hover:scale-[1.02] border border-[#aceba7]/40"
             >
-              <span>Explore 5 Pillars Hub</span>
+              <span>Sign In to Workstation</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </motion.div>
@@ -591,10 +582,10 @@ export default function LandingPage({ onEnterWorkstation }) {
             </div>
 
             <button
-              onClick={() => setIsFhirModalOpen(true)}
+              onClick={handleOpenAuth}
               className="w-full py-2.5 px-4 rounded-xl text-xs font-bold text-white bg-teal-700 hover:bg-teal-600 transition-all flex items-center justify-center gap-2 shadow-sm shadow-teal-700/20 cursor-pointer group-hover:scale-[1.02] border border-teal-600/40"
             >
-              <span>Inspect FHIR R4 Bundle</span>
+              <span>Sign In for FHIR Export</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </motion.div>
@@ -615,21 +606,21 @@ export default function LandingPage({ onEnterWorkstation }) {
                 </div>
                 <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-cyan-700 dark:text-cyan-300 bg-cyan-500/15 px-2.5 py-1 rounded-full border border-cyan-500/30 flex items-center gap-1.5">
                   <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse" />
-                  IWGDF 2026 RAG
+                  IWGDF 2023 RAG
                 </span>
               </div>
 
               <h3 className="text-lg font-serif-luxury font-bold text-slate-900 dark:text-white mb-2">
-                Autonomous AI Scribe
+                Clinical RAG Scribe
               </h3>
               <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed mb-4">
-                Ambient clinical voice transcription and multi-modal RAG synthesizing comprehensive SOAP progress notes and debridement plans.
+                Structured guideline RAG drafting SOAP progress notes and debridement checklists from exam findings for physician review.
               </p>
 
               <div className="space-y-2 mb-6 text-[11px] font-mono text-slate-700 dark:text-slate-300">
                 <div className="flex items-center gap-2">
                   <CheckCircle2 className="w-3.5 h-3.5 text-cyan-500 shrink-0" />
-                  <span>Multi-Speaker Voice Dictation</span>
+                  <span>Structured Clinical Findings Input</span>
                 </div>
                 <div className="flex items-center gap-2">
                   <CheckCircle2 className="w-3.5 h-3.5 text-cyan-500 shrink-0" />
@@ -643,10 +634,10 @@ export default function LandingPage({ onEnterWorkstation }) {
             </div>
 
             <button
-              onClick={() => setIsScribeModalOpen(true)}
+              onClick={handleOpenAuth}
               className="w-full py-2.5 px-4 rounded-xl text-xs font-bold text-white bg-cyan-700 hover:bg-cyan-600 transition-all flex items-center justify-center gap-2 shadow-sm shadow-cyan-700/20 cursor-pointer group-hover:scale-[1.02] border border-cyan-600/40"
             >
-              <span>Launch AI Clinical Scribe</span>
+              <span>Sign In for Clinical Scribe</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </motion.div>
@@ -667,38 +658,38 @@ export default function LandingPage({ onEnterWorkstation }) {
                 </div>
                 <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-indigo-700 dark:text-indigo-300 bg-indigo-500/15 px-2.5 py-1 rounded-full border border-indigo-500/30 flex items-center gap-1.5">
                   <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 animate-pulse" />
-                  Zero PII Egress
+                  RBAC &amp; Audit Trail
                 </span>
               </div>
 
               <h3 className="text-lg font-serif-luxury font-bold text-slate-900 dark:text-white mb-2">
-                Federated AI Network
+                Role-Based Access & Audit
               </h3>
               <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed mb-4">
-                Multi-hospital decentralized AI model training with encrypted model weight aggregation and zero patient PII transmission.
+                Strict JWT authentication for physicians and patients, signed media links, and immutable clinical audit logs across every sign-off and export.
               </p>
 
               <div className="space-y-2 mb-6 text-[11px] font-mono text-slate-700 dark:text-slate-300">
                 <div className="flex items-center gap-2">
                   <CheckCircle2 className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
-                  <span>Decentralized Node Consensus</span>
+                  <span>Invite-Gated Clinician Accounts</span>
                 </div>
                 <div className="flex items-center gap-2">
                   <CheckCircle2 className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
-                  <span>Differential Privacy (ε=0.85)</span>
+                  <span>Signed Report & Photo Tokens</span>
                 </div>
                 <div className="flex items-center gap-2">
                   <CheckCircle2 className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
-                  <span>Encrypted Weights Aggregation</span>
+                  <span>Immutable Clinical Audit Trail</span>
                 </div>
               </div>
             </div>
 
             <button
-              onClick={() => setIsFederatedModalOpen(true)}
+              onClick={handleOpenAuth}
               className="w-full py-2.5 px-4 rounded-xl text-xs font-bold text-white bg-indigo-700 hover:bg-indigo-600 transition-all flex items-center justify-center gap-2 shadow-sm shadow-indigo-700/20 cursor-pointer group-hover:scale-[1.02] border border-indigo-600/40"
             >
-              <span>Inspect Federated Network</span>
+              <span>Clinician Sign-In</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </motion.div>
@@ -803,7 +794,7 @@ export default function LandingPage({ onEnterWorkstation }) {
                 Physician Workstation & Portal
               </h3>
               <p className="text-xs text-slate-600 dark:text-slate-300 mt-2.5 leading-relaxed">
-                Secure biometric access for endocrinologists and surgeons. Instant priority escalation, telemetry overrides, and 1-click vascular referral generation.
+                Authenticated role-based access for endocrinologists, podiatrists, and vascular surgeons. Priority escalation, telemetry overrides, and 1-click vascular referral tracking.
               </p>
             </div>
             <div className="mt-7 pt-5 border-t border-slate-200/70 dark:border-white/5 flex items-center justify-between">
@@ -870,12 +861,12 @@ export default function LandingPage({ onEnterWorkstation }) {
                   Sub-Millimeter Metric Planimetry Matrix
                 </span>
                 <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                  Real-time perspective rectification engine that eliminates camera angle tilt, skew, and distance distortion. Calibrates wound margins using standardized 25mm fiducials to translate raw pixel counts into true metric surface area (cm²) with 0.1 mm precision.
+                  Detects standardized 25mm ArUco fiducial markers to estimate planar wound surface area (cm²) and automatically flags uncalibrated photographs so clinicians verify dimensions directly.
                 </p>
               </div>
               <div className="mt-8 pt-5 border-t border-slate-200/80 dark:border-slate-800 flex items-center justify-between text-xs font-bold text-[#0f766e] dark:text-teal-400">
-                <span className="px-3 py-1 rounded-lg bg-teal-500/10 dark:bg-teal-950/60 border border-teal-500/20 text-xs">0.1 mm Tolerance</span>
-                <span className="font-mono text-xs">42 px/cm Scaled</span>
+                <span className="px-3 py-1 rounded-lg bg-teal-500/10 dark:bg-teal-950/60 border border-teal-500/20 text-xs">25mm Fiducial Scale</span>
+                <span className="font-mono text-xs">Calibrated / Flagged</span>
               </div>
             </motion.div>
 
@@ -909,7 +900,7 @@ export default function LandingPage({ onEnterWorkstation }) {
               </div>
               <div className="mt-8 pt-5 border-t border-slate-200/80 dark:border-slate-800 flex items-center justify-between text-xs font-bold text-rose-600 dark:text-rose-400">
                 <span className="px-3 py-1 rounded-lg bg-rose-500/10 dark:bg-rose-950/60 border border-rose-500/20 text-xs">Primary Defense Filter</span>
-                <span className="font-mono text-xs">99.2% Sensitivity</span>
+                <span className="font-mono text-xs">Physician-Verified Gate</span>
               </div>
             </motion.div>
 
@@ -941,7 +932,7 @@ export default function LandingPage({ onEnterWorkstation }) {
               </div>
               <div className="mt-8 pt-5 border-t border-slate-200/80 dark:border-slate-800 flex items-center justify-between text-xs font-bold text-sky-600 dark:text-sky-400">
                 <span className="px-3 py-1 rounded-lg bg-sky-500/10 dark:bg-sky-950/60 border border-sky-500/20 text-xs">High-Speed Fallback</span>
-                <span className="font-mono text-xs">IoU 0.892 Area</span>
+                <span className="font-mono text-xs">Binary Margin Failsafe</span>
               </div>
             </motion.div>
 
@@ -1154,14 +1145,14 @@ export default function LandingPage({ onEnterWorkstation }) {
               <span>Empirical Validation</span>
             </span>
             <h2 className="text-3xl md:text-4xl font-black text-slate-900 dark:text-white tracking-tight mt-4">
-              Multi-Center Clinical Cohort Evidence
+              Clinical Capabilities & Standards Alignment
             </h2>
             <p className="text-sm text-slate-600 dark:text-slate-300 mt-2.5 leading-relaxed">
-              Rigorous retrospective and prospective multi-hospital trials demonstrating significant limb preservation and workflow acceleration.
+              Designed as a clinician-supervised diabetic foot screening and triage support system aligned with IWGDF 2023 guidelines. Independent prospective clinical validation is required prior to standalone diagnostic deployment.
             </p>
           </motion.div>
 
-          {/* Stats Callouts with Motion */}
+          {/* Honest System Capabilities Grid */}
           <motion.div
             initial="hidden"
             whileInView="visible"
@@ -1175,9 +1166,9 @@ export default function LandingPage({ onEnterWorkstation }) {
               whileTap={{ scale: 0.98 }}
               className="bg-white dark:bg-[#0c1524]/85 backdrop-blur-xl p-7 lg:p-8 rounded-2xl border border-slate-200/90 dark:border-slate-800 shadow-sm hover:shadow-lg hover:border-teal-500/40 transition-all duration-300 cursor-pointer"
             >
-              <span className="text-3xl lg:text-4xl font-black text-slate-900 dark:text-white tracking-tight">1,428</span>
-              <span className="text-xs sm:text-sm font-bold text-slate-800 dark:text-slate-200 block mt-1">Cohort Patients</span>
-              <p className="text-xs text-slate-600 dark:text-slate-300 mt-2 leading-relaxed">Multi-center podiatric registry validation cohort across 3 hospital networks.</p>
+              <span className="text-3xl lg:text-4xl font-black text-slate-900 dark:text-white tracking-tight">0 – 6</span>
+              <span className="text-xs sm:text-sm font-bold text-slate-800 dark:text-slate-200 block mt-1">IWGDF SINBAD Matrix</span>
+              <p className="text-xs text-slate-600 dark:text-slate-300 mt-2 leading-relaxed">Structured 6-factor scoring with mandatory physician sign-off and clinical override.</p>
             </motion.div>
 
             <motion.div
@@ -1186,9 +1177,9 @@ export default function LandingPage({ onEnterWorkstation }) {
               whileTap={{ scale: 0.98 }}
               className="bg-white dark:bg-[#0c1524]/85 backdrop-blur-xl p-7 lg:p-8 rounded-2xl border border-slate-200/90 dark:border-slate-800 shadow-sm hover:shadow-lg hover:border-rose-500/40 transition-all duration-300 cursor-pointer"
             >
-              <span className="text-3xl lg:text-4xl font-black text-rose-600 dark:text-rose-400 tracking-tight">-48%</span>
-              <span className="text-xs sm:text-sm font-bold text-slate-800 dark:text-slate-200 block mt-1">Major Amputation Drop</span>
-              <p className="text-xs text-slate-600 dark:text-slate-300 mt-2 leading-relaxed">Achieved via automated high SINBAD emergency triage dispatch within 24h.</p>
+              <span className="text-3xl lg:text-4xl font-black text-rose-600 dark:text-rose-400 tracking-tight">2-Way</span>
+              <span className="text-xs sm:text-sm font-bold text-slate-800 dark:text-slate-200 block mt-1">Live Patient-Clinic Loop</span>
+              <p className="text-xs text-slate-600 dark:text-slate-300 mt-2 leading-relaxed">Real-time WebSocket triage alerts, vascular directives, and priority consultation routing.</p>
             </motion.div>
 
             <motion.div
@@ -1197,9 +1188,9 @@ export default function LandingPage({ onEnterWorkstation }) {
               whileTap={{ scale: 0.98 }}
               className="bg-white dark:bg-[#0c1524]/85 backdrop-blur-xl p-7 lg:p-8 rounded-2xl border border-slate-200/90 dark:border-slate-800 shadow-sm hover:shadow-lg hover:border-teal-500/40 transition-all duration-300 cursor-pointer"
             >
-              <span className="text-3xl lg:text-4xl font-black text-[#0f766e] dark:text-teal-400 tracking-tight">8.4 Wks</span>
-              <span className="text-xs sm:text-sm font-bold text-slate-800 dark:text-slate-200 block mt-1">Mean Healing Velocity</span>
-              <p className="text-xs text-slate-600 dark:text-slate-300 mt-2 leading-relaxed">3.2 weeks faster closure rate than standard unassisted outpatient management.</p>
+              <span className="text-3xl lg:text-4xl font-black text-[#0f766e] dark:text-teal-400 tracking-tight">25 mm</span>
+              <span className="text-xs sm:text-sm font-bold text-slate-800 dark:text-slate-200 block mt-1">ArUco Fiducial Scaling</span>
+              <p className="text-xs text-slate-600 dark:text-slate-300 mt-2 leading-relaxed">Automatic marker detection for planar area scaling, clearly flagged when uncalibrated.</p>
             </motion.div>
 
             <motion.div
@@ -1208,9 +1199,9 @@ export default function LandingPage({ onEnterWorkstation }) {
               whileTap={{ scale: 0.98 }}
               className="bg-white dark:bg-[#0c1524]/85 backdrop-blur-xl p-7 lg:p-8 rounded-2xl border border-slate-200/90 dark:border-slate-800 shadow-sm hover:shadow-lg hover:border-sky-500/40 transition-all duration-300 cursor-pointer"
             >
-              <span className="text-3xl lg:text-4xl font-black text-sky-600 dark:text-sky-400 tracking-tight">99.4%</span>
-              <span className="text-xs sm:text-sm font-bold text-slate-800 dark:text-slate-200 block mt-1">ArUco Optical Accuracy</span>
-              <p className="text-xs text-slate-600 dark:text-slate-300 mt-2 leading-relaxed">Sub-millimeter margin contour precision verified against laser planimetry.</p>
+              <span className="text-3xl lg:text-4xl font-black text-sky-600 dark:text-sky-400 tracking-tight">FHIR R4</span>
+              <span className="text-xs sm:text-sm font-bold text-slate-800 dark:text-slate-200 block mt-1">Standardized EHR Export</span>
+              <p className="text-xs text-slate-600 dark:text-slate-300 mt-2 leading-relaxed">LOINC & SNOMED-CT coded bundles marking unreviewed scans as provisional until signed.</p>
             </motion.div>
           </motion.div>
 
@@ -1234,15 +1225,15 @@ export default function LandingPage({ onEnterWorkstation }) {
                 </p>
               </div>
               <div className="p-5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 shadow-2xs">
-                <span className="font-bold text-slate-900 dark:text-white block mb-1">Lancet Digital Health Benchmark</span>
+                <span className="font-bold text-slate-900 dark:text-white block mb-1">Open Clinical Research Alignment</span>
                 <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                  Validated against peer-reviewed deep learning segmentation datasets with active contour calibration.
+                  Built on established multi-class DFU segmentation architectures and requires local prospective clinical validation before standalone diagnostic use.
                 </p>
               </div>
               <div className="p-5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 shadow-2xs">
-                <span className="font-bold text-slate-900 dark:text-white block mb-1">HIPAA & HL7/FHIR Protocol</span>
+                <span className="font-bold text-slate-900 dark:text-white block mb-1">HL7/FHIR R4 & Role-Based Security</span>
                 <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                  Zero retention of raw PII on external clouds; clinical telemetry encrypted with AES-256 GCM.
+                  Authenticated clinician access controls, signed report links, and immutable clinical audit logs with HL7/FHIR R4 bundle export.
                 </p>
               </div>
             </div>
@@ -1316,30 +1307,6 @@ export default function LandingPage({ onEnterWorkstation }) {
         isOpen={isAuthModalOpen}
         onClose={() => setIsAuthModalOpen(false)}
         onLoginSuccess={handleLoginSuccess}
-      />
-
-      {/* 9. ENTERPRISE ARCHITECTURE & CLINICAL AI SUITE MODALS */}
-      <ArchitectureHubModal
-        isOpen={isArchitectureModalOpen}
-        onClose={() => setIsArchitectureModalOpen(false)}
-      />
-
-      <FhirExportModal
-        isOpen={isFhirModalOpen}
-        onClose={() => setIsFhirModalOpen(false)}
-        patientData={PATIENT_CASES[0]}
-      />
-
-      <ClinicalRAGScribeModal
-        isOpen={isScribeModalOpen}
-        onClose={() => setIsScribeModalOpen(false)}
-        patient={PATIENT_CASES[0]}
-      />
-
-      <FederatedLearningModal
-        isOpen={isFederatedModalOpen}
-        onClose={() => setIsFederatedModalOpen(false)}
-        patient={PATIENT_CASES[0]}
       />
     </div>
   )

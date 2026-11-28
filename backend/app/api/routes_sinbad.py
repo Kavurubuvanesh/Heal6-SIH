@@ -1,25 +1,41 @@
 import io
+import json
 import base64
-import numpy as np
-from fastapi import APIRouter, UploadFile, File, Form, HTTPException, status, Depends
-from sqlalchemy.ext.asyncio import AsyncSession
-from PIL import Image
-
 import uuid
+import threading
+import cv2
+import numpy as np
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Dict, Any, Tuple
+from fastapi import APIRouter, UploadFile, File, Form, HTTPException, status, Depends, Request
+from fastapi.concurrency import run_in_threadpool
+from sqlalchemy.ext.asyncio import AsyncSession
+from PIL import Image, UnidentifiedImageError
 
 # Import Core Clinical ML Modules
 from app.ml_engine.inference import predict_wound
 from app.ml_engine.segmentation_inference import predict_wound_mask
-from app.ml_engine.sinbad_engine import SinbadEngine, ClinicalInput
-from app.ml_engine.calibration import detect_marker_and_calculate_ratio, calculate_real_world_area, get_fallback_pixels_per_cm
+from app.ml_engine.authenticity_engine import verify_ulcer_authenticity
+from app.ml_engine.calibration import (
+    detect_marker_and_calculate_ratio,
+    calculate_real_world_area,
+    get_fallback_pixels_per_cm
+)
 from app.ml_engine.explainability import generate_explainability_report
 from app.ml_engine.depth_metrology import compute_volumetric_depth_metrology
 from app.services.report_service import build_pdf
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.event_bus import event_bus
+from app.core.security import get_current_doctor, create_media_token
+from app.db.patient_db import record_audit_event
 from app.api.routes_patients import add_or_update_patient_in_db
+from app.services.object_storage import (
+    object_storage,
+    downscale_pil_for_inference,
+    make_db_thumbnail_data_url,
+)
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 REPORT_ROOT = BASE_DIR / 'storage' / 'reports'
@@ -29,94 +45,144 @@ UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
 
 router = APIRouter()
 
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+
+# Mutex lock protecting shared PyTorch model singletons & Grad-CAM hooks across threads
+_ML_PIPELINE_LOCK = threading.Lock()
+
+
 def parse_form_bool(val: str | bool) -> bool:
     """Robustly coerces string booleans from multipart FormData."""
     if isinstance(val, bool):
         return val
     return str(val).strip().lower() in ("true", "1", "yes", "on")
 
-@router.post("/analyze-wound", summary="Run Full Clinical SINBAD & Multi-Tissue Analysis")
-async def analyze_wound(
-    file: UploadFile = File(..., description="High-resolution clinical wound image with ArUco marker"),
-    is_hindfoot: str = Form("false", description="Ulcer location on midfoot or hindfoot"),
-    has_ischemia: str = Form("false", description="Reduced pedal pulses or ABI < 0.8"),
-    has_neuropathy: str = Form("false", description="Loss of 10g monofilament protective sensation"),
-    is_deep: str = Form("false", description="Ulcer probing to deep tendon, fascia, or bone"),
-    patient_name: str = Form("New Patient", description="Full Legal Name"),
-    patient_age: str = Form("58", description="Patient Age"),
-    patient_gender: str = Form("Male", description="Patient Gender"),
-    diabetes_type: str = Form("Type 2 DM (14 yrs)", description="Diabetes history"),
-    patient_id: str = Form(None, description="Patient MRN / ID"),
-    location_label: str = Form(None, description="Anatomical site description"),
-    db: AsyncSession = Depends(get_db)
-):
-    try:
-        if not file.content_type.startswith("image/"):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid file format. Upload a valid JPEG, PNG, or TIFF image."
-            )
 
-        # 1. Parse Boolean Flags
-        is_hindfoot_bool = parse_form_bool(is_hindfoot)
-        has_ischemia_bool = parse_form_bool(has_ischemia)
-        has_neuropathy_bool = parse_form_bool(has_neuropathy)
-        is_deep_bool = parse_form_bool(is_deep)
+def _execute_cv_pipeline_sync(
+    image_bytes: bytes,
+    is_deep_bool: bool
+) -> Tuple[Image.Image, Dict[str, Any]]:
+    """
+    Synchronous CPU/GPU-intensive Computer Vision & Deep Learning pipeline.
+    Executed inside a background OS worker thread via `run_in_threadpool` so the
+    main FastAPI asyncio event loop (WebSockets, SSE, health checks) never freezes.
+    """
+    pil_image = downscale_pil_for_inference(Image.open(io.BytesIO(image_bytes)).convert("RGB"), max_dim=1600)
+    orig_w, orig_h = pil_image.size
+    open_cv_image = np.array(pil_image)[:, :, ::-1].copy()
 
-        # Generate consistent Patient ID if not supplied
-        if not patient_id or patient_id.strip() == "":
-            import random
-            patient_id = f"DFU-{random.randint(1000, 9999)}"
+    # 0. Pre-inference Image Quality Gate (reject pitch-black, blown-out, or severely blurred photos)
+    gray_check = cv2.cvtColor(open_cv_image, cv2.COLOR_BGR2GRAY)
+    laplacian_var = float(cv2.Laplacian(gray_check, cv2.CV_64F).var())
+    mean_luma = float(np.mean(gray_check))
+    if mean_luma < 12.0 or mean_luma > 252.0:
+        raise ValueError(
+            "Photo is too dark or overexposed to screen safely. Please retake the photo in bright, even lighting."
+        )
+    if laplacian_var < 12.0:
+        raise ValueError(
+            "Photo is too blurry to evaluate safely. Hold the camera steady and tap to focus before capturing."
+        )
 
-        if not location_label or location_label.strip() == "":
-            location_label = "Right Plantar Hindfoot / Heel" if is_hindfoot_bool else "Left Forefoot Metatarsal"
+    # 1. ArUco 25mm Marker Calibration (Fiducial 42)
+    pixels_per_cm, _, _ = detect_marker_and_calculate_ratio(open_cv_image)
+    aruco_detected = True
 
-        # 2. Ingest Image into In-Memory Buffer
-        image_bytes = await file.read()
-        pil_image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-        open_cv_image = np.array(pil_image)[:, :, ::-1].copy()
+    if pixels_per_cm is None or pixels_per_cm <= 0:
+        aruco_detected = False
+        h_img, w_img = open_cv_image.shape[:2]
+        pixels_per_cm = get_fallback_pixels_per_cm(w_img, h_img)
 
-        # 3. ArUco Marker Calibration (Fiducial 42)
-        pixels_per_cm, _, _ = detect_marker_and_calculate_ratio(open_cv_image)
-        aruco_detected = True
-
-        if pixels_per_cm is None or pixels_per_cm <= 0:
-            aruco_detected = False
-            h_img, w_img = open_cv_image.shape[:2]
-            pixels_per_cm = get_fallback_pixels_per_cm(w_img, h_img)
-
-        # 4. Task 1: ConvNeXt Infection Risk & Quality Assessment
-        task1_results = predict_wound(pil_image)
-        ai_infection_prob = task1_results.get("confidence", 75.0) / 100.0
-
-        # 4b. Task 1b: Explainable AI - ConvNeXt Grad-CAM Infection Heatmap (Phase 3)
+    # 2. Thread-safe PyTorch Forward & Backward (Grad-CAM) Passes (Fail Closed on ML failure)
+    with _ML_PIPELINE_LOCK:
         try:
-            gradcam_results = generate_explainability_report(pil_image, target_class_idx=0)
-        except Exception as exc:
+            task1_results = predict_wound(pil_image)
+        except Exception as e:
+            raise RuntimeError(f"AI wound screening classifier unavailable: {e}") from e
+        pred_label = task1_results.get("prediction", "Normal(Healthy skin)")
+        is_classified_ulcer = bool(task1_results.get("is_ulcer", False)) or ("Abnormal" in str(pred_label))
+        convnext_conf = round(float(task1_results.get("confidence", 0.0)), 1)
+
+        try:
+            target_idx = 0 if is_classified_ulcer else 1
+            gradcam_results = generate_explainability_report(pil_image, target_class_idx=target_idx)
+            raw_hs = gradcam_results.get("hotspot_coordinates") or {}
+            hs_x = int(raw_hs.get("x", orig_w // 2))
+            hs_y = int(raw_hs.get("y", orig_h // 2))
+            gradcam_hotspot = {
+                "x": hs_x,
+                "y": hs_y,
+                "normalized_x": round(hs_x / max(1, orig_w), 3),
+                "normalized_y": round(hs_y / max(1, orig_h), 3)
+            }
+        except Exception:
+            gradcam_hotspot = {"x": orig_w // 2, "y": orig_h // 2, "normalized_x": 0.5, "normalized_y": 0.5}
             gradcam_results = {
                 "gradcam_heatmap_base64": "",
                 "gradcam_overlay_base64": "",
                 "peak_intensity": 0.0,
-                "hotspot_coordinates": {"x": 0, "y": 0}
+                "hotspot_coordinates": gradcam_hotspot
             }
 
-        # 5. Task 2: UNet++ SOTA Sub-Tissue Segmentation
-        seg_results = predict_wound_mask(pil_image)
-        real_mask_pixels = seg_results["mask_pixel_count"]
+        try:
+            seg_results = predict_wound_mask(pil_image)
+        except Exception as e:
+            raise RuntimeError(f"AI wound segmentation engine unavailable: {e}") from e
 
-        # Calculate True Surface Area (cm²)
+    # 3. Authenticity Veto Gatekeeper & 3D Volumetric Depth Metrology
+    try:
+        is_authentic, _ = verify_ulcer_authenticity(
+            seg=seg_results,
+            convnext_is_ulcer=is_classified_ulcer,
+            open_cv_bgr=open_cv_image,
+            mask_array=seg_results.get("raw_mask_np"),
+            has_ulcer_clinical_override=is_deep_bool
+        )
+    except Exception:
+        is_authentic = is_classified_ulcer
+
+    real_mask_pixels = int(seg_results.get("mask_pixel_count", 0))
+    if not is_authentic or real_mask_pixels == 0:
+        pred_label = "Normal (Healthy skin)"
+        calculated_area_cm2 = 0.0
+        ai_infection_prob = 0.045
+        seg_results["mask_image_base64"] = ""
+        tissue_breakdown = {
+            "intact_epithelium": 100.0,
+            "granulation": 0.0,
+            "slough": 0.0,
+            "necrotic": 0.0
+        }
+        volumetric_results = {
+            "max_depth_mm": 0.0,
+            "mean_depth_mm": 0.0,
+            "wound_volume_cm3": 0.0,
+            "depth_classification": "Intact Epithelium",
+            "sinbad_depth_points": 0,
+            "cross_section_profile": [],
+            "mesh_3d": {},
+            "depth_map_base64": ""
+        }
+    else:
         calculated_area_cm2 = calculate_real_world_area(real_mask_pixels, pixels_per_cm)
-        if calculated_area_cm2 <= 0.05:
-            calculated_area_cm2 = 2.45  # Safety baseline if non-wound surface
+        tissue_breakdown = seg_results.get("tissue_breakdown", {
+            "granulation": 45.0,
+            "slough": 35.0,
+            "necrotic": 20.0
+        })
+        necrotic_pct = float(tissue_breakdown.get("necrotic", 0.0))
+        slough_pct = float(tissue_breakdown.get("slough", 0.0))
+        biofilm_risk = 28.0 + (necrotic_pct * 0.5) + (slough_pct * 0.3)
+        ulcer_prob = float(task1_results.get("ulcer_probability", convnext_conf / 100.0))
+        ai_infection_prob = round(min(0.95, max(ulcer_prob, biofilm_risk / 100.0)), 3)
 
-        # 5b. Task 3: 3D Volumetric Depth Metrology & Topography (Phase 8)
         try:
             volumetric_results = compute_volumetric_depth_metrology(
                 image=pil_image,
                 mask=seg_results.get("raw_mask_np"),
                 pixels_per_cm=pixels_per_cm,
                 is_deep=is_deep_bool,
-                tissue_breakdown=seg_results.get("tissue_breakdown")
+                tissue_breakdown=tissue_breakdown
             )
         except Exception as vol_err:
             print(f"⚠️ [DEPTH METROLOGY ERROR] {vol_err}")
@@ -131,18 +197,134 @@ async def analyze_wound(
                 "depth_map_base64": ""
             }
 
-        # 6. Authoritative IWGDF SINBAD Scoring Matrix
-        site_pt = 1 if is_hindfoot_bool else 0
+    return pil_image, {
+        "pixels_per_cm": pixels_per_cm,
+        "aruco_detected": aruco_detected,
+        "pred_label": pred_label,
+        "convnext_conf": convnext_conf,
+        "gradcam_results": gradcam_results,
+        "gradcam_hotspot": gradcam_hotspot,
+        "seg_results": seg_results,
+        "is_authentic": is_authentic,
+        "calculated_area_cm2": calculated_area_cm2,
+        "ai_infection_prob": ai_infection_prob,
+        "tissue_breakdown": tissue_breakdown,
+        "volumetric_results": volumetric_results
+    }
+
+
+def _save_image_and_build_pdf_sync(
+    pil_image: Image.Image,
+    image_path: Path,
+    pdf_path: Path,
+    pdf_payload: dict,
+    rel_image_key: str,
+    rel_pdf_key: str,
+) -> None:
+    """Saves JPEG, compiles ReportLab PDF, and pushes both to portable Object Storage."""
+    jpeg_buf = io.BytesIO()
+    pil_image.save(jpeg_buf, format='JPEG', quality=90)
+    jpeg_bytes = jpeg_buf.getvalue()
+    image_path.parent.mkdir(parents=True, exist_ok=True)
+    image_path.write_bytes(jpeg_bytes)
+    object_storage.put_bytes(rel_image_key, jpeg_bytes, "image/jpeg")
+
+    build_pdf(str(pdf_path), pdf_payload, str(image_path))
+    if pdf_path.exists():
+        object_storage.put_bytes(rel_pdf_key, pdf_path.read_bytes(), "application/pdf")
+
+
+@router.post("/analyze-wound", summary="Run Full Clinical SINBAD & Multi-Tissue Analysis")
+async def analyze_wound(
+    request: Request,
+    file: UploadFile = File(..., description="High-resolution clinical wound image with ArUco marker"),
+    is_hindfoot: str = Form("false", description="Ulcer location on midfoot or hindfoot"),
+    has_ischemia: str = Form("false", description="Reduced pedal pulses or ABI < 0.8"),
+    has_neuropathy: str = Form("false", description="Loss of 10g monofilament protective sensation"),
+    is_deep: str = Form("false", description="Ulcer probing to deep tendon, fascia, or bone"),
+    patient_name: str = Form("New Patient", description="Full Legal Name"),
+    patient_age: str = Form("58", description="Patient Age"),
+    patient_gender: str = Form("Male", description="Patient Gender"),
+    diabetes_type: str = Form("Type 2 DM", description="Diabetes history"),
+    hba1c: str = Form("", description="Latest HbA1c percentage (optional)"),
+    patient_id: str = Form(None, description="Patient MRN / ID"),
+    location_label: str = Form(None, description="Anatomical site description"),
+    db: AsyncSession = Depends(get_db),
+    doctor: Dict[str, Any] = Depends(get_current_doctor),
+):
+    try:
+        if not (file.content_type or "").startswith("image/"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid file format. Upload a valid JPEG, PNG, or TIFF image."
+            )
+
+        is_hindfoot_bool = parse_form_bool(is_hindfoot)
+        has_ischemia_bool = parse_form_bool(has_ischemia)
+        has_neuropathy_bool = parse_form_bool(has_neuropathy)
+        is_deep_bool = parse_form_bool(is_deep)
+
+        if not patient_id or patient_id.strip() == "":
+            patient_id = f"DFU-{uuid.uuid4().hex[:6].upper()}"
+
+        if not location_label or location_label.strip() == "":
+            location_label = "Right Plantar Hindfoot / Heel" if is_hindfoot_bool else "Left Forefoot Metatarsal"
+
+        image_bytes = await file.read()
+        if len(image_bytes) > MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="Uploaded image exceeds the 20 MB size limit."
+            )
+
+        # Offload CPU/GPU-heavy OpenCV & PyTorch inference from the main asyncio event loop
+        try:
+            pil_image, cv_out = await run_in_threadpool(
+                _execute_cv_pipeline_sync,
+                image_bytes,
+                is_deep_bool
+            )
+        except ValueError as qual_err:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(qual_err)
+            )
+        except RuntimeError as ml_err:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(ml_err)
+            )
+        except (UnidentifiedImageError, OSError):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Uploaded file is corrupted or not a valid image."
+            )
+
+        pixels_per_cm = cv_out["pixels_per_cm"]
+        aruco_detected = cv_out["aruco_detected"]
+        pred_label = cv_out["pred_label"]
+        convnext_conf = cv_out["convnext_conf"]
+        gradcam_results = cv_out["gradcam_results"]
+        gradcam_hotspot = cv_out["gradcam_hotspot"]
+        seg_results = cv_out["seg_results"]
+        is_authentic = cv_out["is_authentic"]
+        calculated_area_cm2 = cv_out["calculated_area_cm2"]
+        ai_infection_prob = cv_out["ai_infection_prob"]
+        tissue_breakdown = cv_out["tissue_breakdown"]
+        volumetric_results = cv_out["volumetric_results"]
+
+        # Authoritative IWGDF SINBAD Scoring Matrix (0 - 6) — unified >=60% bacterial cutoff
+        wound_present = bool(is_authentic and calculated_area_cm2 > 0.0)
+        site_pt = 1 if (wound_present and is_hindfoot_bool) else 0
         ischemia_pt = 1 if has_ischemia_bool else 0
         neuropathy_pt = 1 if has_neuropathy_bool else 0
-        infection_pt = 1 if (ai_infection_prob > 0.5) else 0
-        area_pt = 1 if (calculated_area_cm2 >= 1.0) else 0
-        depth_pt = 1 if is_deep_bool else 0
+        infection_pt = 1 if (wound_present and ai_infection_prob >= 0.6) else 0
+        area_pt = 1 if (wound_present and calculated_area_cm2 >= 1.0) else 0
+        depth_pt = 1 if (wound_present and (is_deep_bool or volumetric_results.get("max_depth_mm", 0.0) >= 4.0)) else 0
 
-        # Strict Mathematical Sum (0 - 6)
         sinbad_score = site_pt + ischemia_pt + neuropathy_pt + infection_pt + area_pt + depth_pt
+        infection_risk_pct = round(ai_infection_prob * 100, 1)
 
-        # 7. Clinical Severity & Dynamic Protocol Stratification
         if sinbad_score >= 4:
             tier = "High Risk / Critical"
             triage_label = "CRITICAL SURGICAL EMERGENCY"
@@ -150,83 +332,98 @@ async def analyze_wound(
             triage_bg = "#fff1f1"
             healing_time = "20 - 28 Weeks"
             rec = "Immediate Surgical Debridement & Multidisciplinary Limb Salvage Protocol."
-
-            # Dynamic Doctor Feedback & Action Items
             action_deadline = "In-Person Visit Required within 24 Hours."
-            doctor_feedback = "AI overlay indicates severe subcutaneous spreading at the plantar aspect. Immediate intervention is required to control infection spread before it compromises the bone. Complete pressure offloading is mandatory."
-            medications = ["Amoxicillin-Clavulanate 875/125 mg (Every 12 hours)", "Ibuprofen 400 mg (Pain Management)"]
-
+            doctor_feedback = "Severe high-risk diabetic foot presentation requiring urgent specialist evaluation, offloading, and vascular assessment."
+            medications = []
         elif sinbad_score >= 2:
             tier = "Moderate Risk"
             triage_label = "MODERATE RISK"
             triage_color = "#f59e0b"
             triage_bg = "#fffbeb"
-            healing_time = "8 - 12 Weeks"
-            rec = "Specialist Offloading Footwear, Antimicrobial Dressings & Bi-Weekly Surveillance."
-
+            healing_time = "8 - 12 Weeks" if wound_present else "Intact Skin (Elevated Risk)"
+            rec = (
+                "Specialist Offloading Footwear, Antimicrobial Dressings & Bi-Weekly Surveillance."
+                if wound_present
+                else "Preventive Podiatric Foot Care, Vascular/Neuropathy Surveillance & Protective Footwear."
+            )
             action_deadline = "Schedule Consultation within 7 Days."
-            doctor_feedback = "AI detects active ulceration with moderate tissue damage. Infection risk is elevated but contained. Implement daily antimicrobial dressings and maintain strict diabetic diet."
-            medications = ["Topical Silver Sulfadiazine", "Strict Glycemic Control Regime"]
-
+            doctor_feedback = (
+                "Active ulceration with moderate risk factors detected. Prompt outpatient wound clinic review and pressure offloading advised."
+                if wound_present
+                else "No active ulcer detected, but elevated vascular/neuropathy risk factors warrant preventive specialist follow-up."
+            )
+            medications = []
         else:
             tier = "Low Risk"
             triage_label = "LOW RISK"
             triage_color = "#10b981"
             triage_bg = "#ecfdf5"
-            healing_time = "3 - 4 Weeks"
-            rec = "Routine Primary Wound Care & Standard Pressure Offloading."
-
+            healing_time = "3 - 4 Weeks" if wound_present else "Intact Skin (Routine Surveillance)"
+            rec = "Routine Primary Wound Care & Standard Pressure Offloading." if wound_present else "Continue Daily Preventive Foot Care & Moisturization."
             action_deadline = "Standard Follow-up in 30 Days."
-            doctor_feedback = "Wound appears stable with high granulation tissue. No severe infection markers detected. Continue standard preventative care and daily foot inspections."
-            medications = ["Standard Saline Wound Wash", "Moisturizing Emollients (Avoid toes)"]
+            doctor_feedback = (
+                "Preliminary AI screening suggests stable superficial margins. Awaiting physician review; not a standalone medical diagnosis."
+                if wound_present
+                else "Preliminary AI screening did not identify an open ulcerative breach. Continue daily preventive foot checks; not a standalone medical diagnosis."
+            )
+            medications = []
 
-        tissue_breakdown = seg_results.get("tissue_breakdown", {
-            "granulation": 45.0,
-            "slough": 35.0,
-            "necrotic": 20.0
-        })
-
-        # 8. Construct Patient Record and Automatically Register into Central Triage Queue
         parsed_age = 58
         try:
             parsed_age = int(str(patient_age).replace("Years", "").replace("yrs", "").strip())
         except Exception:
             parsed_age = 58
 
-        raw_image_b64 = base64.b64encode(image_bytes).decode("utf-8")
-        original_image_data_url = f"data:image/jpeg;base64,{raw_image_b64}"
+        now = datetime.now(timezone.utc)
+        report_number = f"H6-{now.strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
+        assessment_id = f"ASMT-{uuid.uuid4().hex[:10].upper()}"
+
+        # Store compact 640px JPEG thumbnail in DB row to prevent multi-MB base64 DB bloat;
+        # full-resolution scan JPEG is persisted to portable Object Storage below.
+        original_image_data_url = make_db_thumbnail_data_url(pil_image, max_dim=640, quality=74)
+        raw_image_b64 = original_image_data_url.split(",", 1)[1] if "," in original_image_data_url else ""
         mask_image_b64 = seg_results.get("mask_image_base64", "")
-        mask_image_data_url = f"data:image/png;base64,{mask_image_b64}" if mask_image_b64 and not mask_image_b64.startswith("data:") else mask_image_b64
+        mask_image_data_url = (
+            f"data:image/png;base64,{mask_image_b64}"
+            if mask_image_b64 and not mask_image_b64.startswith("data:")
+            else mask_image_b64
+        )
 
         patient_record = {
             "id": patient_id,
+            "reportNumber": report_number,
             "name": patient_name,
             "age": parsed_age,
             "gender": patient_gender,
             "diabetesType": diabetes_type,
-            "hba1c": "8.9%",
+            "hba1c": (hba1c.strip() if hba1c and hba1c.strip() else "Not recorded"),
             "locationLabel": location_label,
             "siteScore": site_pt,
             "ischemiaScore": ischemia_pt,
             "neuropathyScore": neuropathy_pt,
+            "bacterialScore": infection_pt,
+            "areaScore": area_pt,
             "depthScore": depth_pt,
             "calculatedSinbad": sinbad_score,
             "woundAreaCm2": round(calculated_area_cm2, 2),
             "arucoCalibration": round(pixels_per_cm, 1),
-            "infectionRiskPercent": round(ai_infection_prob * 100, 1),
-            "convnextConfidence": round(ai_infection_prob * 100, 1),
+            "arucoDetected": aruco_detected,
+            "areaIsUncalibrated": not aruco_detected,
+            "depthIsHeuristic": True,
+            "infectionRiskPercent": infection_risk_pct,
+            "convnextConfidence": convnext_conf,
             "tissueBreakdown": tissue_breakdown,
             "originalImage": original_image_data_url,
             "aiMaskImage": mask_image_data_url,
             "maskImage": mask_image_data_url,
             "gradcamHeatmap": gradcam_results.get("gradcam_heatmap_base64", ""),
             "gradcamOverlay": gradcam_results.get("gradcam_overlay_base64", ""),
-            "gradcamHotspot": gradcam_results.get("hotspot_coordinates", {}),
+            "gradcamHotspot": gradcam_hotspot,
             "gradcamPeakIntensity": gradcam_results.get("peak_intensity", 0.0),
-            "maxDepthMm": volumetric_results.get("max_depth_mm", 2.4),
-            "meanDepthMm": volumetric_results.get("mean_depth_mm", 1.6),
-            "woundVolumeCm3": volumetric_results.get("wound_volume_cm3", 0.12),
-            "depthClassification": volumetric_results.get("depth_classification", "Superficial Dermal Ulcer"),
+            "maxDepthMm": volumetric_results.get("max_depth_mm", 0.0),
+            "meanDepthMm": volumetric_results.get("mean_depth_mm", 0.0),
+            "woundVolumeCm3": volumetric_results.get("wound_volume_cm3", 0.0),
+            "depthClassification": volumetric_results.get("depth_classification", "Intact Epithelium"),
             "depthMapBase64": volumetric_results.get("depth_map_base64", ""),
             "crossSectionProfile": volumetric_results.get("cross_section_profile", []),
             "mesh3d": volumetric_results.get("mesh_3d", {}),
@@ -237,56 +434,79 @@ async def analyze_wound(
             "triageColor": triage_color,
             "triageBg": triage_bg,
             "radarData": [
-                { "axis": f"Site ({'Hindfoot' if is_hindfoot_bool else 'Forefoot'})", "value": 100 if is_hindfoot_bool else 20, "label": f"{'Hindfoot' if is_hindfoot_bool else 'Forefoot'} ({site_pt})" },
-                { "axis": "Ischemia", "value": 100 if has_ischemia_bool else 10, "label": f"{'Reduced' if has_ischemia_bool else 'Intact'} ({ischemia_pt})" },
-                { "axis": "Neuropathy", "value": 100 if has_neuropathy_bool else 10, "label": f"{'Present' if has_neuropathy_bool else 'Intact'} ({neuropathy_pt})" },
-                { "axis": "Bacterial Load", "value": round(ai_infection_prob * 100), "label": f"{round(ai_infection_prob * 100, 1)}% ({infection_pt})" },
-                { "axis": "Area (≥1cm²)", "value": 90 if calculated_area_cm2 >= 1.0 else 30, "label": f"{round(calculated_area_cm2, 2)}cm² ({area_pt})" },
-                { "axis": "Depth (Bone/Fascia)", "value": 100 if is_deep_bool else 20, "label": f"{'Deep' if is_deep_bool else 'Superficial'} ({depth_pt})" },
+                {"axis": f"Site ({'Hindfoot' if is_hindfoot_bool else 'Forefoot'})", "value": 100 if site_pt else 20, "label": f"{'Hindfoot' if is_hindfoot_bool else 'Forefoot'} ({site_pt})"},
+                {"axis": "Ischemia", "value": 100 if ischemia_pt else 10, "label": f"{'Reduced' if ischemia_pt else 'Intact'} ({ischemia_pt})"},
+                {"axis": "Neuropathy", "value": 100 if neuropathy_pt else 10, "label": f"{'Present' if neuropathy_pt else 'Intact'} ({neuropathy_pt})"},
+                {"axis": "Bacterial Load", "value": round(infection_risk_pct), "label": f"{infection_risk_pct}% ({infection_pt})"},
+                {"axis": "Area (>=1cm²)", "value": 90 if area_pt else 20, "label": f"{round(calculated_area_cm2, 2)}cm² ({area_pt})"},
+                {"axis": "Depth (Bone/Fascia)", "value": 100 if depth_pt else 20, "label": f"{'Deep' if depth_pt else 'Superficial'} ({depth_pt})"},
             ],
-            "trajectoryData": [
-                { "week": "W0 (Today)", "actual": round(calculated_area_cm2, 2), "projectedStandard": round(calculated_area_cm2, 2), "projectedMulti": round(calculated_area_cm2, 2) },
-                { "week": "W2", "projectedStandard": round(calculated_area_cm2 * 0.94, 2), "projectedMulti": round(calculated_area_cm2 * 0.80, 2) },
-                { "week": "W4", "projectedStandard": round(calculated_area_cm2 * 0.86, 2), "projectedMulti": round(calculated_area_cm2 * 0.57, 2) },
-                { "week": "W6", "projectedStandard": round(calculated_area_cm2 * 0.75, 2), "projectedMulti": round(calculated_area_cm2 * 0.36, 2) },
-                { "week": "W8", "projectedStandard": round(calculated_area_cm2 * 0.63, 2), "projectedMulti": round(calculated_area_cm2 * 0.18, 2) },
-                { "week": "W10", "projectedStandard": round(calculated_area_cm2 * 0.49, 2), "projectedMulti": round(calculated_area_cm2 * 0.06, 2) },
-                { "week": "W12", "projectedStandard": round(calculated_area_cm2 * 0.36, 2), "projectedMulti": 0.00 },
-            ],
+            "trajectoryData": (
+                []
+                if not wound_present
+                else [
+                    {"week": "W0 (Today)", "actual": round(calculated_area_cm2, 2), "projectedStandard": round(calculated_area_cm2, 2), "projectedMulti": round(calculated_area_cm2, 2)},
+                    {"week": "W2", "projectedStandard": round(calculated_area_cm2 * (0.98 if sinbad_score >= 4 else 0.94), 2), "projectedMulti": round(calculated_area_cm2 * (0.90 if sinbad_score >= 4 else 0.80), 2)},
+                    {"week": "W4", "projectedStandard": round(calculated_area_cm2 * (0.94 if sinbad_score >= 4 else 0.86), 2), "projectedMulti": round(calculated_area_cm2 * (0.80 if sinbad_score >= 4 else 0.57), 2)},
+                    {"week": "W6", "projectedStandard": round(calculated_area_cm2 * (0.89 if sinbad_score >= 4 else 0.75), 2), "projectedMulti": round(calculated_area_cm2 * (0.70 if sinbad_score >= 4 else 0.36), 2)},
+                    {"week": "W8", "projectedStandard": round(calculated_area_cm2 * (0.83 if sinbad_score >= 4 else 0.63), 2), "projectedMulti": round(calculated_area_cm2 * (0.60 if sinbad_score >= 4 else 0.18), 2)},
+                    {"week": "W10", "projectedStandard": round(calculated_area_cm2 * (0.76 if sinbad_score >= 4 else 0.49), 2), "projectedMulti": round(calculated_area_cm2 * (0.50 if sinbad_score >= 4 else 0.08), 2)},
+                    {"week": "W12", "projectedStandard": round(calculated_area_cm2 * (0.68 if sinbad_score >= 4 else 0.36), 2), "projectedMulti": round(calculated_area_cm2 * (0.40 if sinbad_score >= 4 else 0.04), 2)},
+                ]
+            ),
             "actionPlan": {
+                "reportNumber": report_number,
                 "headline": rec,
                 "debridement": "Sharp mechanical debridement of slough margin required." if sinbad_score >= 3 else "Callus and hyperkeratotic rim reduction.",
                 "offloading": "Immediate non-weight bearing Total Contact Casting (TCC) or Pneumatic Walker." if sinbad_score >= 4 else "Custom molded neuropathic orthotics with metatarsal relief.",
                 "dressing": "Hydrofiber silver antimicrobials with alginate barrier changed q48h." if sinbad_score >= 3 else "Collagen matrix dressing with secondary polyurethane foam.",
-                "consultation": "Urgent Vascular Surgery Consult for ABI/Duplex Angiography within 24-48 hours." if sinbad_score >= 4 else "Routine 2-week podiatry follow-up."
+                "consultation": "Urgent Vascular Surgery Consult for ABI/Duplex Angiography within 24-48 hours." if sinbad_score >= 4 else "Routine 2-week podiatry follow-up.",
+                "volumetricMetrology": volumetric_results,
+                "gradcamTelemetry": {
+                    "overlay": gradcam_results.get("gradcam_overlay_base64", ""),
+                    "heatmap": gradcam_results.get("gradcam_heatmap_base64", ""),
+                    "hotspot": gradcam_hotspot,
+                    "peakIntensity": gradcam_results.get("peak_intensity", 0.0)
+                }
             }
         }
 
-        # Auto-register into relational database doctor triage queue
         saved_record = await add_or_update_patient_in_db(db, patient_record)
-
-        # Broadcast sub-50ms real-time event to all connected doctor terminals (WebSocket + SSE)
         await event_bus.broadcast_patient_intake(saved_record)
 
-        # Generate official ReportLab vector clinical PDF
-        now = datetime.now(timezone.utc)
-        report_number = f"H6-{now.strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
-        assessment_id = f"ASMT-{uuid.uuid4().hex[:10].upper()}"
-
         image_path = UPLOAD_ROOT / f"{report_number}.jpg"
-        pil_image.save(image_path, format='JPEG', quality=90)
-
         pdf_path = REPORT_ROOT / f"{report_number}.pdf"
+        rel_image_key = f"uploads/{report_number}.jpg"
+        rel_pdf_key = f"reports/{report_number}.pdf"
+        mobile_triage_category = (
+            "URGENT_ATTENTION"
+            if sinbad_score >= 4
+            else ("ATTENTION_RECOMMENDED" if sinbad_score >= 2 else "LOW_CONCERN")
+        )
+        base_url = settings.PUBLIC_BASE_URL or str(request.base_url).rstrip('/')
+        pdf_sig = create_media_token(report_number, purpose="pdf", expires_minutes=120)
+        img_sig = create_media_token(report_number, purpose="image", expires_minutes=120)
+        signed_pdf_url = f"{base_url}/api/v1/reports/{report_number}/pdf?token={pdf_sig}"
+        signed_img_url = f"{base_url}/api/v1/reports/{report_number}/image?token={img_sig}"
         pdf_payload = {
+            'patient_id': patient_id,
+            'patientIdentifier': patient_id,
             'assessmentId': assessment_id,
             'reportNumber': report_number,
-            'triageCategory': triage_label,
+            'source': 'clinic_intake',
+            'triageCategory': mobile_triage_category,
             'riskLevel': tier,
             'severityTier': tier,
+            'triageColor': triage_color,
+            'healingEstimateWeeks': healing_time,
+            'healing_time': healing_time,
+            'originalImage': signed_img_url,
+            'pdfUrl': signed_pdf_url,
+            'pdf_url': signed_pdf_url,
             'sinbadBreakdown': {
                 'totalScore': sinbad_score,
                 'maxPossibleScore': 6,
-                'category': triage_label,
+                'category': mobile_triage_category,
                 'siteScore': site_pt,
                 'ischemiaScore': ischemia_pt,
                 'neuropathyScore': neuropathy_pt,
@@ -295,11 +515,15 @@ async def analyze_wound(
                 'depthScore': depth_pt
             },
             'findings': [
-                task1_results.get("prediction", "Evaluated"),
+                pred_label,
                 f"SINBAD Score: {sinbad_score}/6 ({tier})",
-                f"Infection risk: {round(ai_infection_prob * 100, 1)}%",
-                f"Calculated wound area: {calculated_area_cm2:.2f} cm²",
-                f"Depth classification: {volumetric_results.get('depth_classification', 'Superficial')}"
+                f"Visual ulcer / infection risk signal: {infection_risk_pct}% (confirm clinically)",
+                (
+                    f"Calculated wound area: {calculated_area_cm2:.2f} cm² ({'ArUco calibrated' if aruco_detected else 'uncalibrated estimate'})"
+                    if wound_present
+                    else "No active ulcerative skin breach (Intact healthy skin)"
+                ),
+                f"Estimated depth (2D visual heuristic): {volumetric_results.get('depth_classification', 'Intact Epithelium')}"
             ],
             'recommendedActions': [rec],
             'requiresSpecialistEscalation': sinbad_score >= 4,
@@ -311,11 +535,21 @@ async def analyze_wound(
                 'diabetesType': diabetes_type
             },
             'aiDiagnostics': {
-                'task1Classification': task1_results.get("prediction", "Abnormal(Ulcer)"),
-                'convnextConfidence': round(ai_infection_prob * 100, 1),
-                'infectionRiskPercent': round(ai_infection_prob * 100, 1),
+                'task1Classification': pred_label,
+                'convnextConfidence': convnext_conf,
+                'infectionRiskPercent': infection_risk_pct,
                 'calculatedAreaCm2': round(calculated_area_cm2, 2),
+                'arucoDetected': aruco_detected,
+                'areaIsUncalibrated': not aruco_detected,
+                'depthIsHeuristic': True,
+                'pixelsPerCm': round(pixels_per_cm, 1),
+                'coveragePercentage': float(seg_results.get('coverage_percentage', 0.0)) if wound_present else 0.0,
+                'woundDetected': wound_present,
                 'tissueBreakdown': tissue_breakdown,
+                'maskImageBase64': mask_image_b64 if wound_present else '',
+                'woundRoi': seg_results.get('wound_roi', {}),
+                'croppedImageBase64': seg_results.get('cropped_image_base64', '') if wound_present else '',
+                'croppedMaskBase64': seg_results.get('cropped_mask_base64', '') if wound_present else '',
                 'volumetric': volumetric_results
             },
             'clinicalProtocol': {
@@ -326,16 +560,47 @@ async def analyze_wound(
             }
         }
         try:
-            build_pdf(str(pdf_path), pdf_payload, str(image_path))
+            await run_in_threadpool(
+                _save_image_and_build_pdf_sync,
+                pil_image,
+                image_path,
+                pdf_path,
+                pdf_payload,
+                rel_image_key,
+                rel_pdf_key,
+            )
         except Exception as pdf_err:
             print(f"⚠️ [PDF WARNING] PDF compilation in analyze-wound: {pdf_err}")
 
-        # 9. Assemble Full Data Contract for Client Response
+        # Always persist into mobile_reports with portable relative storage key
+        try:
+            from app.db.patient_db import execute as patient_db_execute, resolve_mobile_user_id
+            matched_user_id = await run_in_threadpool(resolve_mobile_user_id, patient_id, patient_name)
+            await run_in_threadpool(
+                patient_db_execute,
+                '''INSERT INTO mobile_reports(
+                       user_id, report_number, assessment_id, patient_identifier,
+                       generated_at, image_path, latitude, longitude, payload_json
+                   ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                (matched_user_id, report_number, assessment_id, patient_id, now.isoformat(),
+                 rel_image_key, None, None, json.dumps(pdf_payload))
+            )
+            print(f"✅ [MOBILE SYNC] Clinic intake {report_number} linked to patient={patient_id}, mobile user_id={matched_user_id}")
+        except Exception as sync_err:
+            print(f"⚠️ [MOBILE SYNC ERROR] Failed to persist clinic intake into mobile_reports: {sync_err}")
+
+        await run_in_threadpool(
+            record_audit_event,
+            "doctor", doctor["email"], doctor["name"],
+            "CLINIC_WOUND_ANALYZED", "patient", patient_id,
+            {"reportNumber": report_number, "sinbadScore": sinbad_score},
+            request.client.host if request.client else "",
+        )
         return {
             "patient_id": patient_id,
             "report_number": report_number,
             "assessment_id": assessment_id,
-            "pdf_url": f"/api/v1/reports/{report_number}/pdf",
+            "pdf_url": signed_pdf_url,
             "sinbad_score": sinbad_score,
             "severity_tier": tier,
             "triage_label": triage_label,
@@ -351,23 +616,25 @@ async def analyze_wound(
                 "depth": depth_pt
             },
             "ai_diagnostics": {
-                "task1_classification": task1_results.get("prediction", "Abnormal(Ulcer)"),
-                "convnext_confidence": round(ai_infection_prob * 100, 1),
-                "infection_risk_percent": round(ai_infection_prob * 100, 1),
+                "task1_classification": pred_label,
+                "convnext_confidence": convnext_conf,
+                "infection_risk_percent": infection_risk_pct,
                 "calculated_area_cm2": round(calculated_area_cm2, 2),
                 "aruco_detected": aruco_detected,
+                "area_is_uncalibrated": not aruco_detected,
+                "depth_is_heuristic": True,
                 "pixels_per_cm": round(pixels_per_cm, 1),
                 "tissue_breakdown": tissue_breakdown,
                 "mask_image_base64": mask_image_data_url,
                 "original_image_base64": original_image_data_url,
                 "gradcam_heatmap_base64": gradcam_results.get("gradcam_heatmap_base64", ""),
                 "gradcam_overlay_base64": gradcam_results.get("gradcam_overlay_base64", ""),
-                "gradcam_hotspot": gradcam_results.get("hotspot_coordinates", {}),
+                "gradcam_hotspot": gradcam_hotspot,
                 "gradcam_peak_intensity": gradcam_results.get("peak_intensity", 0.0),
-                "max_depth_mm": volumetric_results.get("max_depth_mm", 2.4),
-                "mean_depth_mm": volumetric_results.get("mean_depth_mm", 1.6),
-                "wound_volume_cm3": volumetric_results.get("wound_volume_cm3", 0.12),
-                "depth_classification": volumetric_results.get("depth_classification", "Superficial Dermal Ulcer"),
+                "max_depth_mm": volumetric_results.get("max_depth_mm", 0.0),
+                "mean_depth_mm": volumetric_results.get("mean_depth_mm", 0.0),
+                "wound_volume_cm3": volumetric_results.get("wound_volume_cm3", 0.0),
+                "depth_classification": volumetric_results.get("depth_classification", "Intact Epithelium"),
                 "depth_map_base64": volumetric_results.get("depth_map_base64", ""),
                 "cross_section_profile": volumetric_results.get("cross_section_profile", []),
                 "mesh_3d": volumetric_results.get("mesh_3d", {})
@@ -378,7 +645,7 @@ async def analyze_wound(
                 "doctor_feedback": doctor_feedback,
                 "medications": medications
             },
-            "patient_record": patient_record
+            "patient_record": saved_record
         }
 
     except HTTPException:
@@ -389,5 +656,5 @@ async def analyze_wound(
         print(f"❌ [SINBAD ERROR] {e}", flush=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Clinical Pipeline Processing Error: {str(e)}"
+            detail="Clinical wound analysis pipeline encountered an internal error. Please retry."
         )

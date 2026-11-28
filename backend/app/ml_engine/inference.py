@@ -20,6 +20,10 @@ inference_transforms = transforms.Compose([
 _model = None
 
 
+def is_model_loaded() -> bool:
+    return _model is not None
+
+
 # ==========================================
 # 2. DYNAMIC MODEL LOADER
 # ==========================================
@@ -75,8 +79,10 @@ def load_model():
 # 3. PREDICTION ENGINE
 # ==========================================
 def predict_wound(image: Image.Image) -> dict:
-    """Takes a PIL Image and returns class predictions with confidence scores."""
+    """Takes a PIL Image and returns class predictions with explicit ulcer probability."""
     model = load_model()
+    if image.mode != "RGB":
+        image = image.convert("RGB")
 
     input_tensor = inference_transforms(image).unsqueeze(0).to(device)
 
@@ -87,10 +93,13 @@ def predict_wound(image: Image.Image) -> dict:
 
     predicted_class = CLASSES[predicted_idx.item()]
     confidence_score = round(confidence.item() * 100, 2)
+    ulcer_prob = round(float(probabilities[0].item()), 4)
 
     return {
         "prediction": predicted_class,
         "confidence": confidence_score,
+        "ulcer_probability": ulcer_prob,
+        "infection_probability": ulcer_prob,
         "is_ulcer": predicted_class == 'Abnormal(Ulcer)'
     }
 
