@@ -25,8 +25,8 @@ else:
 
     # Cloud-safe connection pool limits (respects Supabase Free/Starter & Render/Railway connection caps)
     engine_kwargs.update({
-        "pool_size": 5,
-        "max_overflow": 10,
+        "pool_size": 4,
+        "max_overflow": 6,
         "pool_pre_ping": True,
         "pool_recycle": 300,
     })

@@ -4,13 +4,18 @@ import {
   AppState,
   AppStateStatus,
   Image,
+  KeyboardAvoidingView,
   Linking,
+  Modal,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
+import * as WebBrowser from 'expo-web-browser';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -33,6 +38,9 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
   const [openingPdf, setOpeningPdf] = useState(false);
   const [requestingReverify, setRequestingReverify] = useState(false);
   const [reverifySent, setReverifySent] = useState(false);
+  const [reverifyModalOpen, setReverifyModalOpen] = useState(false);
+  const [reverifyNotes, setReverifyNotes] = useState('');
+  const [imgLoadFailed, setImgLoadFailed] = useState(false);
   const [showMask, setShowMask] = useState(true);
   const [viewMode, setViewMode] = useState<'framed' | 'roi'>('framed');
   const [doctorReview, setDoctorReview] = useState<any>(null);
@@ -44,6 +52,10 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
   const reportId = response.reportNumber || record.reportNumber || response.assessmentId || '';
   const patientIdentifier = (response as any).patientIdentifier || record.patientIdentifier || '';
   const isLocal = reportId.includes('LOCAL') || record.syncStatus === 'pending_upload';
+
+  useEffect(() => {
+    setImgLoadFailed(false);
+  }, [reportId, viewMode]);
 
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState: AppStateStatus) => {
@@ -58,14 +70,14 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
     let isSubscribed = true;
     const fetchReviewAndReferrals = async () => {
       try {
-        const [rev, refs] = await Promise.all([
+        const [rev, refsRes] = await Promise.all([
           ScreeningService.getLatestDoctorReview(reportId || undefined),
-          ScreeningService.getMyReferrals(),
+          ScreeningService.getMyReferralsResult(),
         ]);
-        if (isSubscribed && Array.isArray(refs)) {
-          setReferrals(refs);
+        if (isSubscribed && refsRes.ok) {
+          setReferrals(refsRes.referrals);
         }
-        if (isSubscribed && rev) {
+        if (isSubscribed && rev && rev.ok !== false) {
           if (rev.reverificationRequested && !rev.hasReview) {
             setDoctorReview(null);
             setReverifySent(true);
@@ -94,33 +106,29 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
       Alert.alert('Offline Report', 'Connect to the Heal6 server to request a physician re-verification.');
       return;
     }
-    Alert.alert(
-      'Request Physician Re-Verification',
-      'Flag this scan for manual re-review by your attending physician?',
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Send Request',
-          onPress: async () => {
-            setRequestingReverify(true);
-            try {
-              await ScreeningService.requestReverification(
-                patientIdentifier,
-                `Patient requested manual re-verification for report ${reportId}`,
-                reportId || undefined
-              );
-              setDoctorReview(null);
-              setReverifySent(true);
-              Alert.alert('Request Sent', 'Your attending physician has been notified in real time.');
-            } catch {
-              Alert.alert('Request Failed', 'Could not reach the clinical server. Please try again.');
-            } finally {
-              setRequestingReverify(false);
-            }
-          },
-        },
-      ]
-    );
+    setReverifyNotes('');
+    setReverifyModalOpen(true);
+  };
+
+  const submitReverificationRequest = async () => {
+    setRequestingReverify(true);
+    try {
+      const noteText =
+        reverifyNotes.trim() || `Patient requested manual re-verification for report ${reportId}`;
+      await ScreeningService.requestReverification(
+        patientIdentifier,
+        noteText,
+        reportId || undefined
+      );
+      setReverifyModalOpen(false);
+      setDoctorReview(null);
+      setReverifySent(true);
+      Alert.alert('Request Sent', 'Your attending physician has been notified in real time with your notes.');
+    } catch {
+      Alert.alert('Request Failed', 'Could not reach the clinical server. Please try again.');
+    } finally {
+      setRequestingReverify(false);
+    }
   };
 
   const openPdf = async () => {
@@ -134,7 +142,11 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
     setOpeningPdf(true);
     try {
       const url = await ScreeningService.getPdfLink(response.reportNumber || response.assessmentId);
-      await Linking.openURL(url);
+      try {
+        await WebBrowser.openBrowserAsync(url);
+      } catch {
+        await Linking.openURL(url);
+      }
     } catch {
       Alert.alert('PDF unavailable', 'The server could not create or open the PDF report.');
     } finally {
@@ -388,20 +400,23 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
 
           return (
             <View style={styles.imageWrapper}>
-              {activeMainUri ? (
+              {activeMainUri && !imgLoadFailed ? (
                 <Image
                   source={{ uri: activeMainUri }}
                   style={styles.image}
                   resizeMode={viewMode === 'roi' ? 'contain' : 'cover'}
+                  onError={() => setImgLoadFailed(true)}
                 />
               ) : (
                 <View style={[styles.image, styles.placeholderImage]}>
                   <Ionicons name="camera-outline" size={42} color={Colors.textSecondary} />
-                  <Text style={styles.placeholderImageText}>Clinical Foot Scan</Text>
+                  <Text style={styles.placeholderImageText}>
+                    {imgLoadFailed ? 'Scan Image Unavailable (Pull to Refresh)' : 'Clinical Foot Scan'}
+                  </Text>
                 </View>
               )}
 
-              {showMask && activeMaskUri && (
+              {showMask && activeMaskUri && !imgLoadFailed && (
                 <Image
                   source={{ uri: activeMaskUri }}
                   style={[StyleSheet.absoluteFill, { opacity: 0.72 }]}
@@ -836,6 +851,25 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
         </Text>
       </TouchableOpacity>
 
+      <TouchableOpacity
+        style={[
+          styles.bookApptBtn,
+          sinbadScore >= 4 && { backgroundColor: '#DC2626' },
+        ]}
+        onPress={() =>
+          root?.navigate(ROUTES.APPOINTMENT, {
+            isPriority: sinbadScore >= 4,
+            patientIdentifier,
+          })
+        }
+        activeOpacity={0.85}
+      >
+        <Ionicons name="calendar-outline" size={19} color={Colors.white} />
+        <Text style={styles.pdfText}>
+          {sinbadScore >= 4 ? 'Book Priority Clinic Consultation' : (t.bookAppointment || 'Book Clinic Appointment')}
+        </Text>
+      </TouchableOpacity>
+
       {!isLocal && (
         <TouchableOpacity
           style={[styles.outlineBtn, { marginTop: 10, marginBottom: 4, borderColor: reverifySent ? '#10B981' : '#0D9488' }]}
@@ -885,6 +919,65 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
           {t.disclaimer || 'Screening aid only — not a standalone medical diagnosis. Always consult a licensed physician for clinical diagnosis and treatment.'}
         </Text>
       </View>
+
+      {/* Physician Re-Verification Notes Modal */}
+      <Modal
+        visible={reverifyModalOpen}
+        transparent
+        animationType="slide"
+        onRequestClose={() => {
+          if (!requestingReverify) setReverifyModalOpen(false);
+        }}
+      >
+        <KeyboardAvoidingView
+          style={styles.reverifyBackdrop}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        >
+          <View style={styles.reverifyCard}>
+            <View style={styles.reverifyHeader}>
+              <Text style={styles.reverifyTitle}>Request Physician Re-Verification</Text>
+              <TouchableOpacity
+                onPress={() => !requestingReverify && setReverifyModalOpen(false)}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              >
+                <Ionicons name="close" size={22} color={Colors.textSecondary} />
+              </TouchableOpacity>
+            </View>
+            <Text style={styles.reverifySub}>
+              Share any changes in pain, redness, swelling, drainage, or questions for your attending physician:
+            </Text>
+            <TextInput
+              style={styles.reverifyInput}
+              value={reverifyNotes}
+              onChangeText={setReverifyNotes}
+              multiline
+              textAlignVertical="top"
+              placeholder="e.g., Redness around the heel increased since yesterday, mild warmth..."
+              placeholderTextColor={Colors.textMuted}
+              maxLength={600}
+            />
+            <View style={styles.reverifyActions}>
+              <TouchableOpacity
+                style={[styles.outlineBtn, { flex: 1, height: 46 }]}
+                disabled={requestingReverify}
+                onPress={() => setReverifyModalOpen(false)}
+              >
+                <Text style={styles.outlineText}>{t.cancel || 'Cancel'}</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.homeBtn, { flex: 1.3, height: 46 }]}
+                disabled={requestingReverify}
+                onPress={submitReverificationRequest}
+              >
+                <Ionicons name="send-outline" size={16} color={Colors.white} />
+                <Text style={styles.homeBtnText}>
+                  {requestingReverify ? 'Sending...' : 'Send to Doctor'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
     </ScrollView>
   );
 };
@@ -1013,7 +1106,7 @@ const styles = StyleSheet.create({
     borderRadius: 8,
   },
   arucoText: { fontSize: 10, fontWeight: '700', color: Colors.success },
-  image: { width: '100%', height: 230, borderRadius: 12, backgroundColor: '#EEF2F4' },
+  image: { width: '100%', height: 250, borderRadius: 12, backgroundColor: '#EEF2F4' },
   placeholderImage: {
     alignItems: 'center',
     justifyContent: 'center',
@@ -1554,5 +1647,60 @@ const styles = StyleSheet.create({
   },
   timelineConnectorActive: {
     backgroundColor: '#BAE6FD',
+  },
+  bookApptBtn: {
+    height: 50,
+    borderRadius: 14,
+    backgroundColor: '#0284C7',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    marginTop: 10,
+  },
+  reverifyBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(15, 23, 42, 0.55)',
+    justifyContent: 'center',
+    padding: 20,
+  },
+  reverifyCard: {
+    backgroundColor: Colors.white,
+    borderRadius: 18,
+    padding: 18,
+  },
+  reverifyHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 8,
+  },
+  reverifyTitle: {
+    fontSize: 16,
+    fontWeight: '900',
+    color: Colors.textPrimary,
+    flex: 1,
+    paddingRight: 8,
+  },
+  reverifySub: {
+    fontSize: 12.5,
+    color: Colors.textSecondary,
+    lineHeight: 18,
+    marginBottom: 12,
+  },
+  reverifyInput: {
+    minHeight: 96,
+    borderWidth: 1,
+    borderColor: Colors.border,
+    borderRadius: 12,
+    backgroundColor: '#F8FAFC',
+    padding: 12,
+    fontSize: 13.5,
+    color: Colors.textPrimary,
+    marginBottom: 14,
+  },
+  reverifyActions: {
+    flexDirection: 'row',
+    gap: 10,
   },
 });

@@ -3,7 +3,16 @@ from datetime import datetime, timezone
 from pydantic import BaseModel
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.concurrency import run_in_threadpool
-from app.db.patient_db import execute, fetchall, fetchone, profile_dict, record_audit_event
+from app.db.patient_db import (
+    execute,
+    fetchall,
+    fetchone,
+    profile_dict,
+    record_audit_event,
+    resolve_mobile_user_id,
+    get_owned_patient_identifiers,
+)
+from app.services.notification_service import notify_patient_clinical_update_sync
 from app.core.patient_auth import get_optional_patient_id, get_optional_web_patient_scope
 from app.core.security import (
     assert_patient_identifier_claimable_sync,
@@ -53,6 +62,11 @@ async def create_appointment(
 
     if web_scope is not None:
         resolved_pid = web_scope["patient_id"]
+
+    # When a clinician books a follow-up for a patient MRN, link to their mobile user account
+    # so the confirmed appointment appears immediately inside the patient's mobile app.
+    if doctor is not None and user_id is None and resolved_pid:
+        user_id = await run_in_threadpool(resolve_mobile_user_id, resolved_pid, resolved_name)
 
     if user_id is not None:
         if resolved_pid and doctor is None:
@@ -114,6 +128,20 @@ async def create_appointment(
     except Exception as bus_err:
         print(f"⚠️ [EVENT BUS WARNING] Appointment live push notice: {bus_err}")
 
+    if doctor is not None and (user_id is not None or resolved_pid):
+        try:
+            slot_txt = f"{body.preferred_date} {body.preferred_time}".strip()
+            await run_in_threadpool(
+                notify_patient_clinical_update_sync,
+                resolved_pid or f"PT-{user_id}",
+                "Clinic Follow-Up Scheduled",
+                f"{doctor.get('name', 'Your clinician')} scheduled a confirmed clinic visit on {slot_txt} ({body.reason}).",
+                {"type": "appointment", "appointmentId": apt_id, "status": initial_status},
+                user_id,
+            )
+        except Exception:
+            pass
+
     actor_role = "doctor" if doctor else ("patient" if user_id is not None else "web_patient")
     actor_id = doctor["email"] if doctor else (str(user_id) if user_id is not None else resolved_pid)
     await run_in_threadpool(
@@ -137,6 +165,17 @@ async def create_appointment(
     }
 
 
+def _list_mobile_user_appointments_sync(user_id: int):
+    owned_ids = [pid.lower() for pid in get_owned_patient_identifiers(user_id) if pid]
+    if owned_ids:
+        placeholders = ",".join(["?"] * len(owned_ids))
+        return fetchall(
+            f"SELECT * FROM appointments WHERE user_id = ? OR LOWER(TRIM(patient_identifier)) IN ({placeholders}) ORDER BY id DESC",
+            (user_id, *owned_ids),
+        )
+    return fetchall("SELECT * FROM appointments WHERE user_id = ? ORDER BY id DESC", (user_id,))
+
+
 @router.get('', summary="List Patient Appointments")
 async def list_appointments(
     patient_identifier: Optional[str] = None,
@@ -145,11 +184,7 @@ async def list_appointments(
     doctor: Optional[Dict[str, Any]] = Depends(get_optional_doctor),
 ):
     if user_id is not None:
-        rows = await run_in_threadpool(
-            fetchall,
-            'SELECT * FROM appointments WHERE user_id = ? ORDER BY id DESC',
-            (user_id,)
-        )
+        rows = await run_in_threadpool(_list_mobile_user_appointments_sync, user_id)
     elif web_scope is not None:
         rows = await run_in_threadpool(
             fetchall,
@@ -190,10 +225,16 @@ async def list_appointments(
 _ALLOWED_APPOINTMENT_STATUSES = {'REQUESTED', 'CONFIRMED', 'RESCHEDULED', 'COMPLETED', 'CANCELLED'}
 
 
-def _owns_appointment(existing: Any, user_id: Optional[int], web_scope: Optional[Dict[str, Any]]) -> bool:
+def _owns_appointment_sync(existing: Any, user_id: Optional[int], web_scope: Optional[Dict[str, Any]]) -> bool:
     row = dict(existing) if existing is not None else {}
-    if user_id is not None and row.get('user_id') is not None and int(row['user_id']) == int(user_id):
-        return True
+    if user_id is not None:
+        if row.get('user_id') is not None and int(row['user_id']) == int(user_id):
+            return True
+        row_pid = str(row.get('patient_identifier') or '').strip().lower()
+        if row_pid:
+            owned_lower = {pid.lower() for pid in get_owned_patient_identifiers(user_id)}
+            if row_pid in owned_lower:
+                return True
     if web_scope is not None:
         scoped_pid = str(web_scope.get('patient_id') or '').strip().lower()
         row_pid = str(row.get('patient_identifier') or '').strip().lower()
@@ -215,7 +256,7 @@ async def update_appointment(
     existing = await run_in_threadpool(fetchone, 'SELECT * FROM appointments WHERE id = ?', (appointment_id,))
     if not existing:
         raise HTTPException(status_code=404, detail='Appointment not found.')
-    if doctor is None and not _owns_appointment(existing, user_id, web_scope):
+    if doctor is None and not (await run_in_threadpool(_owns_appointment_sync, existing, user_id, web_scope)):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='You do not have permission to modify this appointment.')
 
     new_date = body.preferred_date if body.preferred_date is not None else existing['preferred_date']
@@ -243,9 +284,25 @@ async def update_appointment(
             'status': new_status,
             'preferredDate': new_date,
             'preferredTime': new_time,
+            'notes': new_notes,
         })
     except Exception:
         pass
+    if doctor is not None:
+        try:
+            target_uid = existing['user_id'] if 'user_id' in existing.keys() else None
+            target_pid = existing['patient_identifier'] if 'patient_identifier' in existing.keys() else ''
+            slot_txt = f"{new_date} {new_time}".strip()
+            await run_in_threadpool(
+                notify_patient_clinical_update_sync,
+                str(target_pid or ''),
+                f"Appointment {new_status.title()}",
+                f"Your clinic visit on {slot_txt} is now {new_status}.",
+                {"type": "appointment", "appointmentId": appointment_id, "status": new_status},
+                int(target_uid) if target_uid is not None else None,
+            )
+        except Exception:
+            pass
     return {'status': new_status, 'appointmentId': appointment_id, 'preferredDate': new_date, 'preferredTime': new_time}
 
 
@@ -258,16 +315,31 @@ async def cancel_appointment(
 ):
     if doctor is None and user_id is None and web_scope is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required.")
-    existing = await run_in_threadpool(fetchone, 'SELECT id, user_id, patient_identifier FROM appointments WHERE id = ?', (appointment_id,))
+    existing = await run_in_threadpool(fetchone, 'SELECT id, user_id, patient_identifier, preferred_date, preferred_time FROM appointments WHERE id = ?', (appointment_id,))
     if not existing:
         raise HTTPException(status_code=404, detail='Appointment not found.')
-    if doctor is None and not _owns_appointment(existing, user_id, web_scope):
+    if doctor is None and not (await run_in_threadpool(_owns_appointment_sync, existing, user_id, web_scope)):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='You do not have permission to cancel this appointment.')
     await run_in_threadpool(execute, "UPDATE appointments SET status = 'CANCELLED' WHERE id = ?", (appointment_id,))
     try:
         await event_bus.broadcast('APPOINTMENT_UPDATED', {'id': appointment_id, 'status': 'CANCELLED'})
     except Exception:
         pass
+    if doctor is not None:
+        try:
+            target_uid = existing['user_id'] if 'user_id' in existing.keys() else None
+            target_pid = existing['patient_identifier'] if 'patient_identifier' in existing.keys() else ''
+            slot_txt = f"{existing['preferred_date']} {existing['preferred_time'] or ''}".strip()
+            await run_in_threadpool(
+                notify_patient_clinical_update_sync,
+                str(target_pid or ''),
+                "Appointment Cancelled",
+                f"Your clinic visit scheduled for {slot_txt} was cancelled by the clinic. Open Heal6 to reschedule.",
+                {"type": "appointment", "appointmentId": appointment_id, "status": "CANCELLED"},
+                int(target_uid) if target_uid is not None else None,
+            )
+        except Exception:
+            pass
     return {'status': 'CANCELLED', 'appointmentId': appointment_id}
 
 

@@ -8,12 +8,12 @@ const getApiBaseUrl = () => {
   if (envUrl) {
     return envUrl
   }
+  // Production builds (Docker Compose Nginx on :5174, Vercel, or cloud reverse proxies) ALWAYS use same-origin relative /api
+  if (!import.meta.env.DEV) {
+    return ''
+  }
   if (typeof window !== 'undefined' && window.location?.hostname) {
-    const { protocol, hostname, port } = window.location
-    const isViteDevPort = port === '5173' || port === '5174'
-    if (!isViteDevPort) {
-      return ''
-    }
+    const { protocol, hostname } = window.location
     if (hostname !== 'localhost' && hostname !== '127.0.0.1') {
       return `${protocol}//${hostname}:8000`
     }
@@ -24,19 +24,117 @@ const getApiBaseUrl = () => {
 export const API_BASE_URL = getApiBaseUrl()
 
 const SESSION_TOKEN_KEY = 'heal6_patient_session_jwt'
+const ACTIVE_REPORT_STORAGE_KEY = 'heal6_web_active_report_v1'
+const AUTH_USER_STORAGE_KEY = 'heal6_web_patient_user_v1'
 
 export function getPatientSessionToken() {
   if (typeof window === 'undefined') return null
-  return sessionStorage.getItem(SESSION_TOKEN_KEY) || localStorage.getItem('heal6_patient_jwt')
+  return localStorage.getItem(SESSION_TOKEN_KEY) || sessionStorage.getItem(SESSION_TOKEN_KEY) || localStorage.getItem('heal6_patient_jwt')
 }
 
 export function setPatientSessionToken(token) {
   if (typeof window === 'undefined') return
   if (token) {
+    localStorage.setItem(SESSION_TOKEN_KEY, token)
     sessionStorage.setItem(SESSION_TOKEN_KEY, token)
   } else {
+    localStorage.removeItem(SESSION_TOKEN_KEY)
     sessionStorage.removeItem(SESSION_TOKEN_KEY)
     localStorage.removeItem('heal6_patient_jwt')
+  }
+}
+
+export function saveActiveWebReportState(snapshot) {
+  if (typeof window === 'undefined' || !snapshot) return
+  try {
+    // Strip large inline base64 previews to avoid QuotaExceededError; signed image URLs refresh on load
+    const safeReport = snapshot.aiReport ? { ...snapshot.aiReport } : null
+    if (safeReport && typeof safeReport.originalImage === 'string' && safeReport.originalImage.startsWith('data:') && safeReport.originalImage.length > 200000) {
+      delete safeReport.originalImage
+    }
+    const safePreview =
+      typeof snapshot.imagePreview === 'string' && snapshot.imagePreview.length <= 220000
+        ? snapshot.imagePreview
+        : null
+    localStorage.setItem(
+      ACTIVE_REPORT_STORAGE_KEY,
+      JSON.stringify({
+        aiReport: safeReport,
+        formData: snapshot.formData || null,
+        reportMetadata: snapshot.reportMetadata || null,
+        imagePreview: safePreview,
+        savedAt: Date.now(),
+      })
+    )
+  } catch {
+    // QuotaExceededError is non-fatal
+  }
+}
+
+export function loadActiveWebReportState() {
+  if (typeof window === 'undefined') return null
+  try {
+    const raw = localStorage.getItem(ACTIVE_REPORT_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (!parsed || !parsed.aiReport) return null
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+export function clearActiveWebReportState() {
+  if (typeof window === 'undefined') return
+  localStorage.removeItem(ACTIVE_REPORT_STORAGE_KEY)
+}
+
+export function getSavedWebPatientUser() {
+  if (typeof window === 'undefined') return null
+  try {
+    const raw = localStorage.getItem(AUTH_USER_STORAGE_KEY)
+    return raw ? JSON.parse(raw) : null
+  } catch {
+    return null
+  }
+}
+
+export function setSavedWebPatientUser(user) {
+  if (typeof window === 'undefined') return
+  if (user) {
+    localStorage.setItem(AUTH_USER_STORAGE_KEY, JSON.stringify(user))
+  } else {
+    localStorage.removeItem(AUTH_USER_STORAGE_KEY)
+  }
+}
+
+async function extractJsonError(response, fallback) {
+  try {
+    const data = await response.json()
+    if (typeof data?.detail === 'string' && data.detail.trim()) return data.detail
+    if (Array.isArray(data?.detail) && data.detail.length > 0) {
+      return data.detail.map((item) => item?.msg || JSON.stringify(item)).join('; ')
+    }
+    if (typeof data?.message === 'string' && data.message.trim()) return data.message
+  } catch {
+    const txt = await response.text().catch(() => '')
+    if (txt && txt.length < 250) return txt
+  }
+  return fallback || `Request failed (HTTP ${response.status})`
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 20000) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetch(url, { ...options, signal: controller.signal })
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new Error('Request timed out. Please check your network connection and retry.')
+    }
+    throw err
+  } finally {
+    clearTimeout(timer)
   }
 }
 
@@ -44,7 +142,7 @@ const UPLOAD_MAX_DIMENSION = 1280;
 const UPLOAD_JPEG_QUALITY = 0.82;
 const UPLOAD_TIMEOUT_MS = 45000;
 
-async function compressImageFileForUpload(file) {
+export async function compressImageFileForUpload(file) {
   if (
     typeof window === 'undefined' ||
     !(file instanceof Blob) ||
@@ -192,9 +290,9 @@ export const fetchPatientDoctorReview = async (patientId) => {
   const headers = {};
   if (token) headers['Authorization'] = `Bearer ${token}`;
 
-  const response = await fetch(`${API_BASE_URL}/api/v1/patients/${encodeURIComponent(patientId)}/doctor-review`, {
+  const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/patients/${encodeURIComponent(patientId)}/doctor-review`, {
     headers,
-  });
+  }, 15000);
   if (!response.ok) return null;
   return await response.json();
 };
@@ -204,7 +302,7 @@ export const submitPatientReverification = async (patientId, patientNotes = '', 
   const headers = { "Content-Type": "application/json" };
   if (token) headers['Authorization'] = `Bearer ${token}`;
 
-  const response = await fetch(`${API_BASE_URL}/api/v1/patients/${encodeURIComponent(patientId)}/reverify`, {
+  const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/patients/${encodeURIComponent(patientId)}/reverify`, {
     method: "POST",
     headers,
     body: JSON.stringify({
@@ -212,11 +310,10 @@ export const submitPatientReverification = async (patientId, patientNotes = '', 
       extraPhotos,
       ...(reportNumber ? { reportNumber } : {}),
     }),
-  });
+  }, 35000);
 
   if (!response.ok) {
-    const errText = await response.text().catch(() => '');
-    throw new Error(errText || `Re-verification request failed with status ${response.status}`);
+    throw new Error(await extractJsonError(response, `Re-verification request failed (HTTP ${response.status})`));
   }
 
   return await response.json();
@@ -227,9 +324,9 @@ export const fetchPatientReferrals = async (patientId) => {
   const headers = {};
   if (token) headers['Authorization'] = `Bearer ${token}`;
 
-  const response = await fetch(`${API_BASE_URL}/api/v1/patients/${encodeURIComponent(patientId)}/referrals`, {
+  const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/patients/${encodeURIComponent(patientId)}/referrals`, {
     headers,
-  });
+  }, 15000);
   if (!response.ok) return [];
   const data = await response.json().catch(() => ({}));
   return Array.isArray(data?.referrals) ? data.referrals : [];
@@ -240,20 +337,88 @@ export const fetchFreshPdfLink = async (reportNumber) => {
   const headers = {};
   if (token) headers['Authorization'] = `Bearer ${token}`;
 
-  const response = await fetch(`${API_BASE_URL}/api/v1/reports/${encodeURIComponent(reportNumber)}/pdf-link`, {
+  const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/reports/${encodeURIComponent(reportNumber)}/pdf-link`, {
     headers,
-  });
+  }, 15000);
   if (!response.ok) return null;
   const data = await response.json().catch(() => null);
-  return data?.url || null;
+  return data?.url || data?.pdfUrl || null;
+};
+
+export const fetchFreshImageLink = async (reportNumber) => {
+  if (!reportNumber) return null;
+  const token = getPatientSessionToken();
+  const headers = {};
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+
+  const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/reports/${encodeURIComponent(reportNumber)}/image-link`, {
+    headers,
+  }, 15000);
+  if (!response.ok) return null;
+  const data = await response.json().catch(() => null);
+  return data?.url || data?.imageUrl || null;
+};
+
+export const lookupWalkinReport = async (reportNumber, accessCode) => {
+  const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/screenings/lookup`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      report_number: String(reportNumber || '').trim().toUpperCase(),
+      access_code: String(accessCode || '').trim().toUpperCase(),
+    }),
+  }, 20000);
+  if (!response.ok) {
+    throw new Error(await extractJsonError(response, 'Report number or access code did not match.'));
+  }
+  const data = await response.json();
+  if (data?.sessionToken) {
+    setPatientSessionToken(data.sessionToken);
+  }
+  return data;
+};
+
+export const loginPatientAccount = async (email, password) => {
+  const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/auth/patient-login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      email: String(email || '').trim().toLowerCase(),
+      password: String(password || ''),
+    }),
+  }, 20000);
+  if (!response.ok) {
+    throw new Error(await extractJsonError(response, 'Invalid email or password.'));
+  }
+  const data = await response.json();
+  if (data?.accessToken) {
+    setPatientSessionToken(data.accessToken);
+  }
+  if (data?.user) {
+    setSavedWebPatientUser(data.user);
+  }
+  return data;
+};
+
+export const fetchAuthenticatedReports = async () => {
+  const token = getPatientSessionToken();
+  if (!token) return [];
+  const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/reports`, {
+    headers: { Authorization: `Bearer ${token}` },
+  }, 20000);
+  if (!response.ok) {
+    throw new Error(await extractJsonError(response, 'Could not fetch saved screening reports.'));
+  }
+  const data = await response.json().catch(() => []);
+  return Array.isArray(data) ? data : [];
 };
 
 export const fetchPatientAppointments = async () => {
   const token = getPatientSessionToken();
   if (!token) return [];
-  const response = await fetch(`${API_BASE_URL}/api/v1/appointments`, {
+  const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/appointments`, {
     headers: { Authorization: `Bearer ${token}` },
-  });
+  }, 15000);
   if (!response.ok) return [];
   const data = await response.json().catch(() => []);
   return Array.isArray(data) ? data : [];
@@ -263,13 +428,12 @@ export const cancelPatientAppointment = async (appointmentId) => {
   const token = getPatientSessionToken();
   const headers = {};
   if (token) headers['Authorization'] = `Bearer ${token}`;
-  const response = await fetch(`${API_BASE_URL}/api/v1/appointments/${encodeURIComponent(appointmentId)}`, {
+  const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/appointments/${encodeURIComponent(appointmentId)}`, {
     method: 'DELETE',
     headers,
-  });
+  }, 15000);
   if (!response.ok) {
-    const errText = await response.text().catch(() => '');
-    throw new Error(errText || `Could not cancel appointment (HTTP ${response.status})`);
+    throw new Error(await extractJsonError(response, `Could not cancel appointment (HTTP ${response.status})`));
   }
   return await response.json();
 };
@@ -286,7 +450,7 @@ export const bookPatientAppointment = async ({
   const headers = { "Content-Type": "application/json" };
   if (token) headers['Authorization'] = `Bearer ${token}`;
 
-  const response = await fetch(`${API_BASE_URL}/api/v1/appointments`, {
+  const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/appointments`, {
     method: "POST",
     headers,
     body: JSON.stringify({
@@ -297,11 +461,10 @@ export const bookPatientAppointment = async ({
       preferred_time: preferredTime,
       notes,
     }),
-  });
+  }, 20000);
 
   if (!response.ok) {
-    const errText = await response.text().catch(() => '');
-    throw new Error(errText || `Appointment booking failed (HTTP ${response.status})`);
+    throw new Error(await extractJsonError(response, `Appointment booking failed (HTTP ${response.status})`));
   }
 
   return await response.json();
@@ -309,10 +472,10 @@ export const bookPatientAppointment = async ({
 
 export const checkBackendHealth = async () => {
   try {
-    const res = await fetch(`${API_BASE_URL}/health`);
+    const res = await fetchWithTimeout(`${API_BASE_URL}/health`, {}, 5000);
     if (!res.ok) return false;
     const data = await res.json();
-    return data.status === "ONLINE";
+    return data.status === "ONLINE" || data.database === "connected";
   } catch {
     return false;
   }

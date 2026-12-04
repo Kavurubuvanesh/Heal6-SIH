@@ -25,8 +25,11 @@ import {
   fetchPatientQueue,
   fetchDoctorAppointments,
   updateDoctorAppointment,
+  createDoctorAppointment,
+  archivePatient,
+  unarchivePatient,
   verifyPatientReport,
-  checkBackendStatus,
+  checkBackendHealthDetails,
   verifyDoctorSession,
   getAuthToken,
   logoutDoctor
@@ -39,8 +42,13 @@ export default function App() {
   const [viewMode, setViewMode] = useState('landing')
   const [loggedInDoctor, setLoggedInDoctor] = useState(null)
 
-  // Live Backend status
+  // Live Backend status & queue operational state
   const [isLiveBackend, setIsLiveBackend] = useState(false)
+  const [modelsReady, setModelsReady] = useState(true)
+  const [queueLoading, setQueueLoading] = useState(false)
+  const [queueError, setQueueError] = useState('')
+  const [showArchived, setShowArchived] = useState(false)
+  const [sessionExpiredNotice, setSessionExpiredNotice] = useState('')
 
   // Clinical Schedule Selected Date
   const [selectedDate, setSelectedDate] = useState('ALL')
@@ -73,6 +81,9 @@ export default function App() {
   const [intakePatientAge, setIntakePatientAge] = useState('')
   const [intakePatientGender, setIntakePatientGender] = useState('Male')
   const [intakeDiabetesType, setIntakeDiabetesType] = useState('Type 2 DM')
+  const [intakeHba1c, setIntakeHba1c] = useState('')
+  const [intakePatientEmail, setIntakePatientEmail] = useState('')
+  const [intakePatientPhone, setIntakePatientPhone] = useState('')
   const [intakeLocationLabel, setIntakeLocationLabel] = useState('')
 
   const [siteHindfoot, setSiteHindfoot] = useState(false)
@@ -110,18 +121,34 @@ export default function App() {
 
   const activePatientRef = useRef(null)
   const allLiveCasesRef = useRef([])
+  const showArchivedRef = useRef(false)
+  const stepTimersRef = useRef([])
 
   useEffect(() => {
     allLiveCasesRef.current = allLiveCases
   }, [allLiveCases])
 
+  useEffect(() => {
+    showArchivedRef.current = showArchived
+  }, [showArchived])
+
+  useEffect(() => {
+    return () => {
+      stepTimersRef.current.forEach((id) => clearTimeout(id))
+      stepTimersRef.current = []
+    }
+  }, [])
+
   // Clear Clinic Intake completely for a fresh walk-in or newly opened Intake screen
   const clearIntakeForm = (prefill = null) => {
-    setIntakeLinkedPatientId(null)
+    setIntakeLinkedPatientId(prefill?.patientId || null)
     setIntakePatientName(prefill?.name || '')
     setIntakePatientAge(prefill?.age ?? '')
     setIntakePatientGender(prefill?.gender || 'Male')
     setIntakeDiabetesType(prefill?.diabetesType || 'Type 2 DM')
+    setIntakeHba1c(prefill?.hba1c || '')
+    setIntakePatientEmail(prefill?.email || '')
+    setIntakePatientPhone(prefill?.phone || '')
     setIntakeLocationLabel(prefill?.locationLabel || '')
 
     setSiteHindfoot(false)
@@ -144,6 +171,22 @@ export default function App() {
     setTriageColor('#64748b')
   }
 
+  // Link Clinic Intake to a registered mobile patient found via search
+  const handleSelectMobilePatient = (mobilePat) => {
+    if (!mobilePat) return
+    setIntakeLinkedPatientId(mobilePat.patientId || null)
+    setIntakePatientName(mobilePat.name || '')
+    setIntakePatientAge(mobilePat.age ?? '')
+    setIntakePatientGender(mobilePat.gender || 'Male')
+    setIntakeDiabetesType(mobilePat.diabetesType || 'Type 2 DM')
+    setIntakePatientEmail(mobilePat.email || '')
+    setIntakePatientPhone(mobilePat.phone || '')
+    setImageSrc(null)
+    setImageFile(null)
+    setIntakeError('')
+    setHasAnalyzed(false)
+  }
+
   // Link Clinic Intake to an existing patient for a follow-up visit — ALWAYS clears the photo slot so a fresh photo is required!
   const handleLinkExistingIntakePatient = (existingId) => {
     if (!existingId) {
@@ -162,6 +205,9 @@ export default function App() {
     setIntakePatientAge(found.age ?? '')
     setIntakePatientGender(found.gender || 'Male')
     setIntakeDiabetesType(found.diabetesType || 'Type 2 DM')
+    setIntakeHba1c(found.hba1c && found.hba1c !== 'Not recorded' ? found.hba1c : '')
+    setIntakePatientEmail('')
+    setIntakePatientPhone('')
     setIntakeLocationLabel(found.locationLabel || '')
     setSiteHindfoot(found.siteScore === 1)
     setIschemia(found.ischemiaScore === 1)
@@ -224,6 +270,17 @@ export default function App() {
     }
   }, [])
 
+  // Listen for centralized 401 session expiration events from REST API & WebSocket/SSE streams
+  useEffect(() => {
+    const onAuthExpired = (ev) => {
+      triageStream.disconnect()
+      setSessionExpiredNotice(ev?.detail?.reason || 'Your clinical session expired. Please sign in again to continue.')
+      setIsDoctorAuthModalOpen(true)
+    }
+    window.addEventListener('heal6:auth-expired', onAuthExpired)
+    return () => window.removeEventListener('heal6:auth-expired', onAuthExpired)
+  }, [])
+
   // Sign out cleanly: erase session JWT, disconnect stream, and purge patient PHI from React memory
   const handleSignOut = () => {
     logoutDoctor()
@@ -233,8 +290,50 @@ export default function App() {
     setDoctorAppointments([])
     setSelectedPatientId(null)
     setActiveAlert(null)
+    setSessionExpiredNotice('')
     setLoggedInDoctor(null)
     setViewMode('landing')
+  }
+
+  // Reusable live snapshot loader (works even when ML weights are still warming as long as DB is connected)
+  const refreshQueueAndAppointments = async (archivedOverride = null) => {
+    const useArchived = archivedOverride !== null ? archivedOverride : showArchivedRef.current
+    setQueueLoading(true)
+    setQueueError('')
+    try {
+      const health = await checkBackendHealthDetails()
+      setIsLiveBackend(health.reachable)
+      setModelsReady(health.modelsReady)
+
+      if (!health.reachable) {
+        setQueueError('Unable to reach the clinical backend database. Check server status and click Retry.')
+        return
+      }
+
+      const [queueRes, apptsRes] = await Promise.all([
+        fetchPatientQueue({ archivedOnly: useArchived }),
+        fetchDoctorAppointments()
+      ])
+      if (queueRes.success && Array.isArray(queueRes.data)) {
+        setAllLiveCases(queueRes.data)
+        setPatientCases(queueRes.data)
+        if (queueRes.data.length > 0) {
+          setSelectedPatientId((prev) => (prev && queueRes.data.some((p) => p.id === prev) ? prev : queueRes.data[0].id))
+        }
+      } else if (!queueRes.success) {
+        setQueueError(queueRes.error || 'Could not load patient triage queue.')
+      }
+      const apptList = Array.isArray(apptsRes)
+        ? apptsRes
+        : apptsRes?.success && Array.isArray(apptsRes.data)
+        ? apptsRes.data
+        : []
+      setDoctorAppointments(apptList)
+    } catch (err) {
+      setQueueError(err?.message || 'Unable to synchronize clinical data.')
+    } finally {
+      setQueueLoading(false)
+    }
   }
 
   // ----------------------------------------------------------------
@@ -247,34 +346,7 @@ export default function App() {
     }
     let isMounted = true
 
-    // Initial snapshot fetch from relational database
-    const syncInitialQueue = async () => {
-      try {
-        const isOnline = await checkBackendStatus()
-        if (isMounted) setIsLiveBackend(isOnline)
-
-        if (isOnline) {
-          const [queueRes, apptsRes] = await Promise.all([
-            fetchPatientQueue(),
-            fetchDoctorAppointments()
-          ])
-          if (isMounted && queueRes.success && Array.isArray(queueRes.data)) {
-            setAllLiveCases(queueRes.data)
-            setPatientCases(queueRes.data)
-            if (queueRes.data.length > 0) {
-              setSelectedPatientId((prev) => prev || queueRes.data[0].id)
-            }
-          }
-          const apptList = Array.isArray(apptsRes) ? apptsRes : (apptsRes?.success && Array.isArray(apptsRes.data) ? apptsRes.data : [])
-          if (isMounted && apptList.length > 0) {
-            setDoctorAppointments(apptList)
-          }
-        }
-      } catch (err) {
-        console.warn('[Heal6] Initial sync error:', err)
-      }
-    }
-    syncInitialQueue()
+    refreshQueueAndAppointments(showArchivedRef.current)
 
     // Initialize Authenticated Real-Time WebSocket Connection
     triageStream.connect()
@@ -282,7 +354,13 @@ export default function App() {
     const unsubStatus = triageStream.on('status', (status) => {
       if (isMounted) {
         setStreamStatus(status)
-        setIsLiveBackend(status.isConnected)
+        if (status.isConnected) setIsLiveBackend(true)
+      }
+    })
+
+    const unsubReconnected = triageStream.on('reconnected', () => {
+      if (isMounted) {
+        refreshQueueAndAppointments(showArchivedRef.current)
       }
     })
 
@@ -381,8 +459,8 @@ export default function App() {
       setPatientCases(applyVerified)
     })
 
-    // Patient Reverify Request Event — update both lists, reset verifiedByDoctor, and pop up notification
-    const unsubReverify = triageStream.on('reverify', ({ patientId, patientNotes }) => {
+    // Patient Reverify Request Event — update both lists, reset verifiedByDoctor, attach new photos, and pop up notification
+    const unsubReverify = triageStream.on('reverify', ({ patientId, patientNotes, reverifyPhotos }) => {
       if (!isMounted) return
       const existing = allLiveCasesRef.current.find((p) => p.id === patientId)
       const applyReverify = (prev) =>
@@ -394,6 +472,8 @@ export default function App() {
                 verifiedStatus: 'Pending Review',
                 reverificationRequested: true,
                 patientNotes,
+                reverifyNotes: patientNotes,
+                reverifyPhotos: Array.isArray(reverifyPhotos) && reverifyPhotos.length > 0 ? reverifyPhotos : p.reverifyPhotos,
                 triageLevel: 'MANUAL RE-VERIFY REQUESTED',
                 triageColor: '#e11d48'
               }
@@ -459,14 +539,41 @@ export default function App() {
       })
     })
 
+    const unsubApptUpdated = triageStream.on('appointmentUpdated', (upd) => {
+      if (!isMounted || !upd?.id) return
+      setDoctorAppointments((prev) =>
+        prev.map((a) =>
+          a.id === upd.id
+            ? {
+                ...a,
+                status: upd.status ?? a.status,
+                preferredDate: upd.preferredDate ?? a.preferredDate,
+                preferredTime: upd.preferredTime ?? a.preferredTime,
+                notes: upd.notes ?? a.notes
+              }
+            : a
+        )
+      )
+    })
+
+    const unsubArchived = triageStream.on('archived', () => {
+      if (isMounted) {
+        refreshQueueAndAppointments(showArchivedRef.current)
+      }
+    })
+
     // 3. Fallback Heartbeat (every 15s, only active if WebSocket stream drops)
     const fallbackInterval = setInterval(async () => {
-      if (!triageStream.isConnected) {
-        const isOnline = await checkBackendStatus()
-        if (isMounted) setIsLiveBackend(isOnline)
-        if (isOnline) {
-          const queueRes = await fetchPatientQueue()
-          if (isMounted && queueRes.success && Array.isArray(queueRes.data) && queueRes.data.length > 0) {
+      if (!triageStream.isConnected && getAuthToken()) {
+        const health = await checkBackendHealthDetails()
+        if (isMounted) {
+          setIsLiveBackend(health.reachable)
+          setModelsReady(health.modelsReady)
+        }
+        if (health.reachable) {
+          const queueRes = await fetchPatientQueue({ archivedOnly: showArchivedRef.current })
+          if (isMounted && queueRes.success && Array.isArray(queueRes.data)) {
+            setAllLiveCases(queueRes.data)
             setPatientCases(queueRes.data)
           }
         }
@@ -476,11 +583,14 @@ export default function App() {
     return () => {
       isMounted = false
       unsubStatus()
+      unsubReconnected()
       unsubIntake()
       unsubCritical()
       unsubVerified()
       unsubReverify()
       unsubAppointment()
+      unsubApptUpdated()
+      unsubArchived()
       clearInterval(fallbackInterval)
       triageStream.disconnect()
     }
@@ -541,6 +651,7 @@ export default function App() {
     setQueueNotice({
       message: `No wound screening scan is on file yet for ${displayName}${displayId ? ` (${displayId})` : ''}. Start a Clinic Intake scan to create their wound chart.`,
       prefill: {
+        patientId: displayId || null,
         name: aptMatch?.name || fallbackPatientObj?.name || '',
         age: aptMatch?.age || fallbackPatientObj?.age || '',
         gender: aptMatch?.gender || fallbackPatientObj?.gender || 'Male',
@@ -586,17 +697,12 @@ export default function App() {
     setIsAnalyzing(true)
     setAnalysisStep('1/4: Checking image quality & 25mm ArUco calibration marker...')
 
-    setTimeout(() => {
-      setAnalysisStep('2/4: ConvNeXt Gatekeeper (Abnormality Triage)...')
-    }, 400)
-
-    setTimeout(() => {
-      setAnalysisStep('3/4: UNet++ 4-Class Wound Margin & Tissue Segmentation...')
-    }, 800)
-
-    setTimeout(() => {
-      setAnalysisStep('4/4: Computing Composite SINBAD Index & Syncing Queue...')
-    }, 1200)
+    stepTimersRef.current.forEach((id) => clearTimeout(id))
+    stepTimersRef.current = [
+      setTimeout(() => setAnalysisStep('2/4: ConvNeXt Gatekeeper (Abnormality Triage)...'), 400),
+      setTimeout(() => setAnalysisStep('3/4: UNet++ 4-Class Wound Margin & Tissue Segmentation...'), 800),
+      setTimeout(() => setAnalysisStep('4/4: Computing Composite SINBAD Index & Syncing Queue...'), 1200)
+    ]
 
     try {
       const resolvedIntakeName = (intakePatientName || '').trim()
@@ -611,7 +717,10 @@ export default function App() {
         patientAge: String(intakePatientAge || ''),
         patientGender: intakePatientGender || 'Male',
         diabetesType: intakeDiabetesType || 'Type 2 DM',
+        hba1c: intakeHba1c || '',
         patientId: intakeLinkedPatientId || null,
+        patientEmail: intakePatientEmail || '',
+        patientPhone: intakePatientPhone || '',
         locationLabel: intakeLocationLabel || 'Plantar Foot'
       })
 
@@ -640,7 +749,7 @@ export default function App() {
       setHasAnalyzed(true)
 
       const targetPatientId = d.patient_id || d.patient_record?.id || intakeLinkedPatientId || null
-      const q = await fetchPatientQueue()
+      const q = await fetchPatientQueue({ archivedOnly: showArchivedRef.current })
       if (q.success && q.data) {
         setAllLiveCases(q.data)
         setPatientCases(q.data)
@@ -656,19 +765,37 @@ export default function App() {
     } catch (err) {
       setIntakeError(err?.message || 'Unable to reach clinical analysis backend.')
     } finally {
+      stepTimersRef.current.forEach((id) => clearTimeout(id))
+      stepTimersRef.current = []
       setIsAnalyzing(false)
       setAnalysisStep('')
     }
   }
 
   const handleReset = () => {
-    handleSelectCase(0)
+    refreshQueueAndAppointments(showArchivedRef.current)
+  }
+
+  const handleToggleShowArchived = async (nextVal) => {
+    setShowArchived(nextVal)
+    showArchivedRef.current = nextVal
+    await refreshQueueAndAppointments(nextVal)
+  }
+
+  const handleArchivePatient = async (patientId) => {
+    await archivePatient(patientId)
+    await refreshQueueAndAppointments(showArchivedRef.current)
+  }
+
+  const handleUnarchivePatient = async (patientId) => {
+    await unarchivePatient(patientId)
+    await refreshQueueAndAppointments(showArchivedRef.current)
   }
 
   const handleVerifyPatient = async (patientId, payload) => {
     // Let errors propagate to PatientCommandCenter so failed sign-offs NEVER fake success
     await verifyPatientReport(patientId, payload)
-    const q = await fetchPatientQueue()
+    const q = await fetchPatientQueue({ archivedOnly: showArchivedRef.current })
     if (q.success && q.data) {
       setAllLiveCases(q.data)
       setPatientCases(q.data)
@@ -685,6 +812,27 @@ export default function App() {
       setDoctorAppointments((prev) =>
         prev.map((a) => (a.id === appointmentId ? { ...a, status: nextStatus } : a))
       )
+    }
+  }
+
+  const handleRescheduleAppointment = async (appointmentId, { preferredDate, preferredTime, notes }) => {
+    await updateDoctorAppointment(appointmentId, {
+      preferred_date: preferredDate,
+      preferred_time: preferredTime,
+      notes,
+      status: 'RESCHEDULED'
+    })
+    const appts = await fetchDoctorAppointments()
+    if (appts.success && Array.isArray(appts.data)) {
+      setDoctorAppointments(appts.data)
+    }
+  }
+
+  const handleCreateAppointment = async (payload) => {
+    await createDoctorAppointment(payload)
+    const appts = await fetchDoctorAppointments()
+    if (appts.success && Array.isArray(appts.data)) {
+      setDoctorAppointments(appts.data)
     }
   }
 
@@ -828,6 +976,12 @@ export default function App() {
                         </div>
                       </div>
                     )}
+                    {isLiveBackend && !modelsReady && (
+                      <div className="mx-4 sm:mx-6 mt-4 p-3 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-xs font-semibold flex items-center gap-2">
+                        <AlertCircle className="w-4 h-4 shrink-0 text-amber-600" />
+                        <span>Patient records &amp; appointments are online, while AI vision models are still initializing on the server.</span>
+                      </div>
+                    )}
                     <MasterTriageQueue
                       cases={patientCases}
                       appointments={doctorAppointments}
@@ -835,9 +989,18 @@ export default function App() {
                       selectedDate={selectedDate}
                       onSelectDate={handleSelectDate}
                       streamStatus={streamStatus}
+                      showArchived={showArchived}
+                      onToggleShowArchived={handleToggleShowArchived}
+                      queueLoading={queueLoading}
+                      queueError={queueError}
+                      onRefreshQueue={() => refreshQueueAndAppointments(showArchived)}
+                      onArchivePatient={handleArchivePatient}
+                      onUnarchivePatient={handleUnarchivePatient}
                       onSelectPatient={(id) => openPatientChartById(id)}
                       onNewAssessment={() => handleTabChange('assessment')}
                       onUpdateAppointmentStatus={handleUpdateAppointmentStatus}
+                      onRescheduleAppointment={handleRescheduleAppointment}
+                      onCreateAppointment={handleCreateAppointment}
                     />
                   </>
                 )}
@@ -901,6 +1064,7 @@ export default function App() {
                           existingPatients={allLiveCases}
                           linkedPatientId={intakeLinkedPatientId}
                           onSelectExistingPatient={handleLinkExistingIntakePatient}
+                          onSelectMobilePatient={handleSelectMobilePatient}
                           onClearIntake={() => clearIntakeForm()}
                           patientName={intakePatientName}
                           setPatientName={setIntakePatientName}
@@ -910,6 +1074,12 @@ export default function App() {
                           setPatientGender={setIntakePatientGender}
                           diabetesType={intakeDiabetesType}
                           setDiabetesType={setIntakeDiabetesType}
+                          hba1c={intakeHba1c}
+                          setHba1c={setIntakeHba1c}
+                          patientEmail={intakePatientEmail}
+                          setPatientEmail={setIntakePatientEmail}
+                          patientPhone={intakePatientPhone}
+                          setPatientPhone={setIntakePatientPhone}
                           locationLabel={intakeLocationLabel}
                           setLocationLabel={setIntakeLocationLabel}
                           siteHindfoot={siteHindfoot}
@@ -992,10 +1162,14 @@ export default function App() {
             {/* Cryptographic Security & Doctor Authentication Modal */}
             <DoctorAuthModal
               isOpen={isDoctorAuthModalOpen}
+              noticeMessage={sessionExpiredNotice}
               onClose={() => setIsDoctorAuthModalOpen(false)}
               onLoginSuccess={(doctorProfile) => {
                 if (doctorProfile) setLoggedInDoctor(doctorProfile)
+                setSessionExpiredNotice('')
                 setIsDoctorAuthModalOpen(false)
+                triageStream.connect()
+                refreshQueueAndAppointments(showArchivedRef.current)
               }}
             />
 

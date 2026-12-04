@@ -16,18 +16,14 @@
       "android": {
         "buildType": "apk"
       },
-      "env": {
-        "EXPO_PUBLIC_API_BASE_URL": "https://api.your-heal6-domain.com"
-      }
+      "env": {}
     },
     "production": {
       "autoIncrement": true,
       "android": {
         "buildType": "app-bundle"
       },
-      "env": {
-        "EXPO_PUBLIC_API_BASE_URL": "https://api.your-heal6-domain.com"
-      }
+      "env": {}
     }
   },
   "submit": {

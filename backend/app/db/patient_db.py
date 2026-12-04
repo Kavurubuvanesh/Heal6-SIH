@@ -30,6 +30,7 @@ DB_PATH = os.getenv("HEAL6_PATIENT_DB_PATH", os.path.join(DB_DIR, "heal6_clinica
 # Use PostgreSQL automatically whenever DATABASE_URL points to Postgres (unless a test explicitly overrides HEAL6_PATIENT_DB_PATH)
 _USE_POSTGRES = settings.is_postgres and not os.getenv("HEAL6_FORCE_SQLITE_PATIENT_DB")
 _PG_ENGINE = None
+_INITIALIZED_TARGET_KEY: Optional[str] = None
 
 SQLITE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -40,6 +41,10 @@ CREATE TABLE IF NOT EXISTS users (
   auth_provider TEXT NOT NULL DEFAULT 'email',
   google_sub TEXT UNIQUE,
   consent_accepted_at TEXT DEFAULT '',
+  role TEXT DEFAULT '',
+  department TEXT DEFAULT '',
+  license TEXT DEFAULT '',
+  facility TEXT DEFAULT '',
   created_at TEXT NOT NULL
 );
 
@@ -73,6 +78,7 @@ CREATE TABLE IF NOT EXISTS mobile_reports (
   image_path TEXT NOT NULL,
   latitude REAL,
   longitude REAL,
+  access_code_hash TEXT,
   payload_json TEXT NOT NULL,
   FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
 );
@@ -86,7 +92,7 @@ CREATE TABLE IF NOT EXISTS appointments (
   preferred_date TEXT NOT NULL,
   preferred_time TEXT DEFAULT '',
   notes TEXT NOT NULL DEFAULT '',
-  status TEXT NOT NULL DEFAULT 'CONFIRMED',
+  status TEXT NOT NULL DEFAULT 'REQUESTED',
   created_at TEXT NOT NULL,
   FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
 );
@@ -153,6 +159,28 @@ CREATE TABLE IF NOT EXISTS vascular_referrals (
   fhir_json TEXT,
   created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS device_push_tokens (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL,
+  expo_push_token TEXT NOT NULL UNIQUE,
+  platform TEXT NOT NULL DEFAULT 'unknown',
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_mobile_reports_user_id ON mobile_reports(user_id);
+CREATE INDEX IF NOT EXISTS idx_mobile_reports_patient_id ON mobile_reports(patient_identifier);
+CREATE INDEX IF NOT EXISTS idx_appointments_user_id ON appointments(user_id);
+CREATE INDEX IF NOT EXISTS idx_appointments_patient_id ON appointments(patient_identifier);
+CREATE INDEX IF NOT EXISTS idx_appointments_preferred_date ON appointments(preferred_date);
+CREATE INDEX IF NOT EXISTS idx_doctor_reviews_patient_id ON doctor_reviews(patient_identifier);
+CREATE INDEX IF NOT EXISTS idx_doctor_reviews_report_num ON doctor_reviews(report_number);
+CREATE INDEX IF NOT EXISTS idx_vascular_referrals_patient_id ON vascular_referrals(patient_id);
+CREATE INDEX IF NOT EXISTS idx_password_reset_email ON password_reset_codes(email);
+CREATE INDEX IF NOT EXISTS idx_pdf_tokens_report_num ON pdf_tokens(report_number);
+CREATE INDEX IF NOT EXISTS idx_audit_log_created_at ON clinical_audit_log(created_at);
+CREATE INDEX IF NOT EXISTS idx_device_push_tokens_user_id ON device_push_tokens(user_id);
 """
 
 POSTGRES_STATEMENTS = [
@@ -164,6 +192,10 @@ POSTGRES_STATEMENTS = [
       auth_provider TEXT NOT NULL DEFAULT 'email',
       google_sub TEXT UNIQUE,
       consent_accepted_at TEXT DEFAULT '',
+      role TEXT DEFAULT '',
+      department TEXT DEFAULT '',
+      license TEXT DEFAULT '',
+      facility TEXT DEFAULT '',
       created_at TEXT NOT NULL
     )""",
     """CREATE TABLE IF NOT EXISTS profiles (
@@ -194,6 +226,7 @@ POSTGRES_STATEMENTS = [
       image_path TEXT NOT NULL,
       latitude DOUBLE PRECISION,
       longitude DOUBLE PRECISION,
+      access_code_hash TEXT,
       payload_json TEXT NOT NULL
     )""",
     """CREATE TABLE IF NOT EXISTS appointments (
@@ -205,7 +238,7 @@ POSTGRES_STATEMENTS = [
       preferred_date TEXT NOT NULL,
       preferred_time TEXT DEFAULT '',
       notes TEXT NOT NULL DEFAULT '',
-      status TEXT NOT NULL DEFAULT 'CONFIRMED',
+      status TEXT NOT NULL DEFAULT 'REQUESTED',
       created_at TEXT NOT NULL
     )""",
     """CREATE TABLE IF NOT EXISTS pdf_tokens (
@@ -265,6 +298,25 @@ POSTGRES_STATEMENTS = [
       fhir_json TEXT,
       created_at TEXT NOT NULL
     )""",
+    """CREATE TABLE IF NOT EXISTS device_push_tokens (
+      id BIGSERIAL PRIMARY KEY,
+      user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      expo_push_token TEXT NOT NULL UNIQUE,
+      platform TEXT NOT NULL DEFAULT 'unknown',
+      updated_at TEXT NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_mobile_reports_user_id ON mobile_reports(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_mobile_reports_patient_id ON mobile_reports(patient_identifier)",
+    "CREATE INDEX IF NOT EXISTS idx_appointments_user_id ON appointments(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_appointments_patient_id ON appointments(patient_identifier)",
+    "CREATE INDEX IF NOT EXISTS idx_appointments_preferred_date ON appointments(preferred_date)",
+    "CREATE INDEX IF NOT EXISTS idx_doctor_reviews_patient_id ON doctor_reviews(patient_identifier)",
+    "CREATE INDEX IF NOT EXISTS idx_doctor_reviews_report_num ON doctor_reviews(report_number)",
+    "CREATE INDEX IF NOT EXISTS idx_vascular_referrals_patient_id ON vascular_referrals(patient_id)",
+    "CREATE INDEX IF NOT EXISTS idx_password_reset_email ON password_reset_codes(email)",
+    "CREATE INDEX IF NOT EXISTS idx_pdf_tokens_report_num ON pdf_tokens(report_number)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_log_created_at ON clinical_audit_log(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_device_push_tokens_user_id ON device_push_tokens(user_id)",
 ]
 
 # Tables that have an auto-generated numeric `id` column (for Postgres INSERT ... RETURNING id)
@@ -276,6 +328,7 @@ _TABLES_WITH_ID = {
     "clinical_audit_log",
     "password_reset_codes",
     "vascular_referrals",
+    "device_push_tokens",
 }
 
 
@@ -297,8 +350,8 @@ def _get_pg_engine():
     if _PG_ENGINE is None:
         _PG_ENGINE = create_engine(
             settings.sync_database_url,
-            pool_size=5,
-            max_overflow=10,
+            pool_size=3,
+            max_overflow=5,
             pool_pre_ping=True,
             pool_recycle=300,
             future=True,
@@ -368,8 +421,17 @@ def connect():
         conn.close()
 
 
-def init_patient_db():
-    """Initializes all 9 clinical/patient operational tables on either PostgreSQL or SQLite."""
+def init_patient_db(force: bool = False):
+    """
+    Initializes all operational clinical/patient tables & indexes ONCE per DB target.
+    Running DDL once on startup avoids PostgreSQL ACCESS EXCLUSIVE lock storms on live HTTP traffic.
+    """
+    global _INITIALIZED_TARGET_KEY
+    target_key = f"pg:{settings.sync_database_url}" if _USE_POSTGRES else f"sqlite:{DB_PATH}"
+    if not force and _INITIALIZED_TARGET_KEY == target_key:
+        if _USE_POSTGRES or os.path.exists(DB_PATH):
+            return
+
     if _USE_POSTGRES:
         eng = _get_pg_engine()
         with eng.begin() as conn:
@@ -379,13 +441,19 @@ def init_patient_db():
                 "ALTER TABLE appointments ADD COLUMN IF NOT EXISTS patient_identifier TEXT DEFAULT ''",
                 "ALTER TABLE appointments ADD COLUMN IF NOT EXISTS patient_name TEXT DEFAULT ''",
                 "ALTER TABLE appointments ADD COLUMN IF NOT EXISTS preferred_time TEXT DEFAULT ''",
-                "ALTER TABLE appointments ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'CONFIRMED'",
+                "ALTER TABLE appointments ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'REQUESTED'",
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS consent_accepted_at TEXT DEFAULT ''",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT DEFAULT ''",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS department TEXT DEFAULT ''",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS license TEXT DEFAULT ''",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS facility TEXT DEFAULT ''",
+                "ALTER TABLE mobile_reports ADD COLUMN IF NOT EXISTS access_code_hash TEXT",
             ]:
                 try:
                     conn.execute(sa_text(col_sql))
                 except Exception:
                     pass
+        _INITIALIZED_TARGET_KEY = target_key
         return
 
     for attempt in range(5):
@@ -396,8 +464,13 @@ def init_patient_db():
                     "ALTER TABLE appointments ADD COLUMN patient_identifier TEXT DEFAULT ''",
                     "ALTER TABLE appointments ADD COLUMN patient_name TEXT DEFAULT ''",
                     "ALTER TABLE appointments ADD COLUMN preferred_time TEXT DEFAULT ''",
-                    "ALTER TABLE appointments ADD COLUMN status TEXT NOT NULL DEFAULT 'CONFIRMED'",
+                    "ALTER TABLE appointments ADD COLUMN status TEXT NOT NULL DEFAULT 'REQUESTED'",
                     "ALTER TABLE users ADD COLUMN consent_accepted_at TEXT DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN role TEXT DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN department TEXT DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN license TEXT DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN facility TEXT DEFAULT ''",
+                    "ALTER TABLE mobile_reports ADD COLUMN access_code_hash TEXT",
                 ]:
                     try:
                         conn.execute(col_sql)
@@ -477,12 +550,53 @@ def init_patient_db():
                     conn.execute("PRAGMA foreign_keys=ON;")
 
                 conn.commit()
+                _INITIALIZED_TARGET_KEY = target_key
                 break
         except sqlite3.OperationalError as e:
             if ("locked" in str(e).lower() or "busy" in str(e).lower()) and attempt < 4:
                 time.sleep(0.2 * (attempt + 1))
                 continue
             raise
+
+
+def resolve_mobile_user_by_contact(email: str = "", phone: str = "") -> Optional[int]:
+    """Resolves a registered mobile patient user_id by exact email or phone number (for clinic intake linking)."""
+    clean_email = (email or "").strip().lower()
+    if clean_email and "@" in clean_email:
+        row = fetchone(
+            "SELECT id FROM users WHERE LOWER(email) = ? AND auth_provider != 'doctor' LIMIT 1",
+            (clean_email,),
+        )
+        if row:
+            return int(row["id"])
+    clean_phone = re.sub(r"[^\d+]", "", (phone or "").strip())
+    if len(clean_phone) >= 7:
+        rows = fetchall("SELECT user_id, phone FROM profiles WHERE phone != ''")
+        for r in rows:
+            stored = re.sub(r"[^\d+]", "", str(r["phone"] or ""))
+            if stored and (stored == clean_phone or stored.endswith(clean_phone[-10:]) or clean_phone.endswith(stored[-10:])):
+                return int(r["user_id"])
+    return None
+
+
+def get_owned_patient_identifiers(user_id: int) -> List[str]:
+    """Returns all distinct patient_identifiers (MRNs) owned by mobile user_id (portable SQLite & Postgres)."""
+    pid_set = {f"PT-{user_id}", f"PT-U{user_id:05d}"}
+    for row in fetchall(
+        "SELECT DISTINCT patient_identifier FROM mobile_reports WHERE user_id = ? AND patient_identifier IS NOT NULL",
+        (user_id,),
+    ):
+        val = str(row["patient_identifier"] or "").strip()
+        if val:
+            pid_set.add(val)
+    for row in fetchall(
+        "SELECT DISTINCT patient_identifier FROM appointments WHERE user_id = ? AND patient_identifier IS NOT NULL",
+        (user_id,),
+    ):
+        val = str(row["patient_identifier"] or "").strip()
+        if val:
+            pid_set.add(val)
+    return sorted(pid_set)
 
 
 def resolve_mobile_user_id(patient_identifier: str, patient_name: str = "") -> Optional[int]:
@@ -740,6 +854,7 @@ def delete_patient_account_data(user_id: int) -> Dict[str, Any]:
     deleted_appointments = len(appts)
     execute("DELETE FROM appointments WHERE user_id = ?", (user_id,))
     execute("DELETE FROM password_reset_codes WHERE user_id = ?", (user_id,))
+    execute("DELETE FROM device_push_tokens WHERE user_id = ?", (user_id,))
     execute("DELETE FROM mobile_reports WHERE user_id = ?", (user_id,))
     execute("DELETE FROM profiles WHERE user_id = ?", (user_id,))
     execute("DELETE FROM users WHERE id = ?", (user_id,))

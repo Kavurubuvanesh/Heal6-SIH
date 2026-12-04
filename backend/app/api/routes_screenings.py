@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import io
 import json
 import re
@@ -11,12 +13,20 @@ from typing import Optional, Tuple, Dict, Any
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
+from pydantic import BaseModel
 from PIL import Image
 import cv2
 import numpy as np
 
 from app.core.config import settings
-from app.db.patient_db import execute, fetchall, fetchone, profile_dict, record_audit_event
+from app.db.patient_db import (
+    execute,
+    fetchall,
+    fetchone,
+    get_owned_patient_identifiers,
+    profile_dict,
+    record_audit_event,
+)
 from app.services.object_storage import (
     object_storage,
     downscale_pil_for_inference,
@@ -61,6 +71,22 @@ REPORT_ROOT.mkdir(parents=True, exist_ok=True)
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 _REPORT_NUMBER_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+_LOOKUP_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+
+
+def _generate_lookup_code() -> str:
+    raw = "".join(secrets.choice(_LOOKUP_ALPHABET) for _ in range(6))
+    return f"{raw[:3]}-{raw[3:]}"
+
+
+def _hash_lookup_code(report_number: str, code: str) -> str:
+    normalized = re.sub(r"[^A-Z0-9]", "", (code or "").upper())
+    return hashlib.sha256(f"{report_number.strip().upper()}:{normalized}".encode("utf-8")).hexdigest()
+
+
+class ScreeningLookupRequest(BaseModel):
+    reportNumber: str
+    accessCode: str
 
 
 def risk_from_score(score: int, wound_detected: bool = False, necrotic_percent: float = 0.0, area: float = 0.0):
@@ -519,21 +545,27 @@ async def create_screening(
     payload['pdf_url'] = payload['pdfUrl']
     payload['originalImage'] = f"{base_url}/api/v1/reports/{report_number}/image?token={img_sig}"
     if effective_user_id is None:
-        # Scoped session token so Patient Web App can poll doctor review, re-verify, and book appointments
-        # strictly for this patient_identifier without accessing any other patient's data.
+        # Scoped session token + human-friendly 6-char recovery access code so Patient Web users
+        # can close Safari/Chrome and return days later to view their report, doctor review, & appointments.
         payload['sessionToken'] = create_web_patient_token(patient_identifier)
+        lookup_code = _generate_lookup_code()
+        access_code_hash = _hash_lookup_code(report_number, lookup_code)
+        payload['lookupCode'] = lookup_code
+    else:
+        access_code_hash = None
 
     # 7. Store compact report record in unified DB (portable relative image key + no duplicate giant base64 copies)
     db_payload = json.loads(json.dumps(payload))
     db_payload.pop('sessionToken', None)
+    db_payload.pop('lookupCode', None)
     try:
         await run_in_threadpool(
             execute,
             '''INSERT INTO mobile_reports(user_id, report_number, assessment_id, patient_identifier,
-                                         generated_at, image_path, latitude, longitude, payload_json)
-               VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                                         generated_at, image_path, latitude, longitude, access_code_hash, payload_json)
+               VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
             (effective_user_id, report_number, assessment_id, patient_identifier, now.isoformat(),
-             rel_image_key, latitude, longitude, json.dumps(db_payload))
+             rel_image_key, latitude, longitude, access_code_hash, json.dumps(db_payload))
         )
     except Exception:
         raise HTTPException(
@@ -666,7 +698,60 @@ async def create_screening(
         print(f"⚠️ [EVENT BUS WARNING] Live doctor sync notice: {bus_err}")
         payload["liveBroadcastWarning"] = True
 
+    # Clean up temporary local files after cloud upload so ephemeral cloud disks never fill up
+    if object_storage.backend != "local":
+        try:
+            if image_path.exists():
+                image_path.unlink(missing_ok=True)
+            if pdf_path.exists():
+                pdf_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
     return payload
+
+
+@router.post('/screenings/lookup', summary="Recover Walk-In Screening Report & Re-Issue Session via Report Number + Access Code")
+async def lookup_walkin_screening(body: ScreeningLookupRequest, request: Request):
+    rep_num = (body.reportNumber or "").strip().upper()
+    code_raw = (body.accessCode or "").strip()
+    if not _REPORT_NUMBER_RE.match(rep_num) or len(re.sub(r"[^A-Za-z0-9]", "", code_raw)) < 6:
+        raise HTTPException(status_code=400, detail="Enter a valid Report Number (e.g. H6-20261128-XXXXXX) and 6-character Access Code.")
+
+    row = await run_in_threadpool(
+        fetchone,
+        "SELECT report_number, patient_identifier, access_code_hash, payload_json FROM mobile_reports WHERE UPPER(report_number) = ? LIMIT 1",
+        (rep_num,),
+    )
+    if not row or not row["access_code_hash"]:
+        raise HTTPException(status_code=404, detail="Report not found or access code does not match.")
+
+    expected_hash = _hash_lookup_code(row["report_number"], code_raw)
+    if not hmac.compare_digest(expected_hash, str(row["access_code_hash"])):
+        raise HTTPException(status_code=403, detail="Invalid access code for this report.")
+
+    pid = str(row["patient_identifier"]).strip()
+    report_number = str(row["report_number"]).strip()
+    item = json.loads(row["payload_json"] or "{}")
+
+    base_url = settings.PUBLIC_BASE_URL or str(request.base_url).rstrip('/')
+    pdf_sig = create_media_token(report_number, purpose="pdf", expires_minutes=120)
+    img_sig = create_media_token(report_number, purpose="image", expires_minutes=120)
+    item["patient_id"] = pid
+    item["patientIdentifier"] = pid
+    item["reportNumber"] = report_number
+    item["pdfUrl"] = f"{base_url}/api/v1/reports/{report_number}/pdf?token={pdf_sig}"
+    item["pdf_url"] = item["pdfUrl"]
+    item["originalImage"] = f"{base_url}/api/v1/reports/{report_number}/image?token={img_sig}"
+    item["sessionToken"] = create_web_patient_token(pid, expires_hours=24)
+
+    await run_in_threadpool(
+        record_audit_event,
+        "web_patient", pid, "",
+        "WALKIN_REPORT_RECOVERED", "report", report_number, {},
+        request.client.host if request.client else "",
+    )
+    return item
 
 
 @router.get('/reports', summary="List Screening Reports for Current Patient")
@@ -676,7 +761,7 @@ async def list_reports(request: Request, user_id: int = Depends(get_current_pati
         'SELECT report_number, payload_json FROM mobile_reports WHERE user_id = ? ORDER BY id DESC',
         (user_id,)
     )
-    base_url = str(request.base_url).rstrip('/')
+    base_url = settings.PUBLIC_BASE_URL or str(request.base_url).rstrip('/')
     results = []
     for r in rows:
         item = json.loads(r['payload_json'])
@@ -848,6 +933,20 @@ async def get_pdf_link(
     return {'url': f"{base_url}/api/v1/reports/{report_number}/pdf?token={token}"}
 
 
+@router.get('/reports/{report_number}/image-link', summary="Get Refreshed Signed Scan Image Link")
+async def get_image_link(
+    report_number: str,
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+):
+    if not _REPORT_NUMBER_RE.match(report_number or ""):
+        raise HTTPException(status_code=400, detail="Invalid report identifier format.")
+    await _authorize_report_artifact(report_number, "image", None, authorization)
+    img_sig = create_media_token(report_number, purpose="image", expires_minutes=120)
+    base_url = settings.PUBLIC_BASE_URL or str(request.base_url).rstrip('/')
+    return {'url': f"{base_url}/api/v1/reports/{report_number}/image?token={img_sig}"}
+
+
 @router.get('/screenings/latest-review', summary="Get Physician Review for Authenticated Patient (Latest or Specific Report)")
 async def get_latest_doctor_review(
     report_number: Optional[str] = None,
@@ -890,13 +989,13 @@ async def get_latest_doctor_review(
     # Match exact report_number first so a new unreviewed scan is never stamped with an older visit's review
     review = await run_in_threadpool(
         fetchone,
-        "SELECT * FROM doctor_reviews WHERE report_number = ? ORDER BY id DESC LIMIT 1",
+        "SELECT * FROM doctor_reviews WHERE report_number = ? AND review_status != 'SUPERSEDED' ORDER BY id DESC LIMIT 1",
         (rep_num,)
     )
     if not review and pid and not report_number:
         review = await run_in_threadpool(
             fetchone,
-            "SELECT * FROM doctor_reviews WHERE patient_identifier = ? AND created_at >= ? ORDER BY id DESC LIMIT 1",
+            "SELECT * FROM doctor_reviews WHERE patient_identifier = ? AND review_status != 'SUPERSEDED' AND created_at >= ? ORDER BY id DESC LIMIT 1",
             (pid, gen_at)
         )
 
@@ -942,68 +1041,48 @@ def _fetch_user_referrals_sync(user_id: int) -> Tuple[list, list]:
     """
     Collects all patient_identifiers (MRNs) owned by this authenticated mobile user
     and returns any specialist/vascular referrals dispatched to them by clinicians.
+    Uses portable `fetchall()` so it runs identically on PostgreSQL/Supabase and SQLite.
     """
-    from app.db.patient_db import connect
-    from app.api.routes_patients import _ensure_referrals_table
+    pid_list = get_owned_patient_identifiers(user_id)
+    lower_pids = sorted({p.lower() for p in pid_list if p})
+    if not lower_pids:
+        return [], []
 
-    _ensure_referrals_table()
+    placeholders = ",".join("?" for _ in lower_pids)
+    rows = fetchall(
+        f"""
+        SELECT id, referral_code, patient_id, patient_name, department, department_label,
+               priority, clinical_notes, physician_name, sinbad_score, wound_area_cm2,
+               infection_risk_percent, location_label, status, created_at
+        FROM vascular_referrals
+        WHERE LOWER(TRIM(patient_id)) IN ({placeholders})
+        ORDER BY id DESC
+        LIMIT 25
+        """,
+        tuple(lower_pids),
+    )
 
-    with connect() as conn:
-        pid_set = set()
-        for row in conn.execute(
-            "SELECT DISTINCT patient_identifier FROM mobile_reports WHERE user_id = ? AND patient_identifier IS NOT NULL AND TRIM(patient_identifier) != ''",
-            (user_id,),
-        ).fetchall():
-            pid_set.add(str(row["patient_identifier"]).strip())
-
-        for row in conn.execute(
-            "SELECT DISTINCT patient_identifier FROM appointments WHERE user_id = ? AND patient_identifier IS NOT NULL AND TRIM(patient_identifier) != ''",
-            (user_id,),
-        ).fetchall():
-            pid_set.add(str(row["patient_identifier"]).strip())
-
-        # Include canonical user fallback MRN so newly registered patients still match if referenced directly
-        pid_set.add(f"PT-{user_id}")
-
-        lower_pids = sorted({p.lower() for p in pid_set if p})
-        if not lower_pids:
-            return [], []
-
-        placeholders = ",".join("?" for _ in lower_pids)
-        rows = conn.execute(
-            f"""
-            SELECT id, referral_code, patient_id, patient_name, department, department_label,
-                   priority, clinical_notes, physician_name, sinbad_score, wound_area_cm2,
-                   infection_risk_percent, location_label, status, created_at
-            FROM vascular_referrals
-            WHERE LOWER(TRIM(patient_id)) IN ({placeholders})
-            ORDER BY id DESC
-            LIMIT 25
-            """,
-            tuple(lower_pids),
-        ).fetchall()
-
-        referrals = []
-        for row in rows:
-            referrals.append({
-                "id": row["id"],
-                "referralCode": row["referral_code"],
-                "patientId": row["patient_id"],
-                "patientName": row["patient_name"] or row["patient_id"],
-                "department": row["department"],
-                "departmentLabel": row["department_label"] or row["department"],
-                "priority": row["priority"] or "expedited",
-                "clinicalNotes": row["clinical_notes"] or "",
-                "physicianName": row["physician_name"] or "Attending Physician",
-                "sinbadScore": int(row["sinbad_score"] or 0),
-                "woundAreaCm2": float(row["wound_area_cm2"] or 0.0),
-                "infectionRiskPercent": float(row["infection_risk_percent"] or 0.0),
-                "locationLabel": row["location_label"] or "Plantar Foot",
-                "status": row["status"] or "DISPATCHED",
-                "createdAt": row["created_at"],
-            })
-
-        return sorted(pid_set), referrals
+    referrals = [
+        {
+            "id": row["id"],
+            "referralCode": row["referral_code"],
+            "patientId": row["patient_id"],
+            "patientName": row["patient_name"] or row["patient_id"],
+            "department": row["department"],
+            "departmentLabel": row["department_label"] or row["department"],
+            "priority": row["priority"] or "expedited",
+            "clinicalNotes": row["clinical_notes"] or "",
+            "physicianName": row["physician_name"] or "Attending Physician",
+            "sinbadScore": int(row["sinbad_score"] or 0),
+            "woundAreaCm2": float(row["wound_area_cm2"] or 0.0),
+            "infectionRiskPercent": float(row["infection_risk_percent"] or 0.0),
+            "locationLabel": row["location_label"] or "Plantar Foot",
+            "status": row["status"] or "DISPATCHED",
+            "createdAt": row["created_at"],
+        }
+        for row in rows
+    ]
+    return pid_list, referrals
 
 
 @router.get('/screenings/referrals', summary="Get Specialist / Vascular Directives for Authenticated Patient")

@@ -158,10 +158,20 @@ async def global_unhandled_exception_handler(request: Request, exc: Exception):
     error_id = f"ERR-{uuid.uuid4().hex[:8].upper()}"
     tb = traceback.format_exc()
     logger.error(f"[CRITICAL SERVER ERROR {error_id}] {request.method} {request.url.path}: {exc}\n{tb}")
+    if settings.SENTRY_DSN:
+        try:
+            import sentry_sdk
+            sentry_sdk.capture_exception(exc)
+        except Exception:
+            pass
     try:
         log_dir = os.path.join(backend_dir, "storage")
         os.makedirs(log_dir, exist_ok=True)
-        with open(os.path.join(log_dir, "server_errors.log"), "a", encoding="utf-8") as f:
+        log_file = os.path.join(log_dir, "server_errors.log")
+        # Rotate at 5 MB so ephemeral cloud disks never fill up
+        if os.path.exists(log_file) and os.path.getsize(log_file) > 5 * 1024 * 1024:
+            os.replace(log_file, f"{log_file}.prev")
+        with open(log_file, "a", encoding="utf-8") as f:
             f.write(f"\n--- [{datetime.now().isoformat()}] [{error_id}] {request.method} {request.url.path} ---\n{tb}\n")
     except Exception:
         pass
@@ -196,7 +206,7 @@ app.include_router(telemetry_router, tags=["Enterprise Observability & Metrics"]
 async def health_check():
     db_ok = await check_db_connectivity()
     models_status = get_models_status()
-    storage_info = object_storage.health_info()
+    storage_info = await run_in_threadpool(object_storage.health_info)
     is_healthy = bool(db_ok and models_status["allModelsReady"] and storage_info["writable"])
     return {
         "status": "ONLINE" if is_healthy else "DEGRADED",
@@ -213,7 +223,7 @@ async def health_check():
 async def readiness_probe():
     db_ok = await check_db_connectivity()
     models_status = get_models_status()
-    storage_info = object_storage.health_info()
+    storage_info = await run_in_threadpool(object_storage.health_info)
     ready = bool(db_ok and models_status["allModelsReady"] and storage_info["writable"])
     payload = {
         "ready": ready,

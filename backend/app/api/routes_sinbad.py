@@ -221,7 +221,7 @@ def _save_image_and_build_pdf_sync(
     rel_image_key: str,
     rel_pdf_key: str,
 ) -> None:
-    """Saves JPEG, compiles ReportLab PDF, and pushes both to portable Object Storage."""
+    """Saves JPEG, compiles ReportLab PDF, pushes both to portable Object Storage, and cleans local temp files in cloud mode."""
     jpeg_buf = io.BytesIO()
     pil_image.save(jpeg_buf, format='JPEG', quality=90)
     jpeg_bytes = jpeg_buf.getvalue()
@@ -232,6 +232,10 @@ def _save_image_and_build_pdf_sync(
     build_pdf(str(pdf_path), pdf_payload, str(image_path))
     if pdf_path.exists():
         object_storage.put_bytes(rel_pdf_key, pdf_path.read_bytes(), "application/pdf")
+
+    if object_storage.backend != "local":
+        image_path.unlink(missing_ok=True)
+        pdf_path.unlink(missing_ok=True)
 
 
 @router.post("/analyze-wound", summary="Run Full Clinical SINBAD & Multi-Tissue Analysis")
@@ -248,6 +252,8 @@ async def analyze_wound(
     diabetes_type: str = Form("Type 2 DM", description="Diabetes history"),
     hba1c: str = Form("", description="Latest HbA1c percentage (optional)"),
     patient_id: str = Form(None, description="Patient MRN / ID"),
+    patient_email: str = Form("", description="Optional patient email to link clinic scan to mobile account"),
+    patient_phone: str = Form("", description="Optional patient phone to link clinic scan to mobile account"),
     location_label: str = Form(None, description="Anatomical site description"),
     db: AsyncSession = Depends(get_db),
     doctor: Dict[str, Any] = Depends(get_current_doctor),
@@ -264,8 +270,16 @@ async def analyze_wound(
         has_neuropathy_bool = parse_form_bool(has_neuropathy)
         is_deep_bool = parse_form_bool(is_deep)
 
+        # Link to registered mobile patient account when clinician supplies MRN, email, or phone
+        from app.db.patient_db import resolve_mobile_user_id, resolve_mobile_user_by_contact
+        linked_mobile_uid = None
+        if patient_id and patient_id.strip():
+            linked_mobile_uid = await run_in_threadpool(resolve_mobile_user_id, patient_id.strip(), patient_name)
+        if linked_mobile_uid is None and ((patient_email or "").strip() or (patient_phone or "").strip()):
+            linked_mobile_uid = await run_in_threadpool(resolve_mobile_user_by_contact, patient_email, patient_phone)
+
         if not patient_id or patient_id.strip() == "":
-            patient_id = f"DFU-{uuid.uuid4().hex[:6].upper()}"
+            patient_id = f"PT-{linked_mobile_uid}" if linked_mobile_uid is not None else f"DFU-{uuid.uuid4().hex[:6].upper()}"
 
         if not location_label or location_label.strip() == "":
             location_label = "Right Plantar Hindfoot / Heel" if is_hindfoot_bool else "Left Forefoot Metatarsal"
@@ -574,8 +588,10 @@ async def analyze_wound(
 
         # Always persist into mobile_reports with portable relative storage key
         try:
-            from app.db.patient_db import execute as patient_db_execute, resolve_mobile_user_id
-            matched_user_id = await run_in_threadpool(resolve_mobile_user_id, patient_id, patient_name)
+            from app.db.patient_db import execute as patient_db_execute
+            matched_user_id = linked_mobile_uid
+            if matched_user_id is None:
+                matched_user_id = await run_in_threadpool(resolve_mobile_user_id, patient_id, patient_name)
             await run_in_threadpool(
                 patient_db_execute,
                 '''INSERT INTO mobile_reports(

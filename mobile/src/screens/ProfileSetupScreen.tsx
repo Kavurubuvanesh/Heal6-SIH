@@ -14,6 +14,18 @@ import { IsoDatePickerField } from '../components/common/IsoDatePickerField';
 
 const BLOOD_GROUPS = ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'];
 
+function computeExactAgeFromIso(iso: string): number | null {
+  if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return null;
+  const [y, m, d] = iso.split('-').map(Number);
+  const today = new Date();
+  let age = today.getFullYear() - y;
+  const mDiff = today.getMonth() - (m - 1);
+  if (mDiff < 0 || (mDiff === 0 && today.getDate() < d)) {
+    age -= 1;
+  }
+  return age >= 0 && age <= 120 ? age : null;
+}
+
 const blank: UserProfile = {
   name: '',
   age: '',
@@ -46,7 +58,22 @@ export const ProfileSetupScreen = ({ navigation }: Props) => {
     let mounted = true;
     AppStorage.getProfile().then((stored) => {
       if (mounted && stored) {
-        setProfile((prev) => ({ ...blank, ...stored, ...prev, name: prev.name || stored.name || '' }));
+        setProfile((prev) => {
+          const merged: UserProfile = { ...blank, ...stored };
+          (Object.keys(prev) as Array<keyof UserProfile>).forEach((k) => {
+            const val = prev[k];
+            if (typeof val === 'string' ? val.trim().length > 0 : val !== undefined && val !== null) {
+              if (k === 'diabetesType' && val === 'type2' && stored.diabetesType && stored.diabetesType !== 'type2') {
+                return;
+              }
+              if (k === 'previousUlcer' && val === false && stored.previousUlcer === true) {
+                return;
+              }
+              (merged as any)[k] = val;
+            }
+          });
+          return merged;
+        });
       }
     });
     return () => {
@@ -108,12 +135,9 @@ export const ProfileSetupScreen = ({ navigation }: Props) => {
         value={profile.dateOfBirth}
         onChange={(v: string) => {
           update('dateOfBirth', v);
-          if (v && /^\d{4}-\d{2}-\d{2}$/.test(v)) {
-            const y = parseInt(v.split('-')[0], 10);
-            const calculatedAge = new Date().getFullYear() - y;
-            if (calculatedAge > 0 && calculatedAge < 120) {
-              update('age', String(calculatedAge));
-            }
+          const exactAge = computeExactAgeFromIso(v);
+          if (exactAge !== null) {
+            update('age', String(exactAge));
           }
         }}
       />

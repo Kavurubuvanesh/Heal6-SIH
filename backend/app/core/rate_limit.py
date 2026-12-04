@@ -4,6 +4,7 @@ Protects authentication endpoints against brute-force attacks and ML/benchmark
 endpoints against denial-of-service floods.
 """
 
+import hashlib
 import os
 import time
 import threading
@@ -13,8 +14,9 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from app.core.config import settings
+
 _MAX_TRACKED_KEYS = 10_000
-_TRUST_PROXY_HEADERS = (os.getenv("TRUST_PROXY_HEADERS") or "false").strip().lower() in ("1", "true", "yes")
 
 
 class SlidingWindowRateLimiter:
@@ -63,25 +65,45 @@ rate_limiter = SlidingWindowRateLimiter()
 
 def _client_ip(request: Request) -> str:
     peer = request.client.host if (request.client and request.client.host) else "unknown"
-    # Never trust spoofable leftmost X-Forwarded-For unless explicitly behind a trusted reverse proxy
-    if _TRUST_PROXY_HEADERS or peer in ("127.0.0.1", "::1"):
+    # Extract real client IP cleanly behind 1..N trusted reverse proxies (Render/Railway/Cloudflare/Nginx)
+    trust_proxy = settings.TRUST_PROXY_HEADERS or peer in ("127.0.0.1", "::1")
+    if trust_proxy:
         fwd = request.headers.get("x-forwarded-for", "")
         if fwd:
             hops = [h.strip() for h in fwd.split(",") if h.strip()]
             if hops:
-                # Use rightmost proxy-appended client hop rather than attacker-controlled leftmost header
-                return hops[-1]
+                idx = max(0, len(hops) - max(1, settings.TRUSTED_PROXY_COUNT))
+                return hops[idx]
+        real_ip = (request.headers.get("x-real-ip") or "").strip()
+        if real_ip:
+            return real_ip
     return peer
+
+
+def _rate_limit_subject(request: Request) -> str:
+    """
+    CGNAT-safe key: authenticated patients/clinicians are keyed by a short hash of their
+    Bearer token so hundreds of 4G/5G carrier-NAT users sharing one public IP never lock
+    each other out. Unauthenticated requests fall back to the proxy-resolved client IP.
+    """
+    auth = (request.headers.get("authorization") or "").strip()
+    if auth.lower().startswith("bearer ") and len(auth) > 20:
+        digest = hashlib.sha256(auth[7:].strip().encode("utf-8")).hexdigest()[:16]
+        return f"tok:{digest}"
+    return f"ip:{_client_ip(request)}"
 
 
 def _policy_for_path(path: str, method: str) -> Tuple[str, int, int]:
     """Returns (bucket_name, max_requests, window_seconds)."""
     if method == "OPTIONS":
         return ("exempt", 0, 0)
-    if path in ("/health", "/api/v1/health"):
+    if path in ("/health", "/api/v1/health", "/ready", "/api/v1/ready"):
         return ("health", 300, 60)
     if path.startswith("/api/v1/auth/") and method == "POST":
-        return ("auth", 15, 60)
+        # CGNAT-safe burst ceiling for shared carrier/clinic IPs while still blocking brute force
+        return ("auth", 30, 60)
+    if path == "/api/v1/screenings/lookup" and method == "POST":
+        return ("lookup", 20, 60)
     if path in (
         "/api/v1/screenings",
         "/api/v1/sinbad/analyze-wound",
@@ -89,16 +111,16 @@ def _policy_for_path(path: str, method: str) -> Tuple[str, int, int]:
         "/api/v1/thermal/predict",
         "/api/v1/thermal/predict-base64",
     ) and method == "POST":
-        return ("ml_heavy", 25, 60)
-    return ("general", 240, 60)
+        return ("ml_heavy", 30, 60)
+    return ("general", 300, 60)
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         bucket, limit, window = _policy_for_path(request.url.path, request.method)
         if bucket != "exempt" and limit > 0:
-            ip = _client_ip(request)
-            allowed, retry_after = rate_limiter.check(f"{bucket}:{ip}", limit, window)
+            subject = _rate_limit_subject(request)
+            allowed, retry_after = rate_limiter.check(f"{bucket}:{subject}", limit, window)
             if not allowed:
                 return JSONResponse(
                     status_code=429,

@@ -36,24 +36,32 @@ export const AppointmentScreen = ({ route, navigation }: Props) => {
   const [notes, setNotes] = useState('');
   const [busy, setBusy] = useState(false);
   const [myAppointments, setMyAppointments] = useState<Array<{
-    id: number;
+    id: number | string;
     reason: string;
     preferredDate: string;
     preferredTime?: string;
     status: string;
+    isQueued?: boolean;
   }>>([]);
   const [cancellingId, setCancellingId] = useState<number | null>(null);
 
   const loadAppointments = useCallback(async () => {
+    const queuedRaw = await OfflineSyncQueue.getPendingAppointments(profile?.email || null).catch(() => []);
+    const queuedItems = queuedRaw.map((q) => ({
+      id: q.id,
+      reason: q.reason,
+      preferredDate: q.preferredDate,
+      status: 'QUEUED OFFLINE',
+      isQueued: true,
+    }));
     try {
       const { data } = await apiClient.get('/api/v1/appointments');
-      if (Array.isArray(data)) {
-        setMyAppointments(data);
-      }
+      const liveItems = Array.isArray(data) ? data : [];
+      setMyAppointments([...queuedItems, ...liveItems]);
     } catch {
-      // ignore offline
+      setMyAppointments(queuedItems);
     }
-  }, []);
+  }, [profile?.email]);
 
   useEffect(() => {
     loadAppointments();
@@ -103,6 +111,9 @@ export const AppointmentScreen = ({ route, navigation }: Props) => {
   const submit = async () => {
     if (!date.trim()) {
       return Alert.alert('Missing Date', 'Please choose or enter a preferred date (YYYY-MM-DD).');
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date.trim()) || date.trim() < getPresetDate(0)) {
+      return Alert.alert('Invalid Date', 'Please choose today or a future date for your clinic visit.');
     }
     setBusy(true);
     let resolvedPatientId = passedPatientId;
@@ -206,7 +217,7 @@ export const AppointmentScreen = ({ route, navigation }: Props) => {
         ))}
       </View>
 
-      <Text style={styles.label}>{t.preferredDateLabel || 'Preferred Date (ISO-8601 YYYY-MM-DD)'}</Text>
+      <Text style={styles.label}>Preferred Visit Date</Text>
       <View style={styles.chips}>
         {presetDates.map((item) => (
           <TouchableOpacity
@@ -234,6 +245,7 @@ export const AppointmentScreen = ({ route, navigation }: Props) => {
         onChange={setDate}
         placeholder="YYYY-MM-DD"
         allowFuture={true}
+        minimumDate={new Date()}
       />
 
       <Text style={styles.label}>{t.clinicalNotesLabel || 'Clinical Notes / Symptoms'}</Text>
@@ -259,11 +271,27 @@ export const AppointmentScreen = ({ route, navigation }: Props) => {
           {myAppointments.slice(0, 6).map((apt) => {
             const st = String(apt.status || 'REQUESTED').toUpperCase();
             const badgeBg =
-              st === 'CONFIRMED' ? '#DCFCE7' : st === 'COMPLETED' ? '#CCFBF1' : st === 'CANCELLED' ? '#FEE2E2' : '#FEF3C7';
+              st === 'QUEUED OFFLINE'
+                ? '#E0F2FE'
+                : st === 'CONFIRMED'
+                ? '#DCFCE7'
+                : st === 'COMPLETED'
+                ? '#CCFBF1'
+                : st === 'CANCELLED'
+                ? '#FEE2E2'
+                : '#FEF3C7';
             const badgeFg =
-              st === 'CONFIRMED' ? '#15803D' : st === 'COMPLETED' ? '#0F766E' : st === 'CANCELLED' ? '#B91C1C' : '#B45309';
+              st === 'QUEUED OFFLINE'
+                ? '#0369A1'
+                : st === 'CONFIRMED'
+                ? '#15803D'
+                : st === 'COMPLETED'
+                ? '#0F766E'
+                : st === 'CANCELLED'
+                ? '#B91C1C'
+                : '#B45309';
             return (
-              <View key={apt.id} style={styles.apptCard}>
+              <View key={String(apt.id)} style={styles.apptCard}>
                 <View style={styles.apptCardTop}>
                   <View style={{ flex: 1, paddingRight: 8 }}>
                     <Text style={styles.apptReason}>{apt.reason}</Text>
@@ -275,17 +303,21 @@ export const AppointmentScreen = ({ route, navigation }: Props) => {
                     <Text style={[styles.statusBadgeText, { color: badgeFg }]}>{st}</Text>
                   </View>
                 </View>
-                {st !== 'CANCELLED' && st !== 'COMPLETED' && (
+                {apt.isQueued ? (
+                  <Text style={styles.queuedHint}>
+                    Saved on device — will transmit automatically once connected.
+                  </Text>
+                ) : st !== 'CANCELLED' && st !== 'COMPLETED' && typeof apt.id === 'number' ? (
                   <TouchableOpacity
                     style={styles.cancelApptBtn}
                     disabled={cancellingId === apt.id}
-                    onPress={() => handleCancelBooking(apt.id)}
+                    onPress={() => handleCancelBooking(apt.id as number)}
                   >
                     <Text style={styles.cancelApptText}>
                       {cancellingId === apt.id ? 'Cancelling...' : 'Cancel Request'}
                     </Text>
                   </TouchableOpacity>
-                )}
+                ) : null}
               </View>
             );
           })}
@@ -375,6 +407,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   cancelApptText: { fontSize: 12, fontWeight: '800', color: '#B91C1C' },
+  queuedHint: { fontSize: 11, fontWeight: '600', color: '#0369A1', marginTop: 8 },
 });
 
 export default AppointmentScreen;

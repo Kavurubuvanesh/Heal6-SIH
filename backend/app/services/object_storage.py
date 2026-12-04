@@ -154,13 +154,42 @@ def _aws_sigv4_headers(
 
 
 class ClinicalObjectStorage:
+    def __init__(self):
+        self._http_client: Optional[httpx.Client] = None
+        self._health_cache_ts: float = 0.0
+        self._health_cache_writable: bool = True
+
+    def _client(self) -> httpx.Client:
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.Client(
+                timeout=30.0,
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+            )
+        return self._http_client
+
+    @property
+    def is_misconfigured(self) -> bool:
+        b = settings.STORAGE_BACKEND
+        if b == "supabase":
+            return not (settings.SUPABASE_URL and settings.SUPABASE_SERVICE_ROLE_KEY)
+        if b in ("s3", "r2"):
+            return not (settings.S3_ENDPOINT_URL and settings.S3_BUCKET and settings.S3_ACCESS_KEY_ID and settings.S3_SECRET_ACCESS_KEY)
+        return False
+
     @property
     def backend(self) -> str:
         b = settings.STORAGE_BACKEND
-        if b == "supabase" and settings.SUPABASE_URL and settings.SUPABASE_SERVICE_ROLE_KEY:
-            return "supabase"
-        if b in ("s3", "r2") and settings.S3_ENDPOINT_URL and settings.S3_BUCKET and settings.S3_ACCESS_KEY_ID and settings.S3_SECRET_ACCESS_KEY:
-            return "s3"
+        is_prod = settings.IS_PRODUCTION or (settings.ENVIRONMENT or "").strip().lower() in ("prod", "production")
+        if b == "supabase":
+            if settings.SUPABASE_URL and settings.SUPABASE_SERVICE_ROLE_KEY:
+                return "supabase"
+            if is_prod:
+                return "misconfigured"
+        if b in ("s3", "r2"):
+            if settings.S3_ENDPOINT_URL and settings.S3_BUCKET and settings.S3_ACCESS_KEY_ID and settings.S3_SECRET_ACCESS_KEY:
+                return "s3"
+            if is_prod:
+                return "misconfigured"
         return "local"
 
     def _local_path(self, rel_key: str) -> Path:
@@ -184,6 +213,11 @@ class ClinicalObjectStorage:
             raise ValueError(f"Invalid storage key: {key}")
 
         mode = self.backend
+        if mode == "misconfigured":
+            raise RuntimeError(
+                f"Cloud object storage backend '{settings.STORAGE_BACKEND}' is missing required credentials in production."
+            )
+
         if mode == "supabase":
             url = self._supabase_object_url(rel_key)
             headers = {
@@ -192,10 +226,9 @@ class ClinicalObjectStorage:
                 "Content-Type": content_type,
                 "x-upsert": "true",
             }
-            with httpx.Client(timeout=30.0) as client:
-                resp = client.post(url, content=data, headers=headers)
-                if resp.status_code not in (200, 201):
-                    raise RuntimeError(f"Supabase Storage upload failed ({resp.status_code}): {resp.text[:200]}")
+            resp = self._client().post(url, content=data, headers=headers)
+            if resp.status_code not in (200, 201):
+                raise RuntimeError(f"Supabase Storage upload failed ({resp.status_code}): {resp.text[:200]}")
             return rel_key
 
         if mode == "s3":
@@ -209,10 +242,9 @@ class ClinicalObjectStorage:
                 settings.S3_SECRET_ACCESS_KEY,
                 content_type=content_type,
             )
-            with httpx.Client(timeout=30.0) as client:
-                resp = client.put(url, content=data, headers=headers)
-                if resp.status_code not in (200, 201, 204):
-                    raise RuntimeError(f"S3/R2 upload failed ({resp.status_code}): {resp.text[:200]}")
+            resp = self._client().put(url, content=data, headers=headers)
+            if resp.status_code not in (200, 201, 204):
+                raise RuntimeError(f"S3/R2 upload failed ({resp.status_code}): {resp.text[:200]}")
             return rel_key
 
         # Local filesystem backend
@@ -234,10 +266,9 @@ class ClinicalObjectStorage:
                 "Authorization": f"Bearer {settings.SUPABASE_SERVICE_ROLE_KEY}",
             }
             try:
-                with httpx.Client(timeout=30.0) as client:
-                    resp = client.get(url, headers=headers)
-                    if resp.status_code == 200:
-                        return resp.content
+                resp = self._client().get(url, headers=headers)
+                if resp.status_code == 200:
+                    return resp.content
             except Exception:
                 pass
 
@@ -252,10 +283,9 @@ class ClinicalObjectStorage:
                 settings.S3_SECRET_ACCESS_KEY,
             )
             try:
-                with httpx.Client(timeout=30.0) as client:
-                    resp = client.get(url, headers=headers)
-                    if resp.status_code == 200:
-                        return resp.content
+                resp = self._client().get(url, headers=headers)
+                if resp.status_code == 200:
+                    return resp.content
             except Exception:
                 pass
 
@@ -282,10 +312,9 @@ class ClinicalObjectStorage:
                 "Authorization": f"Bearer {settings.SUPABASE_SERVICE_ROLE_KEY}",
             }
             try:
-                with httpx.Client(timeout=20.0) as client:
-                    resp = client.delete(url, headers=headers)
-                    if resp.status_code in (200, 204):
-                        deleted = True
+                resp = self._client().delete(url, headers=headers)
+                if resp.status_code in (200, 204):
+                    deleted = True
             except Exception:
                 pass
         elif mode == "s3":
@@ -299,10 +328,9 @@ class ClinicalObjectStorage:
                 settings.S3_SECRET_ACCESS_KEY,
             )
             try:
-                with httpx.Client(timeout=20.0) as client:
-                    resp = client.delete(url, headers=headers)
-                    if resp.status_code in (200, 204):
-                        deleted = True
+                resp = self._client().delete(url, headers=headers)
+                if resp.status_code in (200, 204):
+                    deleted = True
             except Exception:
                 pass
 
@@ -315,11 +343,47 @@ class ClinicalObjectStorage:
             pass
         return deleted
 
+    def _probe_remote_bucket(self, mode: str) -> bool:
+        import time as _t
+        now = _t.monotonic()
+        if (now - self._health_cache_ts) < 30.0:
+            return self._health_cache_writable
+        ok = False
+        try:
+            if mode == "supabase":
+                url = f"{settings.SUPABASE_URL}/storage/v1/bucket/{settings.SUPABASE_STORAGE_BUCKET}"
+                headers = {
+                    "apikey": settings.SUPABASE_SERVICE_ROLE_KEY,
+                    "Authorization": f"Bearer {settings.SUPABASE_SERVICE_ROLE_KEY}",
+                }
+                resp = self._client().get(url, headers=headers, timeout=5.0)
+                ok = resp.status_code == 200
+            elif mode == "s3":
+                url = f"{settings.S3_ENDPOINT_URL.rstrip('/')}/{settings.S3_BUCKET.strip('/')}"
+                headers = _aws_sigv4_headers(
+                    "HEAD",
+                    url,
+                    b"",
+                    settings.S3_REGION or "auto",
+                    settings.S3_ACCESS_KEY_ID,
+                    settings.S3_SECRET_ACCESS_KEY,
+                )
+                resp = self._client().head(url, headers=headers, timeout=5.0)
+                ok = resp.status_code in (200, 204, 403)
+        except Exception:
+            ok = False
+        self._health_cache_ts = now
+        self._health_cache_writable = ok
+        return ok
+
     def health_info(self) -> Dict[str, object]:
         mode = self.backend
-        writable = True
-        if mode == "local":
+        if mode == "misconfigured":
+            writable = False
+        elif mode == "local":
             writable = os.access(str(STORAGE_ROOT), os.W_OK)
+        else:
+            writable = self._probe_remote_bucket(mode)
         return {
             "backend": mode,
             "configured": settings.STORAGE_BACKEND,

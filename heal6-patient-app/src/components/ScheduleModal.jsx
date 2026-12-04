@@ -2,9 +2,18 @@ import React, { useState } from 'react'
 import { CalendarCheck, X, User, FirstAid, Clock, Check, Warning, Stethoscope } from '@phosphor-icons/react'
 import { bookPatientAppointment } from '../services/api'
 
+function getTodayLocalIso() {
+  const d = new Date()
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
 export default function ScheduleModal({ isOpen, onClose, onConfirm, data }) {
+  const todayIso = getTodayLocalIso()
   const [selectedSlot, setSelectedSlot] = useState('urgent_clinic')
-  const [preferredDate, setPreferredDate] = useState(() => new Date().toISOString().slice(0, 10))
+  const [preferredDate, setPreferredDate] = useState(() => getTodayLocalIso())
   const [preferredTime, setPreferredTime] = useState('10:00 AM')
   const [isBooking, setIsBooking] = useState(false)
   const [bookingError, setBookingError] = useState('')
@@ -45,6 +54,10 @@ export default function ScheduleModal({ isOpen, onClose, onConfirm, data }) {
   ]
 
   const handleBookingSubmit = async () => {
+    if (!preferredDate || preferredDate < todayIso) {
+      setBookingError('Please choose today or a future date for your clinic consultation.')
+      return
+    }
     setIsBooking(true)
     setBookingError('')
     const slotDetails = availableSlots.find(s => s.id === selectedSlot) || availableSlots[0]
@@ -168,6 +181,7 @@ export default function ScheduleModal({ isOpen, onClose, onConfirm, data }) {
               </label>
               <input
                 type="date"
+                min={todayIso}
                 value={preferredDate}
                 onChange={(e) => setPreferredDate(e.target.value)}
                 className="w-full px-3 py-2.5 rounded-xl border border-slate-300 text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-teal-500"

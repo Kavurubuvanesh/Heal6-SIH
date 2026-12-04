@@ -26,10 +26,13 @@ router = APIRouter()
 
 
 class VerificationPayload(BaseModel):
+    assessmentId: Optional[str] = None
     finalScore: Optional[int] = None
     verifiedSite: Optional[bool] = None
     verifiedIschemia: Optional[bool] = None
     verifiedNeuropathy: Optional[bool] = None
+    verifiedBacterial: Optional[bool] = None
+    verifiedArea: Optional[bool] = None
     verifiedDepth: Optional[bool] = None
     physicianName: Optional[str] = "Dr. Sharma, MD"
     doctorNotes: Optional[str] = None
@@ -87,10 +90,125 @@ async def add_or_update_patient_in_db(db: AsyncSession, patient_data: dict) -> d
 
 @router.get("/queue", summary="Fetch active patient triage queue from Relational DB")
 async def get_patient_queue(
+    include_archived: bool = False,
+    archived_only: bool = False,
+    search: Optional[str] = None,
+    risk: Optional[str] = None,
+    verified: Optional[bool] = None,
+    reverify_only: bool = False,
+    limit: Optional[int] = None,
+    offset: int = 0,
     db: AsyncSession = Depends(get_db),
     doctor: Dict[str, Any] = Depends(get_current_doctor),
 ):
-    return await get_active_triage_queue(db)
+    return await get_active_triage_queue(
+        db,
+        include_archived=include_archived,
+        archived_only=archived_only,
+        search=search,
+        risk=risk,
+        verified=verified,
+        reverify_only=reverify_only,
+        limit=limit,
+        offset=offset,
+        compact_list=True,
+    )
+
+
+def _lookup_mobile_patients_sync(query: str, limit: int = 12) -> List[Dict[str, Any]]:
+    from app.db.patient_db import fetchall, get_owned_patient_identifiers
+
+    q = (query or "").strip()
+    if len(q) < 2:
+        return []
+    safe_q = f"%{q.lower().replace('%', '')}%"
+    rows = fetchall(
+        """
+        SELECT u.id, u.email, u.name, p.age, p.gender, p.diabetes_type, p.phone
+        FROM users u
+        LEFT JOIN profiles p ON u.id = p.user_id
+        WHERE u.auth_provider != 'doctor'
+          AND (
+            LOWER(COALESCE(u.name, '')) LIKE ?
+            OR LOWER(COALESCE(u.email, '')) LIKE ?
+            OR LOWER(COALESCE(p.name, '')) LIKE ?
+            OR LOWER(COALESCE(p.phone, '')) LIKE ?
+          )
+        ORDER BY u.id DESC
+        LIMIT ?
+        """,
+        (safe_q, safe_q, safe_q, safe_q, max(1, min(limit, 25))),
+    )
+    results: List[Dict[str, Any]] = []
+    for r in rows:
+        uid = int(r["id"])
+        owned_ids = get_owned_patient_identifiers(uid)
+        preferred_pid = next((pid for pid in owned_ids if not pid.startswith("PT-U")), f"PT-{uid}")
+        results.append({
+            "userId": uid,
+            "patientId": preferred_pid,
+            "name": r["name"] or f"Patient #{uid}",
+            "email": r["email"] or "",
+            "phone": r["phone"] or "",
+            "age": r["age"] or "",
+            "gender": r["gender"] or "",
+            "diabetesType": r["diabetes_type"] or "Type 2 DM",
+        })
+    return results
+
+
+@router.get("/lookup-mobile", summary="Search Registered Mobile Patients to Link Clinic Intake")
+async def lookup_mobile_patients(
+    query: str = "",
+    limit: int = 12,
+    doctor: Dict[str, Any] = Depends(get_current_doctor),
+):
+    matches = await run_in_threadpool(_lookup_mobile_patients_sync, query, limit)
+    return {"success": True, "count": len(matches), "patients": matches}
+
+
+@router.post("/{patient_id}/archive", summary="Archive / Discharge Patient from Active Triage Queue")
+async def archive_patient(
+    patient_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    doctor: Dict[str, Any] = Depends(get_current_doctor),
+):
+    patient = await fetch_patient_record(db, patient_id)
+    if not patient:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Patient {patient_id} not found.")
+    patient.is_archived = True
+    await db.commit()
+    await event_bus.broadcast("PATIENT_ARCHIVED", {"patientId": patient_id, "isArchived": True})
+    await run_in_threadpool(
+        record_audit_event,
+        "doctor", doctor["email"], doctor["name"],
+        "PATIENT_ARCHIVED", "patient", patient_id, {"isArchived": True},
+        request.client.host if request.client else "",
+    )
+    return {"status": "success", "patientId": patient_id, "isArchived": True}
+
+
+@router.post("/{patient_id}/unarchive", summary="Restore Archived Patient to Active Triage Queue")
+async def unarchive_patient(
+    patient_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    doctor: Dict[str, Any] = Depends(get_current_doctor),
+):
+    patient = await fetch_patient_record(db, patient_id)
+    if not patient:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Patient {patient_id} not found.")
+    patient.is_archived = False
+    await db.commit()
+    await event_bus.broadcast("PATIENT_ARCHIVED", {"patientId": patient_id, "isArchived": False})
+    await run_in_threadpool(
+        record_audit_event,
+        "doctor", doctor["email"], doctor["name"],
+        "PATIENT_RESTORED", "patient", patient_id, {"isArchived": False},
+        request.client.host if request.client else "",
+    )
+    return {"status": "success", "patientId": patient_id, "isArchived": False}
 
 
 @router.get("/{patient_id}/history", summary="Fetch full multi-scan longitudinal history for a patient")
@@ -244,8 +362,8 @@ async def request_patient_reverify(
         rep_num = rep_row["report_number"]
         await run_in_threadpool(
             execute,
-            "DELETE FROM doctor_reviews WHERE report_number = ?",
-            (rep_num,)
+            "UPDATE doctor_reviews SET review_status = 'SUPERSEDED' WHERE (report_number = ? OR LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?))) AND review_status != 'SUPERSEDED'",
+            (rep_num, patient_id)
         )
         try:
             rep_payload = json.loads(rep_row["payload_json"] or "{}")
@@ -282,13 +400,33 @@ async def request_patient_reverify(
                     pdf_bytes,
                     "application/pdf",
                 )
+                if object_storage.backend != "local":
+                    pdf_path.unlink(missing_ok=True)
             if temp_img_path and temp_img_path.exists():
                 temp_img_path.unlink(missing_ok=True)
         except Exception as rev_pdf_err:
             print(f"⚠️ [REVERIFY PDF WARNING] Could not rebuild PDF: {rev_pdf_err}")
 
     latest_assessment = await get_patient_latest_assessment(db, patient_id)
-    await event_bus.broadcast_reverify_requested(patient_id, payload.patientNotes or "")
+    await event_bus.broadcast("REVERIFY_REQUESTED", {
+        "patientId": patient_id,
+        "patientNotes": payload.patientNotes or "",
+        "reverifyPhotos": saved_photo_entries,
+        "extraPhotosCount": len(saved_photo_entries),
+    })
+    actor_role = str(actor.get("actor_role") or "patient")
+    actor_id = (
+        actor["doctor"]["email"]
+        if actor_role == "doctor" and actor.get("doctor")
+        else str(actor.get("user_id") or patient_id)
+    )
+    await run_in_threadpool(
+        record_audit_event,
+        actor_role, actor_id, patient.name if patient else patient_id,
+        "PATIENT_REVERIFY_REQUESTED", "patient", patient_id,
+        {"extraPhotosSaved": len(saved_photo_entries), "hasNotes": bool((payload.patientNotes or "").strip())},
+        request.client.host if request.client else "",
+    )
     return {
         "status": "success",
         "message": f"Patient {patient_id} flagged for physician re-verification.",
@@ -314,10 +452,13 @@ async def verify_patient_report(
     assessment = await verify_patient_assessment(
         db=db,
         patient_id=patient_id,
+        assessment_id=payload.assessmentId,
         final_score=payload.finalScore,
         verified_site=payload.verifiedSite,
         verified_ischemia=payload.verifiedIschemia,
         verified_neuropathy=payload.verifiedNeuropathy,
+        verified_bacterial=payload.verifiedBacterial,
+        verified_area=payload.verifiedArea,
         verified_depth=payload.verifiedDepth,
         doctor_notes=payload.doctorNotes,
         physician_name=signing_physician,
@@ -399,6 +540,8 @@ async def verify_patient_report(
                 rep_payload["sinbadBreakdown"]["siteScore"] = int(assessment.site_score or 0)
                 rep_payload["sinbadBreakdown"]["ischemiaScore"] = int(assessment.ischemia_score or 0)
                 rep_payload["sinbadBreakdown"]["neuropathyScore"] = int(assessment.neuropathy_score or 0)
+                rep_payload["sinbadBreakdown"]["infectionScore"] = int(assessment.bacterial_score or 0)
+                rep_payload["sinbadBreakdown"]["areaScore"] = int(assessment.area_score or 0)
                 rep_payload["sinbadBreakdown"]["depthScore"] = int(assessment.depth_score or 0)
             rep_payload["doctorReview"] = {
                 "physicianName": signing_physician,
@@ -438,12 +581,15 @@ async def verify_patient_report(
                     pdf_bytes,
                     "application/pdf",
                 )
+                if object_storage.backend != "local":
+                    pdf_path.unlink(missing_ok=True)
             if temp_img_path and temp_img_path.exists():
                 temp_img_path.unlink(missing_ok=True)
         except Exception as pdf_err:
             print(f"⚠️ [PDF UPDATE WARNING] Could not rebuild verified PDF: {pdf_err}")
 
     payload_dict = payload.model_dump()
+    payload_dict["assessmentId"] = assessment.id
     payload_dict["finalScore"] = effective_score
     payload_dict["triageLevel"] = verified_triage_level
     payload_dict["triageColor"] = verified_triage_color
@@ -451,14 +597,28 @@ async def verify_patient_report(
     payload_dict["verifiedSite"] = bool(assessment.site_score == 1)
     payload_dict["verifiedIschemia"] = bool(assessment.ischemia_score == 1)
     payload_dict["verifiedNeuropathy"] = bool(assessment.neuropathy_score == 1)
+    payload_dict["verifiedBacterial"] = bool(assessment.bacterial_score == 1)
+    payload_dict["verifiedArea"] = bool(assessment.area_score == 1)
     payload_dict["verifiedDepth"] = bool(assessment.depth_score == 1)
     payload_dict["physicianName"] = signing_physician
     await event_bus.broadcast_patient_verified(patient_id, payload_dict)
+    try:
+        from app.services.notification_service import notify_patient_clinical_update_sync
+        await run_in_threadpool(
+            notify_patient_clinical_update_sync,
+            patient_id,
+            f"Doctor Review Ready ({verified_triage_level})",
+            f"{signing_physician} signed off your foot screening (SINBAD {effective_score}/6). Open Heal6 to view care notes and prescriptions.",
+            {"type": "doctor_review", "patientId": patient_id, "reportNumber": linked_report_num or ""},
+        )
+    except Exception:
+        pass
     await run_in_threadpool(
         record_audit_event,
         "doctor", doctor["email"], signing_physician,
         "DOCTOR_REPORT_VERIFIED", "patient", patient_id,
         {
+            "assessmentId": assessment.id,
             "finalScore": effective_score,
             "reviewStatus": payload.reviewStatus,
             "prescriptionCount": len(payload.prescriptions or []),
@@ -499,6 +659,8 @@ async def get_patient_doctor_review(
                 "verifiedSite": bool(assessment.site_score == 1),
                 "verifiedIschemia": bool(assessment.ischemia_score == 1),
                 "verifiedNeuropathy": bool(assessment.neuropathy_score == 1),
+                "verifiedBacterial": bool(assessment.bacterial_score == 1),
+                "verifiedArea": bool(assessment.area_score == 1),
                 "verifiedDepth": bool(assessment.depth_score == 1),
                 "physicianName": assessment.validation.physician_name if assessment.validation else "Dr. Sharma, MD",
                 "doctorNotes": assessment.doctor_verification_notes or (assessment.validation.doctor_notes if assessment.validation else ""),
@@ -522,7 +684,7 @@ async def get_patient_doctor_review(
 
     row = await run_in_threadpool(
         fetchone,
-        "SELECT * FROM doctor_reviews WHERE patient_identifier = ? ORDER BY id DESC LIMIT 1",
+        "SELECT * FROM doctor_reviews WHERE patient_identifier = ? AND review_status != 'SUPERSEDED' ORDER BY id DESC LIMIT 1",
         (patient_id,)
     )
     if row:
@@ -721,6 +883,18 @@ async def create_patient_referral(
         "priority": payload.priority,
         "createdAt": now_iso,
     })
+    try:
+        from app.services.notification_service import notify_patient_clinical_update_sync
+        prio_tag = "URGENT STAT" if payload.priority == "stat" else payload.priority.upper()
+        await run_in_threadpool(
+            notify_patient_clinical_update_sync,
+            patient_id,
+            f"{prio_tag} Specialist Referral Issued",
+            f"{signing_physician} referred you to {dept_label} ({saved['referralCode']}). Please review instructions in Heal6 promptly.",
+            {"type": "vascular_referral", "patientId": patient_id, "referralCode": saved["referralCode"], "priority": payload.priority},
+        )
+    except Exception:
+        pass
     await run_in_threadpool(
         record_audit_event,
         "doctor", doctor["email"], doctor["name"],

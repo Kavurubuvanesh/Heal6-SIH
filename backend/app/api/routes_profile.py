@@ -1,12 +1,21 @@
 from datetime import datetime, timezone
 from typing import Optional, Union, List, Any
 from pydantic import BaseModel, ConfigDict, field_validator
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.concurrency import run_in_threadpool
-from app.db.patient_db import execute, profile_dict
+from sqlalchemy import select
+from app.db.patient_db import execute, profile_dict, get_owned_patient_identifiers
 from app.core.patient_auth import get_current_patient_id
+from app.core.database import AsyncSessionLocal
+from app.db.models.patient import Patient
+from app.services.notification_service import register_push_token_sync, unregister_push_token_sync
 
 router = APIRouter()
+
+
+class PushTokenPayload(BaseModel):
+    expoPushToken: str
+    platform: str = "unknown"
 
 
 class Profile(BaseModel):
@@ -90,4 +99,52 @@ async def save_profile(body: Profile, user_id: int = Depends(get_current_patient
             'UPDATE users SET name = ? WHERE id = ?',
             (body.name.strip(), user_id)
         )
+
+    # Best-effort sync of updated demographics into Doctor Portal clinical charts
+    try:
+        owned_pids = await run_in_threadpool(get_owned_patient_identifiers, user_id)
+        if owned_pids:
+            parsed_age = None
+            try:
+                if str(body.age or '').strip().isdigit():
+                    parsed_age = max(1, min(120, int(str(body.age).strip())))
+            except Exception:
+                parsed_age = None
+            async with AsyncSessionLocal() as session:
+                res = await session.execute(select(Patient).where(Patient.id.in_(owned_pids)))
+                pats = res.scalars().all()
+                for p in pats:
+                    if body.name and body.name.strip():
+                        p.name = body.name.strip()
+                    if parsed_age is not None:
+                        p.age = parsed_age
+                    if body.gender and body.gender.strip():
+                        p.gender = body.gender.strip()
+                    if body.diabetesType and body.diabetesType.strip():
+                        p.diabetes_type = body.diabetesType.strip()
+                if pats:
+                    await session.commit()
+    except Exception:
+        pass
+
     return await run_in_threadpool(profile_dict, user_id)
+
+
+@router.post('/push-token', summary="Register Mobile Device Expo Push Token")
+async def register_push_token(
+    body: PushTokenPayload,
+    user_id: int = Depends(get_current_patient_id),
+):
+    ok = await run_in_threadpool(register_push_token_sync, user_id, body.expoPushToken, body.platform)
+    if not ok:
+        raise HTTPException(status_code=400, detail="Invalid Expo push token format.")
+    return {"success": True, "registered": True}
+
+
+@router.delete('/push-token', summary="Unregister Mobile Device Expo Push Token")
+async def unregister_push_token(
+    token: Optional[str] = None,
+    user_id: int = Depends(get_current_patient_id),
+):
+    removed = await run_in_threadpool(unregister_push_token_sync, user_id, token)
+    return {"success": True, "removed": removed}

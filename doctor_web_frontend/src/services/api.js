@@ -5,13 +5,12 @@ const getApiBaseUrl = () => {
   if (envUrl) {
     return envUrl
   }
+  // Production builds (including Docker Compose Nginx on :5173 or cloud reverse proxies) ALWAYS use same-origin relative /api
+  if (!import.meta.env.DEV) {
+    return ''
+  }
   if (typeof window !== 'undefined' && window.location?.hostname) {
-    const { protocol, hostname, port } = window.location
-    // Hosted behind Nginx/Vercel/Cloud reverse proxy on standard ports (80/443): use same-origin relative /api
-    const isViteDevPort = port === '5173' || port === '5174'
-    if (!isViteDevPort) {
-      return ''
-    }
+    const { protocol, hostname } = window.location
     if (hostname !== 'localhost' && hostname !== '127.0.0.1') {
       return `${protocol}//${hostname}:8000`
     }
@@ -20,6 +19,30 @@ const getApiBaseUrl = () => {
 }
 
 export const API_BASE_URL = getApiBaseUrl()
+
+export function notifyAuthExpired(reason = 'Your clinical session expired. Please sign in again.') {
+  if (typeof window === 'undefined') return
+  setAuthToken(null)
+  window.dispatchEvent(new CustomEvent('heal6:auth-expired', { detail: { reason } }))
+}
+
+export async function extractApiError(response, fallback) {
+  if (response.status === 401) {
+    notifyAuthExpired()
+  }
+  try {
+    const data = await response.json()
+    if (typeof data?.detail === 'string' && data.detail.trim()) return data.detail
+    if (Array.isArray(data?.detail) && data.detail.length > 0) {
+      return data.detail.map((item) => item?.msg || JSON.stringify(item)).join('; ')
+    }
+    if (typeof data?.message === 'string' && data.message.trim()) return data.message
+  } catch {
+    const txt = await response.text().catch(() => '')
+    if (txt && txt.length < 300) return txt
+  }
+  return fallback || `Request failed (HTTP ${response.status})`
+}
 
 export function getAuthHeaders(extra = {}) {
   const headers = { ...extra }
@@ -31,39 +54,62 @@ export function getAuthHeaders(extra = {}) {
 }
 
 /**
- * Check if the Heal6 FastAPI backend is currently online and reachable
+ * Fetch detailed backend health status (database, modelsReady, storage)
  */
-export async function checkBackendStatus() {
+export async function checkBackendHealthDetails() {
   try {
     const controller = new AbortController()
-    const timeoutId = setTimeout(() => controller.abort(), 3000)
+    const timeoutId = setTimeout(() => controller.abort(), 3500)
 
     const response = await fetch(`${API_BASE_URL}/health`, {
       method: 'GET',
       signal: controller.signal
     })
     clearTimeout(timeoutId)
-    if (!response.ok) return false
+    if (!response.ok) return { reachable: false, status: 'OFFLINE', database: 'unavailable', modelsReady: false }
     const data = await response.json()
-    return data.status === 'ONLINE'
-  } catch (err) {
-    return false
+    const dbConnected = data.database === 'connected' || data.status === 'ONLINE'
+    return {
+      reachable: dbConnected,
+      status: data.status || (dbConnected ? 'ONLINE' : 'DEGRADED'),
+      database: data.database || (dbConnected ? 'connected' : 'unavailable'),
+      modelsReady: Boolean(data.modelsReady ?? data.status === 'ONLINE'),
+      storageBackend: data.storageBackend || 'local'
+    }
+  } catch {
+    return { reachable: false, status: 'OFFLINE', database: 'unavailable', modelsReady: false }
   }
+}
+
+/**
+ * Check if the Heal6 FastAPI backend database is reachable (even if ML models are still warming)
+ */
+export async function checkBackendStatus() {
+  const details = await checkBackendHealthDetails()
+  return details.reachable
 }
 
 /**
  * Fetch the active patient triage queue directly from the backend
  */
-export async function fetchPatientQueue() {
+export async function fetchPatientQueue(params = {}) {
   try {
-    const headers = {}
-    const token = getAuthToken()
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`
-    }
-    const response = await fetch(`${API_BASE_URL}/api/v1/patients/queue`, { headers })
+    const qs = new URLSearchParams()
+    if (params.includeArchived) qs.set('include_archived', 'true')
+    if (params.archivedOnly) qs.set('archived_only', 'true')
+    if (params.search) qs.set('search', params.search)
+    if (params.risk) qs.set('risk', params.risk)
+    if (params.verified !== undefined && params.verified !== null) qs.set('verified', String(params.verified))
+    if (params.reverifyOnly) qs.set('reverify_only', 'true')
+    if (params.limit) qs.set('limit', String(params.limit))
+    if (params.offset) qs.set('offset', String(params.offset))
+    const queryStr = qs.toString()
+    const url = `${API_BASE_URL}/api/v1/patients/queue${queryStr ? `?${queryStr}` : ''}`
+
+    const response = await fetch(url, { headers: getAuthHeaders() })
     if (!response.ok) {
-      throw new Error(`Server returned ${response.status}`)
+      const msg = await extractApiError(response, `Server returned ${response.status}`)
+      throw new Error(msg)
     }
     const data = await response.json()
     return {
@@ -72,7 +118,7 @@ export async function fetchPatientQueue() {
       isLiveBackend: true
     }
   } catch (error) {
-    console.warn('[Heal6 API] Could not fetch live patient queue, falling back to local dataset:', error)
+    console.warn('[Heal6 API] Could not fetch live patient queue:', error)
     return {
       success: false,
       error: error.message,
@@ -88,7 +134,10 @@ export async function fetchDoctorAppointments(date = null) {
   try {
     const url = date ? `${API_BASE_URL}/api/v1/appointments/doctor?date=${encodeURIComponent(date)}` : `${API_BASE_URL}/api/v1/appointments/doctor`
     const response = await fetch(url, { headers: getAuthHeaders() })
-    if (!response.ok) return { success: false, data: [] }
+    if (!response.ok) {
+      if (response.status === 401) notifyAuthExpired()
+      return { success: false, data: [] }
+    }
     const data = await response.json()
     return { success: true, data: Array.isArray(data) ? data : [] }
   } catch (err) {
@@ -158,7 +207,7 @@ export async function loginDoctor({ email, password, department }) {
 /**
  * Invite-Code Gated Clinician Account Registration
  */
-export async function registerDoctor({ name, email, password, department, license, inviteCode }) {
+export async function registerDoctor({ name, email, password, department, license, facility, inviteCode }) {
   try {
     const response = await fetch(`${API_BASE_URL}/api/v1/auth/doctor-register`, {
       method: 'POST',
@@ -169,15 +218,21 @@ export async function registerDoctor({ name, email, password, department, licens
         password,
         department,
         license,
+        facility: facility || 'Heal6 Podiatric & Limb Preservation Center',
         invite_code: inviteCode
       })
     })
 
     if (!response.ok) {
       const errData = await response.json().catch(() => ({}))
+      const detail = typeof errData?.detail === 'string'
+        ? errData.detail
+        : Array.isArray(errData?.detail)
+        ? errData.detail.map((d) => d?.msg || '').filter(Boolean).join('; ')
+        : ''
       return {
         success: false,
-        error: errData.detail || `Registration failed (HTTP ${response.status})`
+        error: detail || `Registration failed (HTTP ${response.status})`
       }
     }
 
@@ -251,7 +306,10 @@ export async function analyzeWoundWithBackend({
   patientAge = '58',
   patientGender = 'Male',
   diabetesType = 'Type 2 DM (14 yrs)',
+  hba1c = '',
   patientId = null,
+  patientEmail = '',
+  patientPhone = '',
   locationLabel = null
 }) {
   try {
@@ -273,24 +331,21 @@ export async function analyzeWoundWithBackend({
     formData.append('patient_age', String(patientAge))
     formData.append('patient_gender', String(patientGender))
     formData.append('diabetes_type', String(diabetesType))
+    if (hba1c) formData.append('hba1c', String(hba1c))
     if (patientId) formData.append('patient_id', String(patientId))
+    if (patientEmail) formData.append('patient_email', String(patientEmail))
+    if (patientPhone) formData.append('patient_phone', String(patientPhone))
     if (locationLabel) formData.append('location_label', String(locationLabel))
-
-    const headers = {}
-    const token = getAuthToken()
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`
-    }
 
     const response = await fetch(`${API_BASE_URL}/api/v1/sinbad/analyze-wound`, {
       method: 'POST',
-      headers,
+      headers: getAuthHeaders(),
       body: formData,
     })
 
     if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}))
-      throw new Error(errorData.detail || `Backend returned status ${response.status}`)
+      const msg = await extractApiError(response, `Backend returned status ${response.status}`)
+      throw new Error(msg)
     }
 
     const data = await response.json()
@@ -300,7 +355,7 @@ export async function analyzeWoundWithBackend({
       isLiveBackend: true,
     }
   } catch (error) {
-    console.warn('[Heal6 API] Backend call failed, using local telemetry calculation:', error)
+    console.warn('[Heal6 API] Backend call failed:', error)
     return {
       success: false,
       error: error.message,
@@ -313,21 +368,15 @@ export async function analyzeWoundWithBackend({
  * Physician Validation / Verification of a Patient Case
  */
 export async function verifyPatientReport(patientId, payload) {
-  const headers = { 'Content-Type': 'application/json' }
-  const token = getAuthToken()
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`
-  }
-
   const response = await fetch(`${API_BASE_URL}/api/v1/patients/${encodeURIComponent(patientId)}/verify`, {
     method: 'POST',
-    headers,
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload)
   })
 
   if (!response.ok) {
-    const errBody = await response.text().catch(() => '')
-    throw new Error(errBody || `Sign-off failed (HTTP ${response.status})`)
+    const msg = await extractApiError(response, `Sign-off failed (HTTP ${response.status})`)
+    throw new Error(msg)
   }
   return await response.json()
 }
@@ -336,21 +385,15 @@ export async function verifyPatientReport(patientId, payload) {
  * Re-verify request from patient
  */
 export async function reverifyPatientReport(patientId, patientNotes = '') {
-  const headers = { 'Content-Type': 'application/json' }
-  const token = getAuthToken()
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`
-  }
-
   const response = await fetch(`${API_BASE_URL}/api/v1/patients/${encodeURIComponent(patientId)}/reverify`, {
     method: 'POST',
-    headers,
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ patientNotes })
   })
 
   if (!response.ok) {
-    const errBody = await response.text().catch(() => '')
-    throw new Error(errBody || `Re-verification request failed (HTTP ${response.status})`)
+    const msg = await extractApiError(response, `Re-verification request failed (HTTP ${response.status})`)
+    throw new Error(msg)
   }
   return await response.json()
 }
@@ -837,10 +880,143 @@ export async function updateDoctorAppointment(appointmentId, payload) {
     }
   )
   if (!response.ok) {
-    const errText = await response.text().catch(() => '')
-    throw new Error(errText || `Appointment update failed (HTTP ${response.status})`)
+    const msg = await extractApiError(response, `Appointment update failed (HTTP ${response.status})`)
+    throw new Error(msg)
   }
   return await response.json()
 }
+
+/**
+ * Create a clinician-booked confirmed follow-up appointment (automatically links to mobile user if MRN matches)
+ */
+export async function createDoctorAppointment({
+  patientIdentifier = '',
+  patientName = '',
+  reason = 'Diabetic Foot Follow-Up',
+  preferredDate,
+  preferredTime = '10:00 AM',
+  notes = ''
+}) {
+  const response = await fetch(`${API_BASE_URL}/api/v1/appointments`, {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({
+      patient_identifier: patientIdentifier,
+      patient_name: patientName,
+      reason,
+      preferred_date: preferredDate,
+      preferred_time: preferredTime,
+      notes
+    })
+  })
+  if (!response.ok) {
+    const msg = await extractApiError(response, `Could not book follow-up (HTTP ${response.status})`)
+    throw new Error(msg)
+  }
+  return await response.json()
+}
+
+/**
+ * Archive or restore a patient case from the active triage queue
+ */
+export async function archivePatient(patientId) {
+  const response = await fetch(
+    `${API_BASE_URL}/api/v1/patients/${encodeURIComponent(patientId)}/archive`,
+    { method: 'POST', headers: getAuthHeaders() }
+  )
+  if (!response.ok) {
+    const msg = await extractApiError(response, `Could not archive patient (HTTP ${response.status})`)
+    throw new Error(msg)
+  }
+  return await response.json()
+}
+
+export async function unarchivePatient(patientId) {
+  const response = await fetch(
+    `${API_BASE_URL}/api/v1/patients/${encodeURIComponent(patientId)}/unarchive`,
+    { method: 'POST', headers: getAuthHeaders() }
+  )
+  if (!response.ok) {
+    const msg = await extractApiError(response, `Could not restore patient (HTTP ${response.status})`)
+    throw new Error(msg)
+  }
+  return await response.json()
+}
+
+/**
+ * Search registered mobile app patients (by name, email, or phone) to link clinic intake scans
+ */
+export async function lookupMobilePatients(query) {
+  const q = String(query || '').trim()
+  if (q.length < 2) return { success: true, patients: [] }
+  try {
+    const response = await fetch(
+      `${API_BASE_URL}/api/v1/patients/lookup-mobile?query=${encodeURIComponent(q)}`,
+      { headers: getAuthHeaders() }
+    )
+    if (!response.ok) {
+      if (response.status === 401) notifyAuthExpired()
+      return { success: false, patients: [] }
+    }
+    const data = await response.json()
+    return { success: true, patients: Array.isArray(data?.patients) ? data.patients : [] }
+  } catch {
+    return { success: false, patients: [] }
+  }
+}
+
+/**
+ * Fetch fresh signed PDF download URL for an official backend-generated ReportLab clinical PDF
+ */
+export async function fetchOfficialPdfLink(reportNumber) {
+  if (!reportNumber) throw new Error('No report number linked to this assessment.')
+  const response = await fetch(
+    `${API_BASE_URL}/api/v1/reports/${encodeURIComponent(reportNumber)}/pdf-link`,
+    { headers: getAuthHeaders() }
+  )
+  if (!response.ok) {
+    const msg = await extractApiError(response, `Official PDF not available (HTTP ${response.status})`)
+    throw new Error(msg)
+  }
+  const data = await response.json()
+  return data?.url || data?.pdfUrl || ''
+}
+
+/**
+ * Fetch full-resolution signed scan image URL for clinical zoom lightbox
+ */
+export async function fetchFullReportImageLink(reportNumber) {
+  if (!reportNumber) return ''
+  try {
+    const response = await fetch(
+      `${API_BASE_URL}/api/v1/reports/${encodeURIComponent(reportNumber)}/image-link`,
+      { headers: getAuthHeaders() }
+    )
+    if (!response.ok) return ''
+    const data = await response.json()
+    return data?.url || data?.imageUrl || ''
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * Fetch full-resolution patient re-verification photo blob URL with doctor Bearer auth
+ */
+export async function fetchReverifyPhotoBlobUrl(patientId, filename) {
+  if (!patientId || !filename) return ''
+  try {
+    const response = await fetch(
+      `${API_BASE_URL}/api/v1/patients/${encodeURIComponent(patientId)}/reverify-photos/${encodeURIComponent(filename)}`,
+      { headers: getAuthHeaders() }
+    )
+    if (!response.ok) return ''
+    const blob = await response.blob()
+    return URL.createObjectURL(blob)
+  } catch {
+    return ''
+  }
+}
+
 
 

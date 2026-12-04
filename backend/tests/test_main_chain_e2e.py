@@ -59,17 +59,30 @@ def _sample_foot_jpeg_bytes(w: int = 800, h: int = 600) -> bytes:
 
 
 def test_postgres_url_and_sql_translation():
-    """6.1: Verify Supabase/PgBouncer URL normalization and Postgres SQL translation."""
+    """6.1 / Wave 1.1: Verify Supabase/PgBouncer URL normalization, prod secret guard, and Postgres SQL translation."""
     s = Settings(
-        DATABASE_URL="postgresql://postgres.abc:secret@aws-0-ap-south-1.pooler.supabase.com:6543/postgres?sslmode=require&channel_binding=require"
+        DATABASE_URL="postgresql://postgres.abc:secret@aws-0-ap-south-1.pooler.supabase.com:6543/postgres?sslmode=require&pgbouncer=true&channel_binding=require",
+        DIRECT_DATABASE_URL="postgresql://postgres.abc:p%40ss@db.abc.supabase.co:5432/postgres?sslmode=require",
     )
     assert s.is_postgres is True
     assert s.postgres_ssl_required is True
     assert "sslmode" not in s.async_database_url
+    assert "pgbouncer" not in s.async_database_url
     assert "channel_binding" not in s.async_database_url
     assert s.async_database_url.startswith("postgresql+asyncpg://")
     assert s.sync_database_url.startswith("postgresql+psycopg2://")
+    assert "pgbouncer" not in s.sync_database_url
     assert "sslmode=require" in s.sync_database_url
+    assert "db.abc.supabase.co:5432" in s.alembic_database_url
+    assert s.alembic_database_url.startswith("postgresql+psycopg2://")
+
+    # Wave 1.1: Production must reject weak/default JWT secrets
+    prod_failed = False
+    try:
+        Settings(ENVIRONMENT="production", JWT_SECRET_KEY="")
+    except ValueError:
+        prod_failed = True
+    assert prod_failed is True, "Production mode must reject empty/default JWT secret"
 
     pg_sql, bind = _translate_sql_for_postgres(
         'INSERT OR IGNORE INTO profiles(user_id, name, updated_at) VALUES(?, ?, ?)',
@@ -90,7 +103,10 @@ def test_postgres_url_and_sql_translation():
 
 
 def test_object_storage_and_thumbnail_compaction():
-    """6.2: Verify portable storage keys, path-traversal blocking, and DB thumbnail sizing."""
+    """6.2 / Wave 1.2: Verify portable storage keys, fail-closed prod storage, path-traversal blocking, and thumbnail sizing."""
+    from app.services.object_storage import ClinicalObjectStorage
+    from app.core import config as cfg_mod
+
     assert normalize_storage_key(r"C:\Users\KIIT\Heal6_dfu_project\backend\storage\uploads\PAT-1\H6-1.jpg") == "uploads/PAT-1/H6-1.jpg"
     assert normalize_storage_key("reports/H6-2026-TEST.pdf") == "reports/H6-2026-TEST.pdf"
     assert normalize_storage_key("../../etc/passwd") is None
@@ -109,9 +125,22 @@ def test_object_storage_and_thumbnail_compaction():
     assert object_storage.delete_object(key) is True
     assert object_storage.get_bytes(key) is None
 
+    # Wave 1.2: Production object storage with missing remote credentials MUST fail closed
+    test_storage = ClinicalObjectStorage()
+    with (
+        patch.object(cfg_mod.settings, "ENVIRONMENT", "production"),
+        patch.object(cfg_mod.settings, "STORAGE_BACKEND", "supabase"),
+        patch.object(cfg_mod.settings, "SUPABASE_URL", ""),
+        patch.object(cfg_mod.settings, "SUPABASE_SERVICE_ROLE_KEY", ""),
+    ):
+        assert test_storage.backend == "misconfigured"
+        info = test_storage.health_info()
+        assert info["writable"] is False
+        assert info["backend"] == "misconfigured"
+
 
 def test_alembic_upgrade_head_on_fresh_db():
-    """6.1/6.5: Verify `alembic upgrade head` creates all 13 unified tables cleanly."""
+    """6.1/6.5: Verify `alembic upgrade head` creates all 14 unified tables cleanly."""
     fresh_dir = tempfile.mkdtemp(prefix="heal6_alembic_")
     fresh_db = os.path.join(fresh_dir, "fresh.db").replace("\\", "/")
     try:
@@ -135,6 +164,7 @@ def test_alembic_upgrade_head_on_fresh_db():
             "patients", "wound_assessments", "physician_validations", "reverification_requests",
             "users", "profiles", "mobile_reports", "appointments", "pdf_tokens",
             "doctor_reviews", "clinical_audit_log", "password_reset_codes", "vascular_referrals",
+            "device_push_tokens",
         }
         missing = expected - tables
         assert not missing, f"Missing Alembic tables: {missing}"
@@ -251,10 +281,12 @@ def test_full_clinical_chain_e2e():
             "/api/v1/patients/PT-E2E-01/verify",
             headers=doc_headers,
             json={
-                "finalScore": 5,
+                "finalScore": 6,
                 "verifiedSite": True,
                 "verifiedIschemia": True,
                 "verifiedNeuropathy": True,
+                "verifiedBacterial": True,
+                "verifiedArea": True,
                 "verifiedDepth": True,
                 "doctorNotes": "Confirmed deep hindfoot ulcer. Offload immediately.",
                 "reviewStatus": "Urgent In-Person Escalation",
@@ -271,10 +303,26 @@ def test_full_clinical_chain_e2e():
         assert rev.status_code == 200
         rev_data = rev.json()
         assert rev_data["hasReview"] is True
-        assert rev_data["finalScore"] == 5
-        assert rev_data.get("sinbadBreakdown", {}).get("totalScore") == 5
+        assert rev_data["finalScore"] == 6
+        assert rev_data.get("sinbadBreakdown", {}).get("totalScore") == 6
+        assert rev_data.get("sinbadBreakdown", {}).get("infectionScore") == 1
+        assert rev_data.get("sinbadBreakdown", {}).get("areaScore") == 1
         assert rev_data.get("triageCategory") == "URGENT_ATTENTION"
         assert "Silver Alginate Dressing q48h" in rev_data["prescriptions"]
+
+        # Wave 2.2: Lookup registered mobile patient & Expo push token lifecycle
+        mob_lookup = client.get("/api/v1/patients/lookup-mobile?query=e2e_patient", headers=doc_headers)
+        assert mob_lookup.status_code == 200, mob_lookup.text
+        assert mob_lookup.json()["count"] >= 1
+
+        pt_reg = client.post(
+            "/api/v1/profile/push-token",
+            headers=pat_headers,
+            json={"expoPushToken": "ExponentPushToken[e2e-test-token-1234]", "platform": "android"},
+        )
+        assert pt_reg.status_code == 200 and pt_reg.json()["registered"] is True
+        pt_del = client.delete("/api/v1/profile/push-token", headers=pat_headers)
+        assert pt_del.status_code == 200 and pt_del.json()["removed"] >= 1
 
         # 6b. Group A.1 Cross-Patient Record Isolation checks:
         # (a) Anonymous walk-in trying to submit with existing victim's patient_identifier MUST NOT hijack PT-E2E-01
@@ -376,6 +424,34 @@ def test_full_clinical_chain_e2e():
         )
         assert doc_confirm.status_code == 200 and doc_confirm.json()["status"] == "CONFIRMED"
 
+        # Wave 2.3: Doctor-booked follow-up appointment auto-links to mobile patient's appointment feed
+        doc_booked = client.post(
+            "/api/v1/appointments",
+            headers=doc_headers,
+            json={
+                "patient_identifier": "PT-E2E-01",
+                "patient_name": "E2E Patient",
+                "reason": "Doctor Follow-Up Debridement",
+                "preferred_date": "2026-12-10",
+                "preferred_time": "10:30 AM",
+                "notes": "Scheduled from Doctor Portal",
+            },
+        )
+        assert doc_booked.status_code == 200, doc_booked.text
+        pat_appts = client.get("/api/v1/appointments", headers=pat_headers)
+        assert pat_appts.status_code == 200, pat_appts.text
+        assert any(a["reason"] == "Doctor Follow-Up Debridement" for a in pat_appts.json())
+
+        # Wave 2.4: Queue archive / restore workflow
+        arch = client.post("/api/v1/patients/PT-E2E-01/archive", headers=doc_headers)
+        assert arch.status_code == 200 and arch.json()["isArchived"] is True
+        q_active_only = client.get("/api/v1/patients/queue", headers=doc_headers).json()
+        assert not any(p["id"] == "PT-E2E-01" for p in q_active_only)
+        q_archived = client.get("/api/v1/patients/queue?archived_only=true", headers=doc_headers).json()
+        assert any(p["id"] == "PT-E2E-01" for p in q_archived)
+        unarch = client.post("/api/v1/patients/PT-E2E-01/unarchive", headers=doc_headers)
+        assert unarch.status_code == 200 and unarch.json()["isArchived"] is False
+
         # 8b. Group B.1: Second scan creates longitudinal history (count == 2) & scanCount == 2 in queue
         scr2 = client.post(
             "/api/v1/screenings",
@@ -419,8 +495,33 @@ def test_full_clinical_chain_e2e():
         assert web_scr.status_code == 200, web_scr.text
         web_pid = web_scr.json()["patient_id"]
         web_rep_num = web_scr.json()["reportNumber"]
+        web_lookup_code = web_scr.json().get("lookupCode")
         assert web_pid.startswith("PAT-") and web_pid != "PAT-WALKIN-E2E"
+        assert web_lookup_code and "-" in web_lookup_code
         web_token = web_scr.json()["sessionToken"]
+
+        # Wave 2.1: Walk-in report recovery via Report Number + Access Code re-issues sessionToken & image-link
+        bad_lookup = client.post(
+            "/api/v1/screenings/lookup",
+            json={"reportNumber": web_rep_num, "accessCode": "ZZZ-999"},
+        )
+        assert bad_lookup.status_code == 403, f"Wrong access code must be rejected with 403, got {bad_lookup.status_code}"
+
+        good_lookup = client.post(
+            "/api/v1/screenings/lookup",
+            json={"reportNumber": web_rep_num, "accessCode": web_lookup_code},
+        )
+        assert good_lookup.status_code == 200, good_lookup.text
+        recovered_token = good_lookup.json()["sessionToken"]
+        assert good_lookup.json()["patient_id"] == web_pid
+
+        web_img_link = client.get(
+            f"/api/v1/reports/{web_rep_num}/image-link",
+            headers={"Authorization": f"Bearer {recovered_token}"},
+        )
+        assert web_img_link.status_code == 200, web_img_link.text
+        fresh_img_resp = client.get(web_img_link.json()["url"].replace("http://testserver", ""))
+        assert fresh_img_resp.status_code == 200 and fresh_img_resp.headers["content-type"].startswith("image/jpeg")
 
         # Group B.4: web_patient scoped token can refresh PDF links after 2h expiry
         web_pdf_link = client.get(
@@ -480,6 +581,16 @@ def test_full_clinical_chain_e2e():
         photo_fetch = client.get(f"/api/v1/patients/PT-E2E-01/reverify-photos/{saved_fname}", headers=doc_headers)
         assert photo_fetch.status_code == 200 and photo_fetch.headers["content-type"].startswith("image/jpeg")
 
+        # Wave 2.6: Re-verification preserves doctor_reviews history as SUPERSEDED instead of deleting rows
+        from app.db.patient_db import fetchall as pdb_fetchall
+        superseded_rows = pdb_fetchall(
+            "SELECT review_status FROM doctor_reviews WHERE LOWER(patient_identifier) = LOWER(?)",
+            ("PT-E2E-01",),
+        )
+        assert len(superseded_rows) >= 1 and all(r["review_status"] == "SUPERSEDED" for r in superseded_rows)
+        rev_after_req = client.get(f"/api/v1/screenings/latest-review?report_number={rep_num_2}", headers=pat_headers)
+        assert rev_after_req.status_code == 200 and rev_after_req.json().get("reverificationRequested") is True
+
         # 10b. Group C.5: Doctor stream ticket minting (replaces putting 24h JWT in WS/SSE query string)
         ticket_resp = client.post("/api/v1/stream/ticket", headers=doc_headers)
         assert ticket_resp.status_code == 200, ticket_resp.text
@@ -507,6 +618,10 @@ def test_full_clinical_chain_e2e():
 
         revoked_check = client.get("/api/v1/reports", headers=pat_headers)
         assert revoked_check.status_code == 401, f"Deleted user JWT must return 401, got {revoked_check.status_code}"
+
+        # Wave 1/2 Security: authorize_doctor_or_patient_access must also return 401 for deleted user JWT
+        revoked_review = client.get("/api/v1/patients/PT-E2E-01/doctor-review", headers=pat_headers)
+        assert revoked_review.status_code == 401, f"Deleted user JWT on doctor-review must return 401, got {revoked_review.status_code}"
 
         q_post_delete = client.get("/api/v1/patients/queue", headers=doc_headers).json()
         assert not any(p["id"] == "PT-E2E-01" for p in q_post_delete), "Deleted patient must be purged from clinical queue"

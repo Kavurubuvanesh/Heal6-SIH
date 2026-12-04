@@ -13,7 +13,11 @@
       "backgroundColor": "#F5FBFD"
     },
     "assetBundlePatterns": [
-      "**/*"
+      "assets/**/*.png",
+      "assets/**/*.jpg",
+      "assets/**/*.jpeg",
+      "assets/**/*.ttf",
+      "assets/**/*.otf"
     ],
     "ios": {
       "supportsTablet": true,
@@ -22,6 +26,7 @@
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false,
         "NSCameraUsageDescription": "Heal6 needs camera access to capture foot screening photographs.",
+        "NSPhotoLibraryUsageDescription": "Heal6 uses your photo library only when you choose an existing foot photograph for screening or physician re-verification.",
         "NSLocationWhenInUseUsageDescription": "Heal6 uses location only when available to associate a screening with its capture context."
       }
     },
@@ -36,7 +41,8 @@
       "permissions": [
         "CAMERA",
         "ACCESS_FINE_LOCATION",
-        "ACCESS_COARSE_LOCATION"
+        "ACCESS_COARSE_LOCATION",
+        "POST_NOTIFICATIONS"
       ]
     },
     "web": {

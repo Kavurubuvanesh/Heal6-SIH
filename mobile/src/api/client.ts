@@ -82,6 +82,35 @@ const getDefaultBaseUrl = (): string => {
 
 export const API_BASE_URL = getDefaultBaseUrl();
 
+/**
+ * Rewrites signed backend media/PDF URLs to the active API_BASE_URL origin when
+ * running behind reverse proxies, tunnels, or localhost/LAN dev hosts.
+ */
+export const rewriteMediaUrlToApiOrigin = (rawUrl?: string | null): string => {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.startsWith('data:') || trimmed.startsWith('file://')) return trimmed;
+  if (trimmed.startsWith('/api/')) {
+    return `${API_BASE_URL}${trimmed}`;
+  }
+  if (/^https?:\/\/(127\.0\.0\.1|localhost|0\.0\.0\.0)(:\d+)?/i.test(trimmed)) {
+    return trimmed.replace(/^https?:\/\/(127\.0\.0\.1|localhost|0\.0\.0\.0)(:\d+)?/i, API_BASE_URL);
+  }
+  // Enforce HTTPS on media links when app is pointed at an HTTPS cloud API
+  if (API_BASE_URL.startsWith('https://') && trimmed.startsWith('http://')) {
+    try {
+      const target = new URL(trimmed);
+      const apiOrigin = new URL(API_BASE_URL);
+      if (target.hostname === apiOrigin.hostname) {
+        return `https://${target.host}${target.pathname}${target.search}`;
+      }
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  return trimmed;
+};
+
 // Global 401 Session Expiry Callback (wired in App.tsx to reset navigation cleanly to Sign In)
 type UnauthorizedListener = () => void;
 let unauthorizedListener: UnauthorizedListener | null = null;
@@ -117,12 +146,25 @@ apiClient.interceptors.request.use(async (config) => {
 apiClient.interceptors.response.use(
   (response) => response,
   async (error) => {
+    const config = error?.config as any;
     const status = error?.response?.status;
-    const reqUrl = String(error?.config?.url || '');
+    const reqUrl = String(config?.url || '');
+    const method = String(config?.method || 'get').toLowerCase();
     const isPublicAuthCall = AUTH_PUBLIC_PATHS.some((p) => reqUrl.includes(p));
 
+    // Automatic idempotent retry with jittered backoff for transient 4G/5G GET errors & gateway blips
+    const isTransientStatus = !status || status === 408 || status === 502 || status === 503 || status === 504;
+    if (method === 'get' && isTransientStatus && config && !reqUrl.includes('/health')) {
+      const retryCount = Number(config._retryCount || 0);
+      if (retryCount < 2) {
+        config._retryCount = retryCount + 1;
+        await new Promise((r) => setTimeout(r, 600 * (retryCount + 1)));
+        return apiClient(config);
+      }
+    }
+
     if (status === 401 && !isPublicAuthCall) {
-      const hadToken = Boolean(error?.config?.headers?.Authorization);
+      const hadToken = Boolean(config?.headers?.Authorization);
       if (hadToken && !handlingUnauthorized) {
         handlingUnauthorized = true;
         try {
@@ -144,7 +186,7 @@ apiClient.interceptors.response.use(
 export const checkBackendHealth = async (): Promise<boolean> => {
   try {
     const res = await apiClient.get('/api/v1/health', { timeout: 5000 });
-    return res.data?.status === 'ONLINE';
+    return res.data?.status === 'ONLINE' || res.data?.database === 'connected';
   } catch {
     return false;
   }

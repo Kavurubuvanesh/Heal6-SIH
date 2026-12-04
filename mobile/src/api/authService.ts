@@ -68,6 +68,8 @@ export const AuthService = {
   async requestPasswordReset(email: string): Promise<{
     success: boolean;
     message: string;
+    emailDelivered?: boolean;
+    emailConfigured?: boolean;
     deliveryMode?: string;
     devResetCode?: string;
   }> {
@@ -90,13 +92,32 @@ export const AuthService = {
     return data;
   },
 
-  async getProfile(): Promise<UserProfile | null> {
+  async registerPushToken(expoPushToken: string, platform: string): Promise<boolean> {
+    try {
+      await apiClient.post('/api/v1/profile/push-token', { expoPushToken, platform });
+      return true;
+    } catch {
+      return false;
+    }
+  },
+
+  async getProfileResult(): Promise<{ ok: boolean; profile: UserProfile | null; transientError?: boolean }> {
     try {
       const { data } = await apiClient.get<UserProfile>('/api/v1/profile/me');
-      return normalizeProfile(data);
-    } catch {
-      return null;
+      return { ok: true, profile: normalizeProfile(data) };
+    } catch (err: any) {
+      const status = err?.response?.status;
+      return {
+        ok: false,
+        profile: null,
+        transientError: !status || status >= 500 || status === 408 || status === 429,
+      };
     }
+  },
+
+  async getProfile(): Promise<UserProfile | null> {
+    const res = await this.getProfileResult();
+    return res.profile;
   },
 
   async saveProfile(profile: UserProfile): Promise<UserProfile> {

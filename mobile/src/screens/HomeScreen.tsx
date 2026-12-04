@@ -31,6 +31,7 @@ import { AppStorage, SavedAppointment } from '../services/appStorage';
 import { PatientRecord } from '../types/assessment.types';
 import { TutorialOverlay } from '../components/common/TutorialOverlay';
 import { ScreeningService, PatientReferral } from '../api/screeningService';
+import { apiClient } from '../api/client';
 
 const SCREEN_W = Dimensions.get('window').width;
 
@@ -108,65 +109,95 @@ export const HomeScreen = ({ navigation }: Props) => {
       try {
         const syncRes = await OfflineSyncQueue.syncAllPending(userIdentifier);
         setPendingSync(syncRes.remaining);
+        if (syncRes.droppedInvalidScans > 0) {
+          Alert.alert(
+            'Queued Scan Needs Retake',
+            `${syncRes.droppedInvalidScans} offline scan(s) did not pass photo clarity checks when syncing. Please capture a clear foot photo.`
+          );
+        }
       } catch {
         // Still offline; retain queue safely
       }
     }
 
-    try {
-      const [remoteReports, rev, remoteReferrals] = await Promise.all([
-        ScreeningService.listReports(),
-        ScreeningService.getLatestDoctorReview(),
-        ScreeningService.getMyReferrals(),
-      ]);
-      // Only update doctorReview when remote fetch succeeds — never wipe it on transient poll errors
-      setDoctorReview(rev);
-      if (Array.isArray(remoteReferrals)) {
-        setReferrals(remoteReferrals);
-        const newestRef = remoteReferrals[0];
-        if (newestRef && newestRef.referralCode !== lastSeenReferralRef.current) {
-          const isLiveUpdate = hasInitializedReferralsRef.current;
-          lastSeenReferralRef.current = newestRef.referralCode;
-          setAlertsRead(false);
-          if (isLiveUpdate) {
-            try { Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning); } catch {}
-            Alert.alert(
-              'Specialist Vascular Directive',
-              `${newestRef.physicianName} dispatched an ${String(newestRef.priority || 'expedited').toUpperCase()} referral (${newestRef.referralCode}) to ${newestRef.departmentLabel}.\n\nTap OK to view details on your Home screen.`
-            );
-          }
+    const [reportsRes, reviewRes, referralsRes, apptsRes] = await Promise.allSettled([
+      ScreeningService.listReports(),
+      ScreeningService.getLatestDoctorReview(),
+      ScreeningService.getMyReferralsResult(),
+      apiClient.get('/api/v1/appointments'),
+    ]);
+
+    // Only update doctorReview when remote fetch succeeded — NEVER wipe prescriptions on transient 4G error
+    if (reviewRes.status === 'fulfilled' && reviewRes.value?.ok !== false) {
+      setDoctorReview(reviewRes.value);
+    }
+
+    // Only update referrals when remote fetch succeeded — NEVER wipe vascular alerts on transient 4G error
+    if (referralsRes.status === 'fulfilled' && referralsRes.value.ok) {
+      const remoteReferrals = referralsRes.value.referrals;
+      setReferrals(remoteReferrals);
+      const newestRef = remoteReferrals[0];
+      if (newestRef && newestRef.referralCode !== lastSeenReferralRef.current) {
+        const isLiveUpdate = hasInitializedReferralsRef.current;
+        lastSeenReferralRef.current = newestRef.referralCode;
+        setAlertsRead(false);
+        if (isLiveUpdate) {
+          try { Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning); } catch {}
+          Alert.alert(
+            'Specialist Vascular Directive',
+            `${newestRef.physicianName} dispatched an ${String(newestRef.priority || 'expedited').toUpperCase()} referral (${newestRef.referralCode}) to ${newestRef.departmentLabel}.\n\nTap OK to view details on your Home screen.`
+          );
         }
-        hasInitializedReferralsRef.current = true;
       }
-      if (Array.isArray(remoteReports)) {
-        if (remoteReports.length > 0) {
-          const mapped: PatientRecord[] = remoteReports.map((r: any) => ({
-            id: r.assessmentId,
-            reportNumber: r.reportNumber,
-            patientIdentifier: r.patientIdentifier || r.patient_id || userIdentifier || '',
-            timestamp: r.generatedAt,
-            imageUri: r.imageUri || r.originalImage || '',
-            clinicalData: r.clinicalData || {},
-            screeningResult: r,
-            triageStatus: r.triageCategory,
-            location: { latitude: r.latitude, longitude: r.longitude },
-            syncStatus: 'synced',
-          }));
-          setRecords(mapped);
-          for (const rec of mapped) {
-            await OfflineStorage.saveAssessment(rec, userIdentifier);
-          }
-        } else {
-          setRecords([]);
-        }
+      hasInitializedReferralsRef.current = true;
+    }
+
+    if (reportsRes.status === 'fulfilled' && Array.isArray(reportsRes.value)) {
+      const remoteReports = reportsRes.value;
+      if (remoteReports.length > 0) {
+        const mapped: PatientRecord[] = remoteReports.map((r: any) => ({
+          id: r.assessmentId,
+          reportNumber: r.reportNumber,
+          patientIdentifier: r.patientIdentifier || r.patient_id || userIdentifier || '',
+          timestamp: r.generatedAt,
+          imageUri: r.imageUri || r.originalImage || '',
+          clinicalData: r.clinicalData || {},
+          screeningResult: r,
+          triageStatus: r.triageCategory,
+          location: { latitude: r.latitude, longitude: r.longitude },
+          syncStatus: 'synced',
+        }));
+        setRecords(mapped);
+        await Promise.all(mapped.map((rec) => OfflineStorage.saveAssessment(rec, userIdentifier)));
       } else {
-        setRecords(local);
+        setRecords([]);
       }
-    } catch {
+    } else {
       setRecords(local);
     }
-    const appt = await AppStorage.getLastAppointment();
-    setLastAppointment(appt);
+
+    // Sync live server appointments (including doctor-scheduled follow-ups) onto Home
+    let syncedAppt: SavedAppointment | null = null;
+    if (apptsRes.status === 'fulfilled' && Array.isArray(apptsRes.value?.data)) {
+      const activeAppt = apptsRes.value.data.find(
+        (a: any) => String(a?.status || '').toUpperCase() !== 'CANCELLED'
+      );
+      if (activeAppt) {
+        syncedAppt = {
+          reason: activeAppt.reason || 'Clinic Consultation',
+          date: activeAppt.preferredDate || '',
+          notes: activeAppt.notes || '',
+          timestamp: activeAppt.createdAt || new Date().toISOString(),
+        };
+        await AppStorage.setLastAppointment(syncedAppt).catch(() => {});
+      }
+    }
+    if (syncedAppt) {
+      setLastAppointment(syncedAppt);
+    } else {
+      const appt = await AppStorage.getLastAppointment();
+      setLastAppointment(appt);
+    }
   }, [profile?.email]);
 
   const handleManualSyncPending = async () => {

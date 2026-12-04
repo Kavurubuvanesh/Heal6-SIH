@@ -15,6 +15,7 @@ import {
   Clock
 } from 'lucide-react'
 import Heal6Logo from './Heal6Logo'
+import { fetchOfficialPdfLink } from '../services/api'
 
 function formatName(name) {
   if (!name) return 'Patient'
@@ -66,11 +67,38 @@ export default function ReportModal({
   healingTime
 }) {
   const [viewPov, setViewPov] = useState('doctor') // 'doctor' | 'patient'
+  const [downloadingPdf, setDownloadingPdf] = useState(false)
+  const [pdfError, setPdfError] = useState('')
 
   if (!isOpen || !patient) return null
 
   const handlePrint = () => {
     window.print()
+  }
+
+  const handleDownloadOfficialPdf = async () => {
+    if (!patient?.reportNumber) {
+      handlePrint()
+      return
+    }
+    setPdfError('')
+    setDownloadingPdf(true)
+    // Open tab synchronously before await so Safari/iOS popup blockers never block the PDF
+    const popup = window.open('', '_blank', 'noopener')
+    try {
+      const pdfUrl = await fetchOfficialPdfLink(patient.reportNumber)
+      if (!pdfUrl) throw new Error('Official PDF link was empty.')
+      if (popup && !popup.closed) {
+        popup.location.href = pdfUrl
+      } else {
+        window.location.assign(pdfUrl)
+      }
+    } catch (err) {
+      if (popup && !popup.closed) popup.close()
+      setPdfError(err?.message || 'Could not download official server PDF. Use Print to save locally.')
+    } finally {
+      setDownloadingPdf(false)
+    }
   }
 
   const actualScore = patient.calculatedSinbad ?? sinbadScore ?? 0
@@ -133,7 +161,9 @@ export default function ReportModal({
     patient.followUpDate ||
     (isCritical ? 'Within 48–72 hours (Urgent Clinic Review)' : isModerate || isHighInfection ? 'In 7 days' : 'In 14 days')
 
-  const assessmentDate = new Date().toLocaleDateString('en-US', {
+  const rawDateSrc = patient.timestamp || patient.generatedAt || patient.dateAssessed
+  const parsedDate = rawDateSrc ? new Date(rawDateSrc) : new Date()
+  const assessmentDate = (Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate).toLocaleDateString('en-US', {
     month: 'short',
     day: 'numeric',
     year: 'numeric'
@@ -540,12 +570,18 @@ export default function ReportModal({
         </div>
 
         {/* Modal Footer */}
-        <div className="bg-slate-50 dark:bg-[#131d17] px-6 py-3.5 border-t border-slate-200 dark:border-[#223229] flex items-center justify-between gap-2.5 shrink-0 print:hidden">
-          <span className="text-[11px] text-slate-500 dark:text-slate-400 hidden sm:inline">
-            {viewPov === 'doctor'
-              ? 'Formatted for EHR archival & specialist handoff'
-              : 'Plain-language handout ready to print for patient & family'}
-          </span>
+        <div className="bg-slate-50 dark:bg-[#131d17] px-6 py-3.5 border-t border-slate-200 dark:border-[#223229] flex flex-wrap items-center justify-between gap-2.5 shrink-0 print:hidden">
+          <div className="text-[11px] text-slate-500 dark:text-slate-400">
+            {pdfError ? (
+              <span className="text-rose-600 dark:text-rose-400 font-semibold">{pdfError}</span>
+            ) : (
+              <span className="hidden sm:inline">
+                {viewPov === 'doctor'
+                  ? 'Formatted for EHR archival & specialist handoff'
+                  : 'Plain-language handout ready to print for patient & family'}
+              </span>
+            )}
+          </div>
           <div className="flex items-center gap-2 ml-auto">
             <button
               onClick={onClose}
@@ -553,12 +589,23 @@ export default function ReportModal({
             >
               Close
             </button>
+            {patient.reportNumber && (
+              <button
+                type="button"
+                disabled={downloadingPdf}
+                onClick={handleDownloadOfficialPdf}
+                className="px-4 py-2 text-xs font-bold text-[#12464e] dark:text-[#aceba7] bg-[#aceba7]/25 hover:bg-[#aceba7]/40 border border-[#12464e]/20 dark:border-[#aceba7]/30 rounded-xl shadow-xs transition-colors flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+              >
+                <Download className="w-4 h-4" />
+                <span>{downloadingPdf ? 'Fetching PDF...' : 'Download Official PDF'}</span>
+              </button>
+            )}
             <button
               onClick={handlePrint}
               className="px-5 py-2 text-xs font-bold text-white bg-[#12464e] hover:bg-[#175862] rounded-xl shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer"
             >
-              <Download className="w-4 h-4 text-[#aceba7]" />
-              <span>{viewPov === 'doctor' ? 'Print / Save Clinical PDF' : 'Print Patient Handout'}</span>
+              <Printer className="w-4 h-4 text-[#aceba7]" />
+              <span>{viewPov === 'doctor' ? 'Print Summary' : 'Print Patient Handout'}</span>
             </button>
           </div>
         </div>

@@ -172,22 +172,23 @@ _bootstrap_staff_registry()
 
 
 def _sync_registered_doctor_from_db(email: str) -> Optional[Dict[str, Any]]:
-    """Loads a custom-registered doctor from SQLite into memory if server restarted."""
+    """Loads a custom-registered doctor (including persisted department/license/facility) from DB into memory."""
     try:
         from app.db.patient_db import fetchone
         row = fetchone(
-            "SELECT id, email, name, password_hash FROM users WHERE LOWER(email) = ? AND auth_provider = 'doctor'",
+            "SELECT * FROM users WHERE LOWER(email) = ? AND auth_provider = 'doctor' LIMIT 1",
             (email.lower(),)
         )
         if row:
+            rdict = dict(row)
             doc = {
-                "name": row["name"] or email.split("@")[0],
-                "email": row["email"].lower(),
-                "password_hash": row["password_hash"] or "",
-                "role": "Attending Podiatric & DFU Specialist",
-                "department": "Endocrinology & Diabetic Foot Unit",
-                "license": f"MED-IND-2026-{10000 + int(row['id'])}",
-                "facility": "Heal6 Podiatric & Limb Preservation Center"
+                "name": rdict.get("name") or email.split("@")[0],
+                "email": str(rdict.get("email") or email).lower(),
+                "password_hash": rdict.get("password_hash") or "",
+                "role": (rdict.get("role") or "").strip() or "Attending Podiatric & DFU Specialist",
+                "department": (rdict.get("department") or "").strip() or "Endocrinology & Diabetic Foot Unit",
+                "license": (rdict.get("license") or "").strip() or f"MED-IND-2026-{10000 + int(rdict['id'])}",
+                "facility": (rdict.get("facility") or "").strip() or "Heal6 Podiatric & Limb Preservation Center"
             }
             VERIFIED_STAFF_REGISTRY[doc["email"]] = doc
             return doc
@@ -381,6 +382,14 @@ async def authorize_doctor_or_patient_access(
         except (TypeError, ValueError):
             uid = None
         if uid is not None:
+            from app.core.patient_auth import _patient_account_exists_sync
+            exists = await run_in_threadpool(_patient_account_exists_sync, uid)
+            if not exists:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Account session has been revoked or deleted. Please sign in again.",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
             owns = await run_in_threadpool(verify_patient_ownership_sync, uid, patient_id)
             if owns:
                 return {"actor_role": "patient", "user_id": uid}

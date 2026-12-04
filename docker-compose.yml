@@ -57,6 +57,11 @@ services:
       dockerfile: Dockerfile
       args:
         HEAL6_MODELS_BASE_URL: ${HEAL6_MODELS_BASE_URL:-}
+        HEAL6_CONVNEXT_URL: ${HEAL6_CONVNEXT_URL:-}
+        HEAL6_UNETPP_URL: ${HEAL6_UNETPP_URL:-}
+        HEAL6_MODELS_AUTH_TOKEN: ${HEAL6_MODELS_AUTH_TOKEN:-}
+        HEAL6_CONVNEXT_SHA256: ${HEAL6_CONVNEXT_SHA256:-}
+        HEAL6_UNETPP_SHA256: ${HEAL6_UNETPP_SHA256:-}
     container_name: heal6-backend
     restart: unless-stopped
     networks:
@@ -68,10 +73,14 @@ services:
       - UVICORN_WORKERS=${UVICORN_WORKERS:-1}
       - TORCH_NUM_THREADS=${TORCH_NUM_THREADS:-2}
       - DATABASE_URL=${DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:-heal6_admin}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@heal6-postgres:5432/${POSTGRES_DB:-heal6_db}}
+      - DIRECT_DATABASE_URL=${DIRECT_DATABASE_URL:-}
       - JWT_SECRET_KEY=${JWT_SECRET_KEY:?Set JWT_SECRET_KEY (>=32 random chars)}
       - HEAL6_DOCTOR_INVITE_CODE=${HEAL6_DOCTOR_INVITE_CODE:?Set HEAL6_DOCTOR_INVITE_CODE}
+      - HEAL6_SEED_DOCTOR_PASSWORD=${HEAL6_SEED_DOCTOR_PASSWORD:-}
       - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:5173,http://localhost:5174}
       - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-}
+      - TRUST_PROXY_HEADERS=${TRUST_PROXY_HEADERS:-true}
+      - TRUSTED_PROXY_COUNT=${TRUSTED_PROXY_COUNT:-1}
       - STORAGE_BACKEND=${STORAGE_BACKEND:-local}
       - SUPABASE_URL=${SUPABASE_URL:-}
       - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY:-}
@@ -82,8 +91,21 @@ services:
       - S3_SECRET_ACCESS_KEY=${S3_SECRET_ACCESS_KEY:-}
       - S3_REGION=${S3_REGION:-auto}
       - HEAL6_MODELS_BASE_URL=${HEAL6_MODELS_BASE_URL:-}
+      - HEAL6_CONVNEXT_URL=${HEAL6_CONVNEXT_URL:-}
+      - HEAL6_UNETPP_URL=${HEAL6_UNETPP_URL:-}
+      - HEAL6_MODELS_AUTH_TOKEN=${HEAL6_MODELS_AUTH_TOKEN:-}
+      - HEAL6_CONVNEXT_SHA256=${HEAL6_CONVNEXT_SHA256:-}
+      - HEAL6_UNETPP_SHA256=${HEAL6_UNETPP_SHA256:-}
       - HEAL6_GOOGLE_CLIENT_IDS=${HEAL6_GOOGLE_CLIENT_IDS:-}
+      - RESEND_API_KEY=${RESEND_API_KEY:-}
+      - SMTP_HOST=${SMTP_HOST:-}
+      - SMTP_PORT=${SMTP_PORT:-587}
+      - SMTP_USER=${SMTP_USER:-}
+      - SMTP_PASS=${SMTP_PASS:-}
+      - SMTP_FROM=${SMTP_FROM:-}
+      - EXPO_PUSH_ACCESS_TOKEN=${EXPO_PUSH_ACCESS_TOKEN:-}
       - SENTRY_DSN=${SENTRY_DSN:-}
+      - SENTRY_TRACES_SAMPLE_RATE=${SENTRY_TRACES_SAMPLE_RATE:-0.05}
     volumes:
       - backend_storage:/app/storage
     ports:
@@ -92,11 +114,11 @@ services:
       heal6-postgres:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/ready"]
       interval: 20s
       timeout: 8s
       retries: 3
-      start_period: 30s
+      start_period: 60s
     logging:
       driver: "json-file"
       options:

@@ -35,7 +35,11 @@ import {
 import WoundDepthVisualizer3D from './WoundDepthVisualizer3D'
 import CraterCrossSectionProfile from './CraterCrossSectionProfile'
 import ClinicalSelect from './ClinicalSelect'
-import { fetchPatientHistory } from '../services/api'
+import {
+  fetchPatientHistory,
+  fetchFullReportImageLink,
+  fetchReverifyPhotoBlobUrl
+} from '../services/api'
 
 export default function PatientCommandCenter({
   patient,
@@ -47,11 +51,19 @@ export default function PatientCommandCenter({
   onBackToQueue,
   onVerifyPatient
 }) {
-  // Clinical validation factor state (all hooks run unconditionally before empty-state return)
+  // Clinical validation factor state — ALL 6 SINBAD factors are clinician-verifiable (including Area & Bacterial!)
   const [probeToBoneDeep, setProbeToBoneDeep] = useState(patient?.depthScore === 1)
   const [pedalPulsesIschemia, setPedalPulsesIschemia] = useState(patient?.ischemiaScore === 1)
   const [siteHindfoot, setSiteHindfoot] = useState(patient?.siteScore === 1)
   const [patientAppNeuropathy, setPatientAppNeuropathy] = useState(patient?.neuropathyScore === 1)
+  const [verifiedArea, setVerifiedArea] = useState(
+    patient?.areaScore != null ? patient.areaScore === 1 : Number(patient?.woundAreaCm2 ?? 0) >= 1.0
+  )
+  const [verifiedBacterial, setVerifiedBacterial] = useState(
+    patient?.bacterialScore != null
+      ? patient.bacterialScore === 1
+      : Number(patient?.infectionRiskPercent ?? 0) >= 60
+  )
 
   // AI boundary overlay, diagnostic layer & view mode state
   const [showAiBoundary, setShowAiBoundary] = useState(true)
@@ -65,7 +77,7 @@ export default function PatientCommandCenter({
   const [scanHistory, setScanHistory] = useState([])
   const [loadingHistory, setLoadingHistory] = useState(false)
   const [selectedHistoryVisit, setSelectedHistoryVisit] = useState(null)
-  const [zoomedReverifyPhoto, setZoomedReverifyPhoto] = useState(null)
+  const [zoomedPhoto, setZoomedPhoto] = useState(null) // { title, src, isBlob? }
 
   // Attending Physician Directives & Prescriptions State
   const isIntactSkin = Boolean(patient) && Number(patient?.woundAreaCm2 ?? 0) === 0 && !patient?.depthScore && (patient?.calculatedSinbad ?? 0) === 0
@@ -113,6 +125,14 @@ export default function PatientCommandCenter({
     setPedalPulsesIschemia(patient.ischemiaScore === 1)
     setSiteHindfoot(patient.siteScore === 1)
     setPatientAppNeuropathy(patient.neuropathyScore === 1)
+    setVerifiedArea(
+      patient.areaScore != null ? patient.areaScore === 1 : Number(patient.woundAreaCm2 ?? 0) >= 1.0
+    )
+    setVerifiedBacterial(
+      patient.bacterialScore != null
+        ? patient.bacterialScore === 1
+        : Number(patient.infectionRiskPercent ?? 0) >= 60
+    )
     setReviewStatus(patient.reviewStatus && patient.reviewStatus !== 'Awaiting Doctor Review' ? patient.reviewStatus : 'Reviewed & Clinical Directives Issued')
     setDoctorNotes(patient.doctorVerificationNotes || '')
     setPrescriptions(Array.isArray(patient.prescriptions) && patient.prescriptions.length > 0 ? patient.prescriptions : [])
@@ -158,7 +178,7 @@ export default function PatientCommandCenter({
     }
     let cancelled = false
     setSelectedHistoryVisit(null)
-    setZoomedReverifyPhoto(null)
+    setZoomedPhoto(null)
     setLoadingHistory(true)
     fetchPatientHistory(patient.id, 25)
       .then((res) => {
@@ -195,16 +215,48 @@ export default function PatientCommandCenter({
     )
   }
 
+  const closeZoomLightbox = () => {
+    if (zoomedPhoto?.isBlob && zoomedPhoto?.src) {
+      URL.revokeObjectURL(zoomedPhoto.src)
+    }
+    setZoomedPhoto(null)
+  }
+
+  const openFullScanLightbox = async (title, fallbackSrc) => {
+    if (!fallbackSrc) return
+    setZoomedPhoto({ title, src: fallbackSrc, isBlob: false })
+    if (patient?.reportNumber) {
+      const fullUrl = await fetchFullReportImageLink(patient.reportNumber)
+      if (fullUrl) {
+        setZoomedPhoto((prev) => (prev && prev.title === title ? { title: `${title} (Full Resolution)`, src: fullUrl, isBlob: false } : prev))
+      }
+    }
+  }
+
+  const openReverifyLightbox = async (ph, idx) => {
+    const label = `Patient Re-Verification Photo (${ph.filename || `Angle #${idx + 1}`})`
+    setZoomedPhoto({ title: label, src: ph.thumbnail || '', isBlob: false })
+    if (patient?.id && ph.filename) {
+      const blobUrl = await fetchReverifyPhotoBlobUrl(patient.id, ph.filename)
+      if (blobUrl) {
+        setZoomedPhoto((prev) => (prev && prev.title === label ? { title: `${label} — Full Resolution`, src: blobUrl, isBlob: true } : prev))
+      }
+    }
+  }
+
   const handlePhysicianSignOff = async () => {
     setIsVerifying(true)
     setVerifyError('')
     try {
       if (onVerifyPatient) {
         await onVerifyPatient(patient.id, {
+          assessmentId: patient.assessmentId || undefined,
           finalScore: calculatedScore,
           verifiedSite: siteHindfoot,
           verifiedIschemia: pedalPulsesIschemia,
           verifiedNeuropathy: patientAppNeuropathy,
+          verifiedBacterial: verifiedBacterial,
+          verifiedArea: verifiedArea,
           verifiedDepth: probeToBoneDeep,
           physicianName: physicianName || loggedInDoctor?.name || 'Attending Physician',
           doctorNotes: doctorNotes,
@@ -245,9 +297,9 @@ export default function PatientCommandCenter({
     setFollowUpDate(d.toISOString().split('T')[0])
   }
 
-  const aiAreaDetected = (Number(patient.woundAreaCm2 ?? 0)) >= 1.0
-  // Unified >=60% bacterial cutoff AND preserve symptom-driven patient.bacterialScore === 1
-  const aiInfectionDetected = Boolean(patient.bacterialScore === 1 || Number(patient.infectionRiskPercent ?? 0) >= 60)
+  // All 6 SINBAD factors are clinician-verifiable overrides initialized from AI/patient telemetry
+  const aiAreaDetected = verifiedArea
+  const aiInfectionDetected = verifiedBacterial
 
   // Calculate live composite score (0 - 6)
   const calculatedScore =
@@ -468,12 +520,12 @@ export default function PatientCommandCenter({
                   <button
                     key={ph.filename || idx}
                     type="button"
-                    onClick={() => ph.thumbnail && setZoomedReverifyPhoto(ph)}
+                    onClick={() => openReverifyLightbox(ph, idx)}
                     className="w-24 h-24 rounded-xl overflow-hidden border-2 border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 hover:scale-105 transition-transform cursor-pointer relative group"
-                    title="Click to inspect full thumbnail"
+                    title="Click to inspect full-resolution photo"
                   >
                     {ph.thumbnail ? (
-                      <img src={ph.thumbnail} alt={`Re-verify angle ${idx + 1}`} className="w-full h-full object-cover" />
+                      <img src={ph.thumbnail} alt={`Re-verify angle ${idx + 1}`} className="w-full h-full object-contain bg-black" />
                     ) : (
                       <div className="w-full h-full flex items-center justify-center text-[10px] text-slate-500 p-1 text-center">
                         Angle #{idx + 1}
@@ -487,31 +539,38 @@ export default function PatientCommandCenter({
               </div>
             </div>
           )}
+        </div>
+      )}
 
-          {zoomedReverifyPhoto && (
-            <div
-              className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
-              onClick={() => setZoomedReverifyPhoto(null)}
-            >
-              <div className="bg-white dark:bg-[#141c17] rounded-2xl p-3 max-w-2xl w-full space-y-2" onClick={(e) => e.stopPropagation()}>
-                <div className="flex items-center justify-between text-xs font-bold text-slate-700 dark:text-slate-200 px-1">
-                  <span>Patient Re-Verification Photo ({zoomedReverifyPhoto.filename || 'Uploaded Angle'})</span>
-                  <button
-                    type="button"
-                    onClick={() => setZoomedReverifyPhoto(null)}
-                    className="px-2.5 py-1 rounded-lg bg-slate-200 dark:bg-slate-800 cursor-pointer"
-                  >
-                    Close
-                  </button>
-                </div>
-                <img
-                  src={zoomedReverifyPhoto.thumbnail}
-                  alt="Re-verification angle"
-                  className="w-full max-h-[70vh] object-contain rounded-xl bg-black"
-                />
-              </div>
+      {/* Universal Full-Resolution Clinical Image Zoom Lightbox */}
+      {zoomedPhoto && (
+        <div
+          className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-4"
+          onClick={closeZoomLightbox}
+        >
+          <div className="bg-white dark:bg-[#141c17] rounded-2xl p-3 max-w-4xl w-full space-y-2 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between text-xs font-bold text-slate-700 dark:text-slate-200 px-1">
+              <span>{zoomedPhoto.title}</span>
+              <button
+                type="button"
+                onClick={closeZoomLightbox}
+                className="px-3 py-1 rounded-lg bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 cursor-pointer"
+              >
+                Close
+              </button>
             </div>
-          )}
+            {zoomedPhoto.src ? (
+              <img
+                src={zoomedPhoto.src}
+                alt={zoomedPhoto.title}
+                className="w-full max-h-[78vh] object-contain rounded-xl bg-black"
+              />
+            ) : (
+              <div className="w-full h-64 rounded-xl bg-black flex items-center justify-center text-xs text-slate-400">
+                Loading full-resolution image...
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -597,37 +656,96 @@ export default function PatientCommandCenter({
           )}
 
           {selectedHistoryVisit && (
-            <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-[#0e1612] border border-[#12464e]/20 dark:border-[#223229] flex flex-col sm:flex-row items-start gap-4">
-              {selectedHistoryVisit.originalImage && (
-                <img
-                  src={selectedHistoryVisit.originalImage}
-                  alt="Historical scan"
-                  className="w-24 h-24 rounded-xl object-cover border border-slate-200 dark:border-slate-700 shrink-0"
-                />
-              )}
-              <div className="flex-1 space-y-1 text-xs">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-extrabold text-[#12464e] dark:text-[#aceba7]">
-                    Inspecting Historical Visit #{selectedHistoryVisit.visitNumber} ({selectedHistoryVisit.timestamp ? new Date(selectedHistoryVisit.timestamp).toLocaleString() : ''})
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedHistoryVisit(null)}
-                    className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-[#12464e] text-white cursor-pointer"
-                  >
-                    Return to Latest Scan
-                  </button>
+            <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#0e1612] border border-[#12464e]/20 dark:border-[#223229] space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-extrabold text-[#12464e] dark:text-[#aceba7]">
+                  Side-by-Side Wound Progression: Visit #{selectedHistoryVisit.visitNumber} vs Latest Scan
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSelectedHistoryVisit(null)}
+                  className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-[#12464e] text-white cursor-pointer"
+                >
+                  Close Comparison
+                </button>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                {/* Earlier Visit */}
+                <div className="p-3 rounded-xl bg-white dark:bg-[#141c17] border border-slate-200 dark:border-[#223229] space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-extrabold text-slate-700 dark:text-slate-200">
+                      Visit #{selectedHistoryVisit.visitNumber}
+                    </span>
+                    <span className="text-[10.5px] font-mono text-slate-500">
+                      {selectedHistoryVisit.timestamp ? new Date(selectedHistoryVisit.timestamp).toLocaleDateString() : 'Prior'}
+                    </span>
+                  </div>
+                  {selectedHistoryVisit.originalImage && (
+                    <img
+                      src={selectedHistoryVisit.originalImage}
+                      alt="Historical scan"
+                      onClick={() => setZoomedPhoto({ title: `Visit #${selectedHistoryVisit.visitNumber} Scan`, src: selectedHistoryVisit.originalImage, isBlob: false })}
+                      className="w-full h-44 rounded-xl object-contain bg-slate-950 border border-slate-200 dark:border-slate-700 cursor-zoom-in"
+                    />
+                  )}
+                  <div className="grid grid-cols-3 gap-2 font-mono text-[11px]">
+                    <div className="p-1.5 rounded-lg bg-slate-50 dark:bg-[#0e1612] text-center">
+                      <div className="text-[9px] text-slate-400">SINBAD</div>
+                      <strong>{selectedHistoryVisit.calculatedSinbad ?? 0}/6</strong>
+                    </div>
+                    <div className="p-1.5 rounded-lg bg-slate-50 dark:bg-[#0e1612] text-center">
+                      <div className="text-[9px] text-slate-400">AREA</div>
+                      <strong>{Number(selectedHistoryVisit.woundAreaCm2 ?? 0).toFixed(2)} cm²</strong>
+                    </div>
+                    <div className="p-1.5 rounded-lg bg-slate-50 dark:bg-[#0e1612] text-center">
+                      <div className="text-[9px] text-slate-400">SIGNAL</div>
+                      <strong>{Number(selectedHistoryVisit.infectionRiskPercent ?? 0).toFixed(0)}%</strong>
+                    </div>
+                  </div>
+                  {selectedHistoryVisit.doctorVerificationNotes && (
+                    <p className="text-slate-600 dark:text-slate-400 italic text-[11px]">
+                      Note: &ldquo;{selectedHistoryVisit.doctorVerificationNotes}&rdquo;
+                    </p>
+                  )}
                 </div>
-                <p className="text-slate-600 dark:text-slate-300">
-                  <strong>SINBAD:</strong> {selectedHistoryVisit.calculatedSinbad ?? 0}/6 ({selectedHistoryVisit.triageLevel || 'Assessed'}) ·{' '}
-                  <strong>Area:</strong> {Number(selectedHistoryVisit.woundAreaCm2 ?? 0).toFixed(2)} cm² ·{' '}
-                  <strong>Infection Signal:</strong> {Number(selectedHistoryVisit.infectionRiskPercent ?? 0).toFixed(1)}%
-                </p>
-                {selectedHistoryVisit.doctorVerificationNotes && (
-                  <p className="text-slate-600 dark:text-slate-400 italic">
-                    Prior Physician Note: &ldquo;{selectedHistoryVisit.doctorVerificationNotes}&rdquo;
-                  </p>
-                )}
+
+                {/* Latest Scan */}
+                <div className="p-3 rounded-xl bg-white dark:bg-[#141c17] border-2 border-[#12464e]/30 dark:border-[#aceba7]/35 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-extrabold text-[#12464e] dark:text-[#aceba7]">
+                      Latest Visit (#{scanHistory.length})
+                    </span>
+                    <span className="text-[10.5px] font-mono text-slate-500">
+                      {patient.timestamp ? new Date(patient.timestamp).toLocaleDateString() : 'Current'}
+                    </span>
+                  </div>
+                  {rawImageSrc && (
+                    <img
+                      src={rawImageSrc}
+                      alt="Latest scan"
+                      onClick={() => openFullScanLightbox('Latest Patient Wound Scan', rawImageSrc)}
+                      className="w-full h-44 rounded-xl object-contain bg-slate-950 border border-slate-200 dark:border-slate-700 cursor-zoom-in"
+                    />
+                  )}
+                  <div className="grid grid-cols-3 gap-2 font-mono text-[11px]">
+                    <div className="p-1.5 rounded-lg bg-slate-50 dark:bg-[#0e1612] text-center">
+                      <div className="text-[9px] text-slate-400">SINBAD</div>
+                      <strong>{calculatedScore}/6</strong>
+                    </div>
+                    <div className="p-1.5 rounded-lg bg-slate-50 dark:bg-[#0e1612] text-center">
+                      <div className="text-[9px] text-slate-400">AREA</div>
+                      <strong>{Number(patient.woundAreaCm2 ?? 0).toFixed(2)} cm²</strong>
+                    </div>
+                    <div className="p-1.5 rounded-lg bg-slate-50 dark:bg-[#0e1612] text-center">
+                      <div className="text-[9px] text-slate-400">SIGNAL</div>
+                      <strong>{Number(patient.infectionRiskPercent ?? 0).toFixed(0)}%</strong>
+                    </div>
+                  </div>
+                  <div className="text-[11px] font-mono font-bold text-slate-600 dark:text-slate-300">
+                    Area Change: {(Number(patient.woundAreaCm2 ?? 0) - Number(selectedHistoryVisit.woundAreaCm2 ?? 0)) > 0 ? '+' : ''}
+                    {(Number(patient.woundAreaCm2 ?? 0) - Number(selectedHistoryVisit.woundAreaCm2 ?? 0)).toFixed(2)} cm²
+                  </div>
+                </div>
               </div>
             </div>
           )}
@@ -650,36 +768,78 @@ export default function PatientCommandCenter({
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          {/* Section A: Pre-filled AI & Patient App Factors */}
+          {/* Section A: AI-Initialized Factors (Clinician-Overridable) */}
           <div className="lg:col-span-6 flex flex-col gap-2.5">
             <span className="text-[10.5px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500 block mb-0.5">
-              Pre-Filled by AI & Patient App:
+              AI-Initialized Factors (Click to Override Clinically):
             </span>
 
             <div className="space-y-2">
-              {/* Factor 1: Area */}
-              <div className="p-3 rounded-2xl bg-white/70 dark:bg-[#15221b] border border-[#12464e]/10 dark:border-[#223229] flex items-center justify-between shadow-2xs">
-                <div className="flex items-center gap-2">
-                  <span className="w-2 h-2 rounded-full bg-[#aceba7] shadow-[0_0_6px_#aceba7]" />
-                  <span className="text-xs font-bold text-slate-800 dark:text-slate-200">Area ≥ 1.0 cm²</span>
+              {/* Factor 1: Area (Clinician Overridable) */}
+              <div
+                onClick={() => setVerifiedArea(!verifiedArea)}
+                className={`p-3 rounded-2xl border cursor-pointer transition-all flex items-start justify-between gap-2.5 ${
+                  verifiedArea
+                    ? 'bg-[#aceba7]/15 dark:bg-[#aceba7]/10 border-[#aceba7]/60 dark:border-[#aceba7]/40 shadow-xs'
+                    : 'bg-white/70 dark:bg-[#15221b] border-[#12464e]/10 dark:border-[#223229] hover:border-slate-300'
+                }`}
+              >
+                <div className="flex items-start gap-2.5">
+                  <div className="mt-0.5">
+                    {verifiedArea ? (
+                      <CheckSquare className="w-4 h-4 text-[#12464e] dark:text-[#aceba7]" />
+                    ) : (
+                      <Square className="w-4 h-4 text-slate-400" />
+                    )}
+                  </div>
+                  <div>
+                    <span className="text-xs font-bold text-slate-900 dark:text-white block">
+                      Wound Area ≥ 1.0 cm²
+                    </span>
+                    <p className="text-[10.5px] text-slate-500 dark:text-slate-400 leading-tight">
+                      AI Measured: {Number(patient.woundAreaCm2 ?? 0).toFixed(2)} cm²{patient.arucoDetected === false ? ' (Uncalibrated — verify with ruler)' : ' (ArUco Calibrated)'}
+                    </p>
+                  </div>
                 </div>
-                <span className="text-[10.5px] font-mono font-bold px-2.5 py-0.5 rounded-lg bg-[#aceba7]/15 text-[#12464e] dark:text-[#aceba7] border border-[#aceba7]/30">
-                  UNet++ SOTA ({patient.woundAreaCm2} cm²)
+                <span className={`text-[10.5px] font-bold font-mono px-2.5 py-0.5 rounded-lg shrink-0 ${
+                  verifiedArea ? 'bg-[#12464e] text-white dark:bg-[#aceba7] dark:text-[#0e120f]' : 'bg-slate-200 dark:bg-[#223229] text-slate-600 dark:text-slate-300'
+                }`}>
+                  {verifiedArea ? '1 pt' : '0 pt'}
                 </span>
               </div>
 
-              {/* Factor 2: Visual Ulcer / Infection Signal */}
-              <div className="p-3 rounded-2xl bg-white/70 dark:bg-[#15221b] border border-[#12464e]/10 dark:border-[#223229] flex items-center justify-between shadow-2xs">
-                <div className="flex items-center gap-2">
-                  <span className="w-2 h-2 rounded-full bg-[#f43f5e] shadow-[0_0_6px_#f43f5e]" />
-                  <span className="text-xs font-bold text-slate-800 dark:text-slate-200">Ulcer / Infection Signal (≥60% — Confirm Clinically)</span>
+              {/* Factor 2: Clinical Bacterial Infection (Clinician Overridable) */}
+              <div
+                onClick={() => setVerifiedBacterial(!verifiedBacterial)}
+                className={`p-3 rounded-2xl border cursor-pointer transition-all flex items-start justify-between gap-2.5 ${
+                  verifiedBacterial
+                    ? 'bg-rose-50/80 dark:bg-rose-950/40 border-rose-400 dark:border-rose-800 shadow-xs'
+                    : 'bg-white/70 dark:bg-[#15221b] border-[#12464e]/10 dark:border-[#223229] hover:border-slate-300'
+                }`}
+              >
+                <div className="flex items-start gap-2.5">
+                  <div className="mt-0.5">
+                    {verifiedBacterial ? (
+                      <CheckSquare className="w-4 h-4 text-[#f43f5e] dark:text-rose-400" />
+                    ) : (
+                      <Square className="w-4 h-4 text-slate-400" />
+                    )}
+                  </div>
+                  <div>
+                    <span className="text-xs font-bold text-slate-900 dark:text-white block">
+                      Clinical Bacterial Infection (IWGDF Criteria)
+                    </span>
+                    <p className="text-[10.5px] text-slate-500 dark:text-slate-400 leading-tight">
+                      Visual AI Signal: {Number(patient.infectionRiskPercent ?? 0).toFixed(1)}% · Confirm purulence, erythema, warmth, or odor
+                    </p>
+                  </div>
                 </div>
-                <span className="text-[10.5px] font-mono font-bold px-2.5 py-0.5 rounded-lg bg-rose-50 dark:bg-rose-950/70 text-rose-600 dark:text-rose-300 border border-rose-200 dark:border-rose-900">
-                  Visual Signal ({patient.infectionRiskPercent}%)
+                <span className={`text-[10.5px] font-bold font-mono px-2.5 py-0.5 rounded-lg shrink-0 ${
+                  verifiedBacterial ? 'bg-[#f43f5e] text-white' : 'bg-slate-200 dark:bg-[#223229] text-slate-600 dark:text-slate-300'
+                }`}>
+                  {verifiedBacterial ? '1 pt' : '0 pt'}
                 </span>
               </div>
-
-
             </div>
           </div>
 
@@ -1172,12 +1332,19 @@ export default function PatientCommandCenter({
                     <span className="text-[10.5px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 block text-center">
                       Original Macroscopic Scan
                     </span>
-                    <div className="relative w-full aspect-square rounded-2xl bg-slate-950 overflow-hidden border border-slate-200 dark:border-[#223229] shadow-inner flex items-center justify-center group">
+                    <div
+                      onClick={() => openFullScanLightbox('Original Patient Wound Scan', rawImageSrc)}
+                      title="Click to zoom full resolution"
+                      className="relative w-full aspect-square rounded-2xl bg-slate-950 overflow-hidden border border-slate-200 dark:border-[#223229] shadow-inner flex items-center justify-center group cursor-zoom-in"
+                    >
                       <img
                         src={rawImageSrc}
                         alt="Original Patient Wound Scan"
-                        className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
+                        className="w-full h-full object-contain transition-transform duration-300 group-hover:scale-[1.02]"
                       />
+                      <span className="absolute top-2 right-2 p-1.5 rounded-lg bg-black/60 text-white opacity-80 group-hover:opacity-100">
+                        <Maximize2 className="w-3.5 h-3.5" />
+                      </span>
                     </div>
                   </div>
 
@@ -1186,18 +1353,22 @@ export default function PatientCommandCenter({
                     <span className="text-[10.5px] font-extrabold uppercase tracking-wider text-rose-600 dark:text-rose-400 block text-center">
                       Deep ConvNeXt-Tiny Heatmap
                     </span>
-                    <div className="relative w-full aspect-square rounded-2xl bg-slate-950 overflow-hidden border-2 border-rose-500/50 shadow-lg shadow-rose-500/10 flex items-center justify-center group scanner-target">
+                    <div
+                      onClick={() => openFullScanLightbox('Grad-CAM Activation Map', gradcamSrc || rawImageSrc)}
+                      title="Click to zoom"
+                      className="relative w-full aspect-square rounded-2xl bg-slate-950 overflow-hidden border-2 border-rose-500/50 shadow-lg shadow-rose-500/10 flex items-center justify-center group scanner-target cursor-zoom-in"
+                    >
                       <img
                         src={rawImageSrc}
                         alt="Base Scan"
-                        className="absolute inset-0 w-full h-full object-cover"
+                        className="absolute inset-0 w-full h-full object-contain"
                       />
                       {showAiBoundary && gradcamSrc && (
                         <img
                           src={gradcamSrc}
                           alt="ConvNeXt Grad-CAM Overlay"
                           style={{ opacity: maskOpacity / 100 }}
-                          className="absolute inset-0 w-full h-full object-cover mix-blend-screen transition-opacity duration-200"
+                          className="absolute inset-0 w-full h-full object-contain mix-blend-screen transition-opacity duration-200"
                         />
                       )}
 
@@ -1270,12 +1441,19 @@ export default function PatientCommandCenter({
                     <span className="text-[10.5px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 block text-center">
                       Original Scan
                     </span>
-                    <div className="relative w-full aspect-square rounded-2xl bg-slate-950 overflow-hidden border border-slate-200 dark:border-[#223229] shadow-inner flex items-center justify-center group scanner-target">
+                    <div
+                      onClick={() => openFullScanLightbox('Original Patient Wound Scan', rawImageSrc)}
+                      title="Click to zoom full resolution"
+                      className="relative w-full aspect-square rounded-2xl bg-slate-950 overflow-hidden border border-slate-200 dark:border-[#223229] shadow-inner flex items-center justify-center group scanner-target cursor-zoom-in"
+                    >
                       <img
                         src={rawImageSrc}
                         alt="Original Patient Wound Scan"
-                        className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
+                        className="w-full h-full object-contain transition-transform duration-300 group-hover:scale-[1.02]"
                       />
+                      <span className="absolute top-2 right-2 p-1.5 rounded-lg bg-black/60 text-white opacity-80 group-hover:opacity-100">
+                        <Maximize2 className="w-3.5 h-3.5" />
+                      </span>
                     </div>
                   </div>
 
@@ -1283,19 +1461,23 @@ export default function PatientCommandCenter({
                     <span className="text-[10.5px] font-extrabold uppercase tracking-wider text-[#12464e] dark:text-[#aceba7] block text-center">
                       AI Label Overlap
                     </span>
-                    <div className="relative w-full aspect-square rounded-2xl bg-slate-950 overflow-hidden border-2 border-[#aceba7]/60 shadow-lg shadow-[#aceba7]/10 flex items-center justify-center group scanner-target">
+                    <div
+                      onClick={() => openFullScanLightbox('UNet++ Wound Margin Overlay', maskImageSrc || rawImageSrc)}
+                      title="Click to zoom"
+                      className="relative w-full aspect-square rounded-2xl bg-slate-950 overflow-hidden border-2 border-[#aceba7]/60 shadow-lg shadow-[#aceba7]/10 flex items-center justify-center group scanner-target cursor-zoom-in"
+                    >
                       {showAiBoundary && <div className="laser-scanner-line" />}
                       <img
                         src={rawImageSrc}
                         alt="Base Scan"
-                        className="absolute inset-0 w-full h-full object-cover"
+                        className="absolute inset-0 w-full h-full object-contain"
                       />
                       {showAiBoundary && maskImageSrc && (
                         <img
                           src={maskImageSrc}
                           alt="UNet++ Segmentation Mask"
                           style={{ opacity: maskOpacity / 100 }}
-                          className="absolute inset-0 w-full h-full object-cover transition-opacity duration-200 mix-blend-screen"
+                          className="absolute inset-0 w-full h-full object-contain transition-opacity duration-200 mix-blend-screen"
                         />
                       )}
                       <div className="absolute bottom-2.5 left-2.5 right-2.5 bg-slate-900/90 backdrop-blur-md px-3 py-1.5 rounded-xl border border-[#aceba7]/50 flex items-center justify-between text-[10px] font-mono font-bold text-[#aceba7] shadow-lg z-20">

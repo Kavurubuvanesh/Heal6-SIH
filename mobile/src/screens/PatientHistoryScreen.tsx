@@ -1,7 +1,9 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
   Animated,
+  AppState,
+  AppStateStatus,
   FlatList,
   Linking,
   ScrollView,
@@ -11,9 +13,11 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import * as WebBrowser from 'expo-web-browser';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useIsFocused } from '@react-navigation/native';
 import type { BottomTabScreenProps } from '@react-navigation/bottom-tabs';
 import { Colors } from '../constants/colors';
 import { MainTabParamList, ROUTES } from '../navigation/routes';
@@ -294,6 +298,7 @@ const trajStyles = StyleSheet.create({
 // ── Main Screen ───────────────────────────────────────────────
 export const PatientHistoryScreen = ({ navigation }: Props) => {
   const insets = useSafeAreaInsets();
+  const isFocused = useIsFocused();
   const { language, profile } = useApp();
   const t = getDictionary(language);
   const [reports, setReports] = useState<SinbadResponse[]>([]);
@@ -301,11 +306,12 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
   const [query, setQuery] = useState('');
   const [selectedFilter, setSelectedFilter] = useState<'ALL' | 'LOW' | 'MODERATE' | 'HIGH'>('ALL');
   const [loading, setLoading] = useState(false);
+  const [isAppActive, setIsAppActive] = useState(AppState.currentState === 'active');
   const [activeView, setActiveView] = useState<'list' | 'trajectory'>('list');
   const slideAnim = useRef(new Animated.Value(0)).current;
 
-  const load = async () => {
-    setLoading(true);
+  const load = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     const userIdentifier = profile?.email || null;
     try {
       const local = await OfflineStorage.getAllAssessments(userIdentifier);
@@ -314,21 +320,23 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
         const remote = await ScreeningService.listReports();
         if (Array.isArray(remote)) {
           setReports(remote);
-          for (const r of remote) {
-            const rec: PatientRecord = {
-              id: (r as any).assessmentId,
-              reportNumber: r.reportNumber,
-              patientIdentifier: (r as any).patientIdentifier || (r as any).patient_id || userIdentifier || '',
-              timestamp: r.generatedAt,
-              imageUri: (r as any).imageUri || (r as any).originalImage || '',
-              clinicalData: (r as any).clinicalData || {},
-              screeningResult: r,
-              triageStatus: r.triageCategory,
-              location: { latitude: (r as any).latitude, longitude: (r as any).longitude },
-              syncStatus: 'synced',
-            };
-            await OfflineStorage.saveAssessment(rec, userIdentifier);
-          }
+          await Promise.all(
+            remote.map((r) => {
+              const rec: PatientRecord = {
+                id: (r as any).assessmentId,
+                reportNumber: r.reportNumber,
+                patientIdentifier: (r as any).patientIdentifier || (r as any).patient_id || userIdentifier || '',
+                timestamp: r.generatedAt,
+                imageUri: (r as any).imageUri || (r as any).originalImage || '',
+                clinicalData: (r as any).clinicalData || {},
+                screeningResult: r,
+                triageStatus: r.triageCategory,
+                location: { latitude: (r as any).latitude, longitude: (r as any).longitude },
+                syncStatus: 'synced',
+              };
+              return OfflineStorage.saveAssessment(rec, userIdentifier);
+            })
+          );
         } else {
           setReports(local.map((r) => r.screeningResult));
         }
@@ -336,23 +344,35 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
         setReports(local.map((r) => r.screeningResult));
       }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
-  };
+  }, [profile?.email]);
 
   useEffect(() => {
-    load();
-    const u = navigation.addListener('focus', load);
-    const timer = setInterval(() => {
-      if (navigation.isFocused()) {
-        load();
+    const sub = AppState.addEventListener('change', (nextState: AppStateStatus) => {
+      const active = nextState === 'active';
+      setIsAppActive(active);
+      if (active && isFocused) {
+        load(true);
       }
-    }, 10000);
-    return () => {
-      u();
-      clearInterval(timer);
-    };
-  }, [navigation]);
+    });
+    return () => sub.remove();
+  }, [isFocused, load]);
+
+  useEffect(() => {
+    if (isFocused && isAppActive) {
+      load(reports.length > 0);
+    }
+  }, [isFocused, isAppActive, load]);
+
+  // Foreground-only, focused-only silent refresh every 25s (never flickers spinner or polls in background)
+  useEffect(() => {
+    if (!isFocused || !isAppActive) return;
+    const timer = setInterval(() => {
+      load(true);
+    }, 25000);
+    return () => clearInterval(timer);
+  }, [isFocused, isAppActive, load]);
 
   const switchView = (view: 'list' | 'trajectory') => {
     Animated.spring(slideAnim, {
@@ -417,7 +437,7 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
               {totalScans > 0 ? `${totalScans} screenings · SINBAD avg ${avgSinbad}/6` : 'Every screening generates a unique clinical report'}
             </Text>
           </View>
-          <TouchableOpacity style={styles.refresh} onPress={load} activeOpacity={0.75}>
+          <TouchableOpacity style={styles.refresh} onPress={() => load(false)} activeOpacity={0.75}>
             <Ionicons name="refresh" size={19} color={Colors.primaryTeal} />
           </TouchableOpacity>
         </View>
@@ -573,7 +593,7 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
           keyExtractor={(item) => item.reportNumber || item.assessmentId}
           contentContainerStyle={[styles.list, { paddingBottom: 40 + insets.bottom }]}
           refreshing={loading}
-          onRefresh={load}
+          onRefresh={() => load(false)}
           ListEmptyComponent={
             <View style={styles.empty}>
               <LinearGradient colors={['#F0FDFA', '#ECFDF5']} style={styles.emptyIconBg}>
@@ -723,7 +743,11 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
                     onPress={async () => {
                       try {
                         const url = await ScreeningService.getPdfLink(item.reportNumber || item.assessmentId);
-                        await Linking.openURL(url);
+                        try {
+                          await WebBrowser.openBrowserAsync(url);
+                        } catch {
+                          await Linking.openURL(url);
+                        }
                       } catch {
                         Alert.alert('PDF', 'Could not open the generated PDF report.');
                       }

@@ -4,6 +4,8 @@ import { Printer, ArrowClockwise, Camera, ShieldCheck, Lightning, CloudCheck, Cl
 export default function TopActionBar({
   onOpenReverify,
   onNewScan,
+  onRefreshStatus,
+  isRefreshing = false,
   isOfflineEdge,
   pendingSyncCount = 0,
   onSyncNow,
@@ -79,6 +81,19 @@ export default function TopActionBar({
 
       {/* Action Controls */}
       <div className="flex items-center gap-2 md:gap-3">
+        {onRefreshStatus && !isOfflineEdge && (
+          <button
+            type="button"
+            disabled={isRefreshing}
+            onClick={onRefreshStatus}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-teal-300 hover:text-white text-xs font-bold transition-all cursor-pointer border border-slate-700 disabled:opacity-50"
+            title="Check for latest physician review, prescriptions, and appointments"
+          >
+            <ArrowClockwise weight="bold" className={`text-sm ${isRefreshing ? 'animate-spin' : ''}`} />
+            <span className="hidden lg:inline">{isRefreshing ? 'Checking...' : 'Refresh Status'}</span>
+          </button>
+        )}
+
         {onExportFhir && (
           <button
             onClick={onExportFhir}

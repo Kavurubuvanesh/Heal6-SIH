@@ -1,5 +1,6 @@
-import React from 'react'
+import React, { useState } from 'react'
 import ClinicalSelect from './ClinicalSelect'
+import { lookupMobilePatients } from '../services/api'
 import {
   MapPin,
   HeartCrack,
@@ -16,13 +17,16 @@ import {
   Stethoscope,
   ClipboardList,
   RotateCcw,
-  UserCheck
+  UserCheck,
+  Search,
+  Smartphone
 } from 'lucide-react'
 
 export default function ClinicalFormCard({
   existingPatients = [],
   linkedPatientId = null,
   onSelectExistingPatient,
+  onSelectMobilePatient,
   onClearIntake,
   patientName = '',
   setPatientName,
@@ -32,6 +36,12 @@ export default function ClinicalFormCard({
   setPatientGender,
   diabetesType = 'Type 2 DM',
   setDiabetesType,
+  hba1c = '',
+  setHba1c,
+  patientEmail = '',
+  setPatientEmail,
+  patientPhone = '',
+  setPatientPhone,
   locationLabel = '',
   setLocationLabel,
   siteHindfoot,
@@ -46,6 +56,23 @@ export default function ClinicalFormCard({
   isAnalyzing,
   analysisStep = ''
 }) {
+  const [mobileSearch, setMobileSearch] = useState('')
+  const [mobileMatches, setMobileMatches] = useState([])
+  const [searchingMobile, setSearchingMobile] = useState(false)
+
+  const handleSearchMobile = async (val) => {
+    setMobileSearch(val)
+    if (val.trim().length < 2) {
+      setMobileMatches([])
+      return
+    }
+    setSearchingMobile(true)
+    const res = await lookupMobilePatients(val.trim())
+    setSearchingMobile(false)
+    if (res.success) {
+      setMobileMatches(res.patients || [])
+    }
+  }
   const existingPatientOptions = [
     { value: '', label: 'New Walk-In Patient (Create Fresh MRN)' },
     ...existingPatients.map((p) => ({
@@ -166,6 +193,52 @@ export default function ClinicalFormCard({
           </div>
         )}
 
+        {/* Link to Registered Mobile Patient App Account (syncs clinic scan straight into patient's mobile history) */}
+        {onSelectMobilePatient && (
+          <div className="p-2.5 rounded-xl bg-teal-50/70 dark:bg-teal-950/30 border border-teal-200/80 dark:border-teal-800/60 space-y-1.5">
+            <label className="text-[10px] font-mono font-semibold uppercase text-teal-800 dark:text-teal-300 flex items-center gap-1.5">
+              <Smartphone className="w-3 h-3" />
+              <span>Link Registered Mobile App Patient (Optional)</span>
+            </label>
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={mobileSearch}
+                onChange={(e) => handleSearchMobile(e.target.value)}
+                placeholder="Search mobile patient by name, email, or phone..."
+                className="w-full pl-8 pr-3 py-1.5 rounded-xl border border-teal-200 dark:border-teal-800 bg-white dark:bg-[#0e120f]/80 text-xs font-medium text-slate-900 dark:text-slate-100 focus:outline-hidden focus:border-teal-500"
+              />
+              {searchingMobile && (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-600 absolute right-2.5 top-1/2 -translate-y-1/2" />
+              )}
+            </div>
+            {mobileMatches.length > 0 && (
+              <div className="max-h-32 overflow-y-auto divide-y divide-slate-100 dark:divide-white/5 rounded-lg bg-white dark:bg-[#111914] border border-slate-200 dark:border-white/10">
+                {mobileMatches.map((m) => (
+                  <button
+                    key={m.userId}
+                    type="button"
+                    onClick={() => {
+                      onSelectMobilePatient(m)
+                      setMobileSearch(`${m.name} (${m.email || m.patientId})`)
+                      setMobileMatches([])
+                    }}
+                    className="w-full text-left px-2.5 py-1.5 hover:bg-teal-50 dark:hover:bg-teal-950/50 transition-colors cursor-pointer flex items-center justify-between gap-2 text-[11px]"
+                  >
+                    <span className="font-bold text-slate-800 dark:text-slate-100 truncate">
+                      {m.name} <span className="font-normal text-slate-500">· {m.email || m.phone}</span>
+                    </span>
+                    <span className="font-mono text-[10px] font-bold text-teal-700 dark:text-[#aceba7] shrink-0">
+                      {m.patientId}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
           {/* Patient Name */}
           <div>
@@ -244,6 +317,43 @@ export default function ClinicalFormCard({
                 className="w-full pl-8 pr-3 py-1.5 rounded-xl border border-slate-200 dark:border-white/10 dark:bg-[#0e120f]/80 text-xs font-medium text-slate-900 dark:text-slate-100 focus:outline-hidden focus:border-[#aceba7] transition-all"
               />
             </div>
+          </div>
+
+          {/* Latest HbA1c % */}
+          <div>
+            <label className="block text-[10px] font-mono font-semibold uppercase text-slate-500 dark:text-slate-400 mb-1">
+              Latest HbA1c % (Optional)
+            </label>
+            <input
+              type="text"
+              value={hba1c}
+              onChange={(e) => setHba1c && setHba1c(e.target.value)}
+              placeholder="e.g. 7.8%"
+              className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-white/10 dark:bg-[#0e120f]/80 text-xs font-mono font-semibold text-slate-900 dark:text-slate-100 focus:outline-hidden focus:border-[#aceba7] transition-all"
+            />
+          </div>
+
+          {/* Patient Contact (Auto-Links to Mobile Account if Registered) */}
+          <div>
+            <label className="block text-[10px] font-mono font-semibold uppercase text-slate-500 dark:text-slate-400 mb-1">
+              Patient Email / Phone (Mobile Sync)
+            </label>
+            <input
+              type="text"
+              value={patientEmail || patientPhone}
+              onChange={(e) => {
+                const v = e.target.value
+                if (v.includes('@')) {
+                  setPatientEmail && setPatientEmail(v)
+                  setPatientPhone && setPatientPhone('')
+                } else {
+                  setPatientPhone && setPatientPhone(v)
+                  setPatientEmail && setPatientEmail('')
+                }
+              }}
+              placeholder="email@example.com or phone #"
+              className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-white/10 dark:bg-[#0e120f]/80 text-xs font-medium text-slate-900 dark:text-slate-100 focus:outline-hidden focus:border-[#aceba7] transition-all"
+            />
           </div>
         </div>
       </div>

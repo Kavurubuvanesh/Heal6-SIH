@@ -29,7 +29,7 @@ def upgrade() -> None:
         op.create_table(
             "patients",
             sa.Column("id", sa.String(length=64), primary_key=True),
-            sa.Column("name", sa.String(length=128), nullable=False),
+            sa.Column("name", sa.String(length=128), nullable=False, index=True),
             sa.Column("age", sa.Integer(), nullable=True),
             sa.Column("gender", sa.String(length=32), nullable=True),
             sa.Column("diabetes_type", sa.String(length=128), nullable=True),
@@ -37,8 +37,8 @@ def upgrade() -> None:
             sa.Column("is_archived", sa.Boolean(), nullable=False, server_default=sa.text("false" if is_pg else "0")),
             sa.Column("reverification_requested", sa.Boolean(), nullable=False, server_default=sa.text("false" if is_pg else "0")),
             sa.Column("patient_notes", sa.Text(), nullable=True),
-            sa.Column("created_at", sa.DateTime(), nullable=True),
-            sa.Column("updated_at", sa.DateTime(), nullable=True),
+            sa.Column("created_at", sa.DateTime(timezone=True), nullable=True),
+            sa.Column("updated_at", sa.DateTime(timezone=True), nullable=True),
         )
 
     if "wound_assessments" not in existing:
@@ -107,7 +107,7 @@ def upgrade() -> None:
             sa.Column("requested_at", sa.DateTime(timezone=True), nullable=True),
         )
 
-    # 5-13: Unified Patient Auth, Reports, Appointments, Reviews, Referrals & Audit Tables
+    # 5-14: Unified Patient Auth, Reports, Appointments, Reviews, Referrals, Push Tokens & Audit Tables
     if "users" not in existing:
         op.create_table(
             "users",
@@ -118,6 +118,10 @@ def upgrade() -> None:
             sa.Column("auth_provider", sa.Text(), nullable=False, server_default="email"),
             sa.Column("google_sub", sa.Text(), nullable=True, unique=True),
             sa.Column("consent_accepted_at", sa.Text(), server_default=""),
+            sa.Column("role", sa.Text(), server_default=""),
+            sa.Column("department", sa.Text(), server_default=""),
+            sa.Column("license", sa.Text(), server_default=""),
+            sa.Column("facility", sa.Text(), server_default=""),
             sa.Column("created_at", sa.Text(), nullable=False),
         )
 
@@ -146,14 +150,15 @@ def upgrade() -> None:
         op.create_table(
             "mobile_reports",
             sa.Column("id", id_type, primary_key=True, autoincrement=True),
-            sa.Column("user_id", id_type, sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=True),
+            sa.Column("user_id", id_type, sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True),
             sa.Column("report_number", sa.Text(), nullable=False, unique=True),
             sa.Column("assessment_id", sa.Text(), nullable=False, unique=True),
-            sa.Column("patient_identifier", sa.Text(), nullable=False),
+            sa.Column("patient_identifier", sa.Text(), nullable=False, index=True),
             sa.Column("generated_at", sa.Text(), nullable=False),
             sa.Column("image_path", sa.Text(), nullable=False),
             sa.Column("latitude", sa.Float(), nullable=True),
             sa.Column("longitude", sa.Float(), nullable=True),
+            sa.Column("access_code_hash", sa.Text(), nullable=True),
             sa.Column("payload_json", sa.Text(), nullable=False),
         )
 
@@ -161,14 +166,14 @@ def upgrade() -> None:
         op.create_table(
             "appointments",
             sa.Column("id", id_type, primary_key=True, autoincrement=True),
-            sa.Column("user_id", id_type, sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=True),
-            sa.Column("patient_identifier", sa.Text(), server_default=""),
+            sa.Column("user_id", id_type, sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True),
+            sa.Column("patient_identifier", sa.Text(), server_default="", index=True),
             sa.Column("patient_name", sa.Text(), server_default=""),
             sa.Column("reason", sa.Text(), nullable=False),
-            sa.Column("preferred_date", sa.Text(), nullable=False),
+            sa.Column("preferred_date", sa.Text(), nullable=False, index=True),
             sa.Column("preferred_time", sa.Text(), server_default=""),
             sa.Column("notes", sa.Text(), nullable=False, server_default=""),
-            sa.Column("status", sa.Text(), nullable=False, server_default="CONFIRMED"),
+            sa.Column("status", sa.Text(), nullable=False, server_default="REQUESTED"),
             sa.Column("created_at", sa.Text(), nullable=False),
         )
 
@@ -176,7 +181,7 @@ def upgrade() -> None:
         op.create_table(
             "pdf_tokens",
             sa.Column("token", sa.Text(), primary_key=True),
-            sa.Column("report_number", sa.Text(), nullable=False),
+            sa.Column("report_number", sa.Text(), nullable=False, index=True),
             sa.Column("expires_at", sa.Text(), nullable=False),
         )
 
@@ -184,8 +189,8 @@ def upgrade() -> None:
         op.create_table(
             "doctor_reviews",
             sa.Column("id", id_type, primary_key=True, autoincrement=True),
-            sa.Column("patient_identifier", sa.Text(), nullable=False),
-            sa.Column("report_number", sa.Text(), nullable=True),
+            sa.Column("patient_identifier", sa.Text(), nullable=False, index=True),
+            sa.Column("report_number", sa.Text(), nullable=True, index=True),
             sa.Column("physician_name", sa.Text(), nullable=False),
             sa.Column("doctor_notes", sa.Text(), nullable=True),
             sa.Column("review_status", sa.Text(), nullable=False),
@@ -208,15 +213,15 @@ def upgrade() -> None:
             sa.Column("resource_id", sa.Text(), nullable=False, server_default=""),
             sa.Column("details_json", sa.Text(), nullable=False, server_default="{}"),
             sa.Column("ip_address", sa.Text(), nullable=False, server_default=""),
-            sa.Column("created_at", sa.Text(), nullable=False),
+            sa.Column("created_at", sa.Text(), nullable=False, index=True),
         )
 
     if "password_reset_codes" not in existing:
         op.create_table(
             "password_reset_codes",
             sa.Column("id", id_type, primary_key=True, autoincrement=True),
-            sa.Column("user_id", id_type, sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
-            sa.Column("email", sa.Text(), nullable=False),
+            sa.Column("user_id", id_type, sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True),
+            sa.Column("email", sa.Text(), nullable=False, index=True),
             sa.Column("code_hash", sa.Text(), nullable=False),
             sa.Column("expires_at", sa.Text(), nullable=False),
             sa.Column("used", sa.Integer(), nullable=False, server_default="0"),
@@ -228,7 +233,7 @@ def upgrade() -> None:
             "vascular_referrals",
             sa.Column("id", id_type, primary_key=True, autoincrement=True),
             sa.Column("referral_code", sa.Text(), nullable=False, unique=True),
-            sa.Column("patient_id", sa.Text(), nullable=False),
+            sa.Column("patient_id", sa.Text(), nullable=False, index=True),
             sa.Column("patient_name", sa.Text(), nullable=True),
             sa.Column("department", sa.Text(), nullable=False),
             sa.Column("department_label", sa.Text(), nullable=False),
@@ -244,9 +249,20 @@ def upgrade() -> None:
             sa.Column("created_at", sa.Text(), nullable=False),
         )
 
+    if "device_push_tokens" not in existing:
+        op.create_table(
+            "device_push_tokens",
+            sa.Column("id", id_type, primary_key=True, autoincrement=True),
+            sa.Column("user_id", id_type, sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True),
+            sa.Column("expo_push_token", sa.Text(), nullable=False, unique=True),
+            sa.Column("platform", sa.Text(), nullable=False, server_default="unknown"),
+            sa.Column("updated_at", sa.Text(), nullable=False),
+        )
+
 
 def downgrade() -> None:
     for tbl in (
+        "device_push_tokens",
         "vascular_referrals",
         "password_reset_codes",
         "clinical_audit_log",

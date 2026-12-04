@@ -15,7 +15,14 @@ import {
   Database,
   MapPin,
   CheckCircle2,
-  ArrowDownWideNarrow
+  ArrowDownWideNarrow,
+  RefreshCw,
+  Archive,
+  ArchiveRestore,
+  Plus,
+  Clock,
+  X,
+  ChevronLeft
 } from 'lucide-react'
 
 function formatPatientName(name) {
@@ -118,39 +125,172 @@ export default function MasterTriageQueue({
   selectedDate = 'ALL',
   onSelectDate,
   streamStatus,
+  showArchived = false,
+  onToggleShowArchived,
+  queueLoading = false,
+  queueError = '',
+  onRefreshQueue,
+  onArchivePatient,
+  onUnarchivePatient,
   onSelectPatient,
   onNewAssessment,
   onOpenArchitectureModal,
-  onUpdateAppointmentStatus
+  onUpdateAppointmentStatus,
+  onRescheduleAppointment,
+  onCreateAppointment
 }) {
   const [searchTerm, setSearchTerm] = useState('')
   const [activeFilter, setActiveFilter] = useState('all')
+  const [sortBy, setSortBy] = useState('severity') // 'severity' | 'newest' | 'area'
+  const [currentPage, setCurrentPage] = useState(1)
+  const PAGE_SIZE = 20
+
   const [showAllAppointments, setShowAllAppointments] = useState(false)
+  const [apptDateFilter, setApptDateFilter] = useState('')
+  const [apptStatusFilter, setApptStatusFilter] = useState('ALL')
   const [updatingApptId, setUpdatingApptId] = useState(null)
+  const [apptError, setApptError] = useState('')
+  const [archivingPatientId, setArchivingPatientId] = useState(null)
+
+  // Reschedule Appointment Modal state
+  const [rescheduleTarget, setRescheduleTarget] = useState(null)
+  const [rescheduleDate, setRescheduleDate] = useState('')
+  const [rescheduleTime, setRescheduleTime] = useState('')
+  const [rescheduleNotes, setRescheduleNotes] = useState('')
+  const [rescheduleSaving, setRescheduleSaving] = useState(false)
+
+  // Book Follow-Up Appointment Modal state
+  const [bookModalOpen, setBookModalOpen] = useState(false)
+  const [bookPatientId, setBookPatientId] = useState('')
+  const [bookPatientName, setBookPatientName] = useState('')
+  const [bookDate, setBookDate] = useState(() => {
+    const d = new Date()
+    d.setDate(d.getDate() + 7)
+    return d.toISOString().split('T')[0]
+  })
+  const [bookTime, setBookTime] = useState('10:00 AM')
+  const [bookReason, setBookReason] = useState('Diabetic Foot Follow-Up Review')
+  const [bookNotes, setBookNotes] = useState('')
+  const [bookSaving, setBookSaving] = useState(false)
+
+  const todayIso = new Date().toISOString().split('T')[0]
+
+  useEffect(() => {
+    setCurrentPage(1)
+  }, [searchTerm, activeFilter, sortBy, showArchived])
 
   const handleApptAction = async (e, apptId, nextStatus) => {
     e.stopPropagation()
     if (!onUpdateAppointmentStatus || !apptId) return
+    setApptError('')
     setUpdatingApptId(apptId)
     try {
       await onUpdateAppointmentStatus(apptId, nextStatus)
     } catch (err) {
-      console.error('Failed to update appointment status:', err)
+      setApptError(err?.message || 'Failed to update appointment status. Please retry.')
     } finally {
       setUpdatingApptId(null)
+    }
+  }
+
+  const openRescheduleModal = (e, appt) => {
+    e.stopPropagation()
+    setApptError('')
+    setRescheduleTarget(appt)
+    setRescheduleDate((appt.preferredDate || todayIso).slice(0, 10))
+    setRescheduleTime(appt.preferredTime || '10:00 AM')
+    setRescheduleNotes(appt.notes || '')
+  }
+
+  const handleConfirmReschedule = async (e) => {
+    e.preventDefault()
+    if (!rescheduleTarget?.id || !onRescheduleAppointment) return
+    setRescheduleSaving(true)
+    setApptError('')
+    try {
+      await onRescheduleAppointment(rescheduleTarget.id, {
+        preferredDate: rescheduleDate,
+        preferredTime: rescheduleTime,
+        notes: rescheduleNotes
+      })
+      setRescheduleTarget(null)
+    } catch (err) {
+      setApptError(err?.message || 'Could not reschedule appointment.')
+    } finally {
+      setRescheduleSaving(false)
+    }
+  }
+
+  const handleConfirmBookFollowUp = async (e) => {
+    e.preventDefault()
+    if (!onCreateAppointment || !bookDate) return
+    setBookSaving(true)
+    setApptError('')
+    try {
+      await onCreateAppointment({
+        patientIdentifier: bookPatientId.trim(),
+        patientName: bookPatientName.trim() || 'Clinic Patient',
+        preferredDate: bookDate,
+        preferredTime: bookTime.trim() || '10:00 AM',
+        reason: bookReason.trim() || 'Diabetic Foot Follow-Up Review',
+        notes: bookNotes.trim()
+      })
+      setBookModalOpen(false)
+      setBookPatientId('')
+      setBookPatientName('')
+      setBookNotes('')
+    } catch (err) {
+      setApptError(err?.message || 'Could not schedule follow-up appointment.')
+    } finally {
+      setBookSaving(false)
+    }
+  }
+
+  const handleArchiveToggle = async (e, patientItem) => {
+    e.stopPropagation()
+    if (!patientItem?.id) return
+    setArchivingPatientId(patientItem.id)
+    try {
+      if (showArchived || patientItem.isArchived) {
+        if (onUnarchivePatient) await onUnarchivePatient(patientItem.id)
+      } else {
+        if (onArchivePatient) await onArchivePatient(patientItem.id)
+      }
+    } catch (err) {
+      setApptError(err?.message || 'Could not update patient archive state.')
+    } finally {
+      setArchivingPatientId(null)
     }
   }
 
   const getAppointmentBadgeClass = (rawStatus) => {
     const s = String(rawStatus || 'REQUESTED').toUpperCase()
     if (s === 'CONFIRMED') return 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200/80 dark:border-emerald-800/60'
+    if (s === 'RESCHEDULED') return 'bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 border-sky-200/80 dark:border-sky-800/60'
     if (s === 'COMPLETED') return 'bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 border-teal-200/80 dark:border-teal-800/60'
     if (s === 'CANCELLED') return 'bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border-rose-200/80 dark:border-rose-800/60'
     return 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border-amber-200/80 dark:border-amber-800/60'
   }
 
-  // Always sorted by SINBAD severity score descending
-  const sortedCases = [...cases].sort((a, b) => (b.calculatedSinbad || 0) - (a.calculatedSinbad || 0))
+  const filteredAppointments = appointments.filter((appt) => {
+    const st = String(appt.status || 'REQUESTED').toUpperCase()
+    if (apptStatusFilter !== 'ALL' && st !== apptStatusFilter) return false
+    if (apptDateFilter && !String(appt.preferredDate || '').startsWith(apptDateFilter)) return false
+    return true
+  })
+
+  // Sort cases according to clinician selection
+  const sortedCases = [...cases].sort((a, b) => {
+    if (sortBy === 'newest') {
+      return String(b.timestamp || b.generatedAt || '').localeCompare(String(a.timestamp || a.generatedAt || ''))
+    }
+    if (sortBy === 'area') {
+      return Number(b.woundAreaCm2 || 0) - Number(a.woundAreaCm2 || 0)
+    }
+    const diff = (b.calculatedSinbad || 0) - (a.calculatedSinbad || 0)
+    if (diff !== 0) return diff
+    return String(b.timestamp || b.generatedAt || '').localeCompare(String(a.timestamp || a.generatedAt || ''))
+  })
 
   const criticalCount = sortedCases.filter((c) => (c.calculatedSinbad || 0) >= 4).length
   const infectedCount = sortedCases.filter((c) => (c.infectionRiskPercent || 0) >= 60).length
@@ -162,6 +302,7 @@ export default function MasterTriageQueue({
   const modRiskCases = sortedCases.filter((c) => (c.calculatedSinbad || 0) >= 2 && (c.calculatedSinbad || 0) <= 3)
   const urgentRiskCases = sortedCases.filter((c) => (c.calculatedSinbad || 0) >= 4)
   const verifiedCasesCount = sortedCases.filter((c) => Boolean(c.verifiedByDoctor)).length
+  const reverifyCount = sortedCases.filter((c) => Boolean(c.reverificationRequested)).length
 
   const totalCount = sortedCases.length
   const lowPercent = totalCount > 0 ? Math.round((lowRiskCases.length / totalCount) * 100) : 0
@@ -173,16 +314,28 @@ export default function MasterTriageQueue({
   const modArc = totalCount > 0 ? (modRiskCases.length / totalCount) * DONUT_C : 0
   const urgentArc = totalCount > 0 ? (urgentRiskCases.length / totalCount) * DONUT_C : 0
 
+  const qLower = searchTerm.trim().toLowerCase()
   const filteredQueue = sortedCases.filter((item) => {
     const matchesSearch =
-      item.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      item.id.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      item.locationLabel.toLowerCase().includes(searchTerm.toLowerCase())
+      !qLower ||
+      String(item.name || '').toLowerCase().includes(qLower) ||
+      String(item.id || '').toLowerCase().includes(qLower) ||
+      String(item.locationLabel || '').toLowerCase().includes(qLower)
 
-    if (activeFilter === 'critical') return matchesSearch && (item.calculatedSinbad >= 4)
-    if (activeFilter === 'moderate') return matchesSearch && (item.calculatedSinbad >= 2 && item.calculatedSinbad < 4)
-    return matchesSearch
+    if (!matchesSearch) return false
+    const sc = Number(item.calculatedSinbad || 0)
+    if (activeFilter === 'critical') return sc >= 4
+    if (activeFilter === 'moderate') return sc >= 2 && sc < 4
+    if (activeFilter === 'low') return sc < 2
+    if (activeFilter === 'pending') return !item.verifiedByDoctor
+    if (activeFilter === 'verified') return Boolean(item.verifiedByDoctor)
+    if (activeFilter === 'reverify') return Boolean(item.reverificationRequested)
+    return true
   })
+
+  const totalPages = Math.max(1, Math.ceil(filteredQueue.length / PAGE_SIZE))
+  const safePage = Math.min(currentPage, totalPages)
+  const pagedQueue = filteredQueue.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE)
 
   const [currentTime, setCurrentTime] = useState(new Date())
 
@@ -215,31 +368,95 @@ export default function MasterTriageQueue({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="text-xs sm:text-sm font-bold text-[#12464e] dark:text-[#aceba7] flex items-center gap-2">
               <Calendar className="w-4 h-4 text-[#12464e] dark:text-[#aceba7]" />
-              <span>Patient-Booked Clinic Appointments</span>
+              <span>Clinic Appointments Schedule</span>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="date"
+                value={apptDateFilter}
+                onChange={(e) => setApptDateFilter(e.target.value)}
+                aria-label="Filter appointments by date"
+                className="text-[11px] font-mono px-2 py-1 rounded-lg bg-white dark:bg-[#141e18] border border-[#12464e]/20 text-slate-700 dark:text-slate-200"
+              />
+              {apptDateFilter && (
+                <button
+                  type="button"
+                  onClick={() => setApptDateFilter('')}
+                  className="text-[10.5px] font-bold px-2 py-1 rounded-lg bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200 cursor-pointer"
+                >
+                  All Dates
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setApptDateFilter(apptDateFilter === todayIso ? '' : todayIso)}
+                className={`text-[10.5px] font-bold px-2.5 py-1 rounded-lg border cursor-pointer ${
+                  apptDateFilter === todayIso
+                    ? 'bg-[#12464e] text-white border-[#12464e]'
+                    : 'bg-white dark:bg-[#141e18] border-[#12464e]/20 text-[#12464e] dark:text-[#aceba7]'
+                }`}
+              >
+                Today
+              </button>
+              <select
+                value={apptStatusFilter}
+                onChange={(e) => setApptStatusFilter(e.target.value)}
+                aria-label="Filter appointments by status"
+                className="text-[11px] font-bold px-2 py-1 rounded-lg bg-white dark:bg-[#141e18] border border-[#12464e]/20 text-slate-700 dark:text-slate-200"
+              >
+                <option value="ALL">All Statuses</option>
+                <option value="REQUESTED">Requested</option>
+                <option value="CONFIRMED">Confirmed</option>
+                <option value="RESCHEDULED">Rescheduled</option>
+                <option value="COMPLETED">Completed</option>
+                <option value="CANCELLED">Cancelled</option>
+              </select>
+              {onCreateAppointment && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setApptError('')
+                    setBookModalOpen(true)
+                  }}
+                  className="inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-1 rounded-lg bg-[#12464e] hover:opacity-90 text-white cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" />
+                  <span>Book Follow-Up</span>
+                </button>
+              )}
               <span className="text-[11px] font-mono font-bold px-2.5 py-0.5 rounded-full bg-[#12464e]/10 dark:bg-[#aceba7]/15 text-[#12464e] dark:text-[#aceba7]">
-                {appointments.length} total
+                {filteredAppointments.length} shown
               </span>
-              {appointments.length > 6 && (
+              {filteredAppointments.length > 6 && (
                 <button
                   type="button"
                   onClick={() => setShowAllAppointments((prev) => !prev)}
                   className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-white dark:bg-[#141e18] border border-[#12464e]/20 text-[#12464e] dark:text-[#aceba7] hover:bg-slate-100 cursor-pointer"
                 >
-                  {showAllAppointments ? 'Show Top 6' : `View All (${appointments.length})`}
+                  {showAllAppointments ? 'Show Top 6' : `View All (${filteredAppointments.length})`}
                 </button>
               )}
             </div>
           </div>
 
-          {appointments.length === 0 ? (
+          {apptError && (
+            <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs font-semibold flex items-center justify-between gap-2">
+              <span>{apptError}</span>
+              <button type="button" onClick={() => setApptError('')} className="cursor-pointer p-0.5">
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {filteredAppointments.length === 0 ? (
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              No upcoming clinic appointments booked by patients yet. New bookings from the mobile app or patient portal appear here automatically.
+              {appointments.length === 0
+                ? 'No upcoming clinic appointments booked yet. Patient requests and doctor-scheduled follow-ups appear here live.'
+                : 'No appointments match the selected date or status filter.'}
             </p>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 max-h-80 overflow-y-auto pr-1">
-              {(showAllAppointments ? appointments : appointments.slice(0, 6)).map((appt) => {
+              {(showAllAppointments ? filteredAppointments : filteredAppointments.slice(0, 6)).map((appt) => {
                 const apptPid = appt.patientId || appt.patientIdentifier || ''
                 const apptName = appt.name || appt.patientName || apptPid || 'Patient'
                 const statusUpper = String(appt.status || 'REQUESTED').toUpperCase()
@@ -272,7 +489,7 @@ export default function MasterTriageQueue({
                   </div>
 
                   {onUpdateAppointmentStatus && appt.id && statusUpper !== 'CANCELLED' && statusUpper !== 'COMPLETED' && (
-                    <div className="flex items-center gap-1.5 pt-1.5 border-t border-slate-100 dark:border-white/5">
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1.5 border-t border-slate-100 dark:border-white/5">
                       {statusUpper !== 'CONFIRMED' && (
                         <button
                           type="button"
@@ -281,6 +498,16 @@ export default function MasterTriageQueue({
                           className="flex-1 text-[10px] font-bold px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 cursor-pointer"
                         >
                           Confirm
+                        </button>
+                      )}
+                      {onRescheduleAppointment && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={(e) => openRescheduleModal(e, appt)}
+                          className="text-[10px] font-bold px-2 py-1 rounded-lg bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800 hover:bg-sky-100 disabled:opacity-50 cursor-pointer"
+                        >
+                          Reschedule
                         </button>
                       )}
                       <button
@@ -497,54 +724,104 @@ export default function MasterTriageQueue({
         </div>
       </div>
 
-      {/* 3. Filter and Search Bar */}
-      <div className="relative z-10 glass-panel-luxury p-4 rounded-3xl shadow-xs flex flex-col sm:flex-row items-center justify-between gap-4">
-        <div className="relative w-full sm:w-96">
-          <Search className="w-4 h-4 text-slate-400 absolute left-4 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            placeholder="Filter by patient name, MRN, ulcer site..."
-            value={searchTerm}
-            onChange={(e) => setSearchTerm(e.target.value)}
-            className="w-full pl-11 pr-4 py-2.5 rounded-2xl border border-slate-200 dark:border-[#223229] dark:bg-[#15221b] dark:text-white text-xs focus:outline-hidden focus:border-[#aceba7] focus:ring-1 focus:ring-[#aceba7] font-medium transition-all"
-          />
+      {/* 3. Filter, Sort & Archive Controls Bar */}
+      <div className="relative z-10 glass-panel-luxury p-4 rounded-3xl shadow-xs flex flex-col gap-3">
+        <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
+          <div className="relative w-full md:w-96">
+            <Search className="w-4 h-4 text-slate-400 absolute left-4 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              placeholder="Filter by patient name, MRN, ulcer site..."
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+              className="w-full pl-11 pr-4 py-2.5 rounded-2xl border border-slate-200 dark:border-[#223229] dark:bg-[#15221b] dark:text-white text-xs focus:outline-hidden focus:border-[#aceba7] focus:ring-1 focus:ring-[#aceba7] font-medium transition-all"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 justify-end">
+            <select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value)}
+              aria-label="Sort triage queue"
+              className="px-3 py-2 rounded-xl border border-slate-200 dark:border-[#223229] bg-white dark:bg-[#15221b] text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
+            >
+              <option value="severity">Sort: SINBAD Severity</option>
+              <option value="newest">Sort: Newest Scan</option>
+              <option value="area">Sort: Largest Wound Area</option>
+            </select>
+
+            {onToggleShowArchived && (
+              <button
+                type="button"
+                onClick={() => onToggleShowArchived(!showArchived)}
+                className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
+                  showArchived
+                    ? 'bg-amber-600 text-white border-amber-600'
+                    : 'bg-white dark:bg-[#15221b] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-[#223229] hover:border-[#12464e]/40'
+                }`}
+              >
+                <Archive className="w-3.5 h-3.5" />
+                <span>{showArchived ? 'Viewing Archived' : 'Archived Cases'}</span>
+              </button>
+            )}
+
+            {onRefreshQueue && (
+              <button
+                type="button"
+                disabled={queueLoading}
+                onClick={onRefreshQueue}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-white dark:bg-[#15221b] text-[#12464e] dark:text-[#aceba7] border border-slate-200 dark:border-[#223229] hover:border-[#12464e]/40 disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${queueLoading ? 'animate-spin' : ''}`} />
+                <span>Refresh</span>
+              </button>
+            )}
+          </div>
         </div>
 
-        <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
-          <div className="flex items-center gap-1 bg-[#12464e]/5 dark:bg-[#15221b] p-1.5 rounded-2xl border border-[#12464e]/10 dark:border-[#223229]">
+        <div className="flex flex-wrap items-center gap-1.5 bg-[#12464e]/5 dark:bg-[#15221b] p-1.5 rounded-2xl border border-[#12464e]/10 dark:border-[#223229]">
+          {[
+            { id: 'all', label: `All (${sortedCases.length})`, activeClass: 'bg-[#12464e] dark:bg-[#aceba7] text-white dark:text-[#0e120f]' },
+            { id: 'critical', label: `Critical ≥4 (${urgentRiskCases.length})`, activeClass: 'bg-rose-600 text-white' },
+            { id: 'moderate', label: `Moderate 2–3 (${modRiskCases.length})`, activeClass: 'bg-amber-600 text-white' },
+            { id: 'low', label: `Low 0–1 (${lowRiskCases.length})`, activeClass: 'bg-emerald-600 text-white' },
+            { id: 'pending', label: `Pending (${totalCount - verifiedCasesCount})`, activeClass: 'bg-sky-700 text-white' },
+            { id: 'verified', label: `Verified (${verifiedCasesCount})`, activeClass: 'bg-teal-700 text-white' },
+            { id: 'reverify', label: `Re-Verify (${reverifyCount})`, activeClass: 'bg-amber-700 text-white' }
+          ].map((f) => (
             <button
-              onClick={() => setActiveFilter('all')}
-              className={`px-4 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-                activeFilter === 'all'
-                  ? 'bg-[#12464e] dark:bg-[#aceba7] text-white dark:text-[#0e120f] shadow-xs'
+              key={f.id}
+              type="button"
+              onClick={() => setActiveFilter(f.id)}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                activeFilter === f.id
+                  ? `${f.activeClass} shadow-xs`
                   : 'text-slate-600 dark:text-slate-400 hover:text-[#12464e] dark:hover:text-white'
               }`}
             >
-              All Cases ({sortedCases.length})
+              {f.label}
             </button>
-            <button
-              onClick={() => setActiveFilter('critical')}
-              className={`px-4 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-                activeFilter === 'critical'
-                  ? 'bg-rose-600 text-white shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-rose-500'
-              }`}
-            >
-              Critical (≥4)
-            </button>
-            <button
-              onClick={() => setActiveFilter('moderate')}
-              className={`px-4 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-                activeFilter === 'moderate'
-                  ? 'bg-amber-600 text-white shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-amber-500'
-              }`}
-            >
-              Moderate (2-3)
-            </button>
-          </div>
+          ))}
         </div>
       </div>
+
+      {queueError && (
+        <div className="relative z-10 p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs font-bold flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>{queueError}</span>
+          </div>
+          {onRefreshQueue && (
+            <button
+              type="button"
+              onClick={onRefreshQueue}
+              className="px-3 py-1.5 rounded-xl bg-rose-600 text-white text-xs font-bold cursor-pointer"
+            >
+              Retry Connection
+            </button>
+          )}
+        </div>
+      )}
 
       {/* 4. Master Triage Patient Queue Table */}
       <div className="relative z-10 bg-white/95 dark:bg-[#111914]/95 backdrop-blur-xl rounded-3xl shadow-[0_14px_40px_-16px_rgba(18,70,78,0.16)] overflow-hidden border border-[#12464e]/12 dark:border-[#223229]">
@@ -579,16 +856,24 @@ export default function MasterTriageQueue({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100/90 dark:divide-[#1e2d24]">
-              {filteredQueue.length === 0 ? (
+              {queueLoading && filteredQueue.length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="px-6 py-12 text-center text-xs text-slate-500 dark:text-slate-400">
+                    Synchronizing live clinical triage queue...
+                  </td>
+                </tr>
+              ) : filteredQueue.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="px-6 py-12 text-center">
                     <div className="flex flex-col items-center justify-center gap-2 text-slate-500 dark:text-slate-400">
                       <p className="text-sm font-bold text-slate-700 dark:text-slate-200">
-                        No patients match the current triage filter
+                        {showArchived ? 'No archived patient cases found' : 'No patients match the current triage filter'}
                       </p>
                       <p className="text-xs max-w-md">
                         {searchTerm || activeFilter !== 'all'
                           ? 'Try clearing your search query or switching back to All Cases.'
+                          : showArchived
+                          ? 'Discharged or archived patient charts will appear here.'
                           : 'Incoming patient screenings and clinic intakes will appear here in real time.'}
                       </p>
                       {(searchTerm || activeFilter !== 'all') && (
@@ -606,7 +891,8 @@ export default function MasterTriageQueue({
                     </div>
                   </td>
                 </tr>
-              ) : filteredQueue.map((item, index) => {
+              ) : pagedQueue.map((item, pageIdx) => {
+                const index = (safePage - 1) * PAGE_SIZE + pageIdx
                 const score = Math.max(0, Math.min(6, item.calculatedSinbad || 0))
                 const isUrgent = score >= 4
                 const isModerate = score >= 2 && score < 4
@@ -803,18 +1089,35 @@ export default function MasterTriageQueue({
                       </span>
                     </td>
 
-                    {/* Action Button */}
+                    {/* Action Buttons */}
                     <td className="pl-3 pr-6 py-4 text-right">
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          onSelectPatient(item.id)
-                        }}
-                        className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-xl bg-[#12464e]/8 dark:bg-[#aceba7]/15 text-[#12464e] dark:text-[#aceba7] group-hover:bg-[#12464e] group-hover:text-white dark:group-hover:bg-[#aceba7] dark:group-hover:text-[#0e120f] font-bold text-xs border border-[#12464e]/15 dark:border-[#aceba7]/25 transition-all duration-200 cursor-pointer shadow-2xs"
-                      >
-                        <span>Examine</span>
-                        <ChevronRight className="w-3.5 h-3.5 transition-transform duration-200 group-hover:translate-x-0.5" />
-                      </button>
+                      <div className="inline-flex items-center gap-1.5">
+                        {(onArchivePatient || onUnarchivePatient) && (
+                          <button
+                            type="button"
+                            disabled={archivingPatientId === item.id}
+                            onClick={(e) => handleArchiveToggle(e, item)}
+                            title={showArchived || item.isArchived ? 'Restore to Active Queue' : 'Archive / Discharge Patient'}
+                            className="p-1.5 rounded-xl bg-slate-100 dark:bg-[#16231c] text-slate-500 dark:text-slate-300 hover:bg-amber-100 hover:text-amber-700 dark:hover:bg-amber-950/60 dark:hover:text-amber-300 border border-slate-200/80 dark:border-[#24352b] transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            {showArchived || item.isArchived ? (
+                              <ArchiveRestore className="w-3.5 h-3.5" />
+                            ) : (
+                              <Archive className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        )}
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            onSelectPatient(item.id)
+                          }}
+                          className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-xl bg-[#12464e]/8 dark:bg-[#aceba7]/15 text-[#12464e] dark:text-[#aceba7] group-hover:bg-[#12464e] group-hover:text-white dark:group-hover:bg-[#aceba7] dark:group-hover:text-[#0e120f] font-bold text-xs border border-[#12464e]/15 dark:border-[#aceba7]/25 transition-all duration-200 cursor-pointer shadow-2xs"
+                        >
+                          <span>Examine</span>
+                          <ChevronRight className="w-3.5 h-3.5 transition-transform duration-200 group-hover:translate-x-0.5" />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 )
@@ -822,7 +1125,249 @@ export default function MasterTriageQueue({
             </tbody>
           </table>
         </div>
+
+        {/* Pagination Footer */}
+        {totalPages > 1 && (
+          <div className="px-6 py-3.5 border-t border-[#12464e]/10 dark:border-[#223229] flex items-center justify-between text-xs bg-slate-50/70 dark:bg-[#131d17]">
+            <span className="text-slate-500 dark:text-slate-400 font-medium">
+              Showing {(safePage - 1) * PAGE_SIZE + 1}–{Math.min(safePage * PAGE_SIZE, filteredQueue.length)} of {filteredQueue.length} patients
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={safePage <= 1}
+                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-white dark:bg-[#15221b] border border-slate-200 dark:border-[#223229] font-bold text-slate-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                <span>Prev</span>
+              </button>
+              <span className="font-mono font-bold text-[#12464e] dark:text-[#aceba7] px-2">
+                {safePage} / {totalPages}
+              </span>
+              <button
+                type="button"
+                disabled={safePage >= totalPages}
+                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-white dark:bg-[#15221b] border border-slate-200 dark:border-[#223229] font-bold text-slate-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer"
+              >
+                <span>Next</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
       </div>
+
+      {/* Reschedule Appointment Modal */}
+      {rescheduleTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setRescheduleTarget(null)}
+        >
+          <form
+            onSubmit={handleConfirmReschedule}
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white dark:bg-[#0e1511] rounded-3xl max-w-md w-full p-6 border border-slate-200 dark:border-[#223229] shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-extrabold text-[#12464e] dark:text-white flex items-center gap-2">
+                <Clock className="w-4 h-4 text-[#12464e] dark:text-[#aceba7]" />
+                <span>Reschedule Visit — {formatPatientName(rescheduleTarget.name || rescheduleTarget.patientId)}</span>
+              </h3>
+              <button type="button" onClick={() => setRescheduleTarget(null)} className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div>
+                <label className="block font-bold text-slate-600 dark:text-slate-300 mb-1">New Date</label>
+                <input
+                  type="date"
+                  required
+                  min={todayIso}
+                  value={rescheduleDate}
+                  onChange={(e) => setRescheduleDate(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-[#223229] bg-slate-50 dark:bg-[#15221b] text-slate-900 dark:text-white font-semibold"
+                />
+              </div>
+              <div>
+                <label className="block font-bold text-slate-600 dark:text-slate-300 mb-1">Time Slot</label>
+                <input
+                  type="text"
+                  value={rescheduleTime}
+                  onChange={(e) => setRescheduleTime(e.target.value)}
+                  placeholder="10:30 AM"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-[#223229] bg-slate-50 dark:bg-[#15221b] text-slate-900 dark:text-white font-semibold"
+                />
+              </div>
+            </div>
+
+            <div className="text-xs">
+              <label className="block font-bold text-slate-600 dark:text-slate-300 mb-1">Clinic Notes</label>
+              <textarea
+                rows={2}
+                value={rescheduleNotes}
+                onChange={(e) => setRescheduleNotes(e.target.value)}
+                placeholder="Instructions or reason for reschedule..."
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-[#223229] bg-slate-50 dark:bg-[#15221b] text-slate-900 dark:text-white"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRescheduleTarget(null)}
+                className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/5 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={rescheduleSaving}
+                className="px-5 py-2 rounded-xl text-xs font-bold bg-[#12464e] text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              >
+                {rescheduleSaving ? 'Saving...' : 'Save Reschedule'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Book Follow-Up Appointment Modal */}
+      {bookModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setBookModalOpen(false)}
+        >
+          <form
+            onSubmit={handleConfirmBookFollowUp}
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white dark:bg-[#0e1511] rounded-3xl max-w-md w-full p-6 border border-slate-200 dark:border-[#223229] shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-extrabold text-[#12464e] dark:text-white flex items-center gap-2">
+                <Calendar className="w-4 h-4 text-[#12464e] dark:text-[#aceba7]" />
+                <span>Book Confirmed Follow-Up Visit</span>
+              </h3>
+              <button type="button" onClick={() => setBookModalOpen(false)} className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {sortedCases.length > 0 && (
+              <div className="text-xs">
+                <label className="block font-bold text-slate-600 dark:text-slate-300 mb-1">Select Patient from Queue</label>
+                <select
+                  value={bookPatientId}
+                  onChange={(e) => {
+                    const pid = e.target.value
+                    setBookPatientId(pid)
+                    const found = sortedCases.find((c) => c.id === pid)
+                    if (found) setBookPatientName(found.name || '')
+                  }}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-[#223229] bg-slate-50 dark:bg-[#15221b] text-slate-900 dark:text-white font-semibold"
+                >
+                  <option value="">-- Or enter manually below --</option>
+                  {sortedCases.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {formatPatientName(c.name)} ({c.id})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div>
+                <label className="block font-bold text-slate-600 dark:text-slate-300 mb-1">Patient Name</label>
+                <input
+                  type="text"
+                  required
+                  value={bookPatientName}
+                  onChange={(e) => setBookPatientName(e.target.value)}
+                  placeholder="Patient full name"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-[#223229] bg-slate-50 dark:bg-[#15221b] text-slate-900 dark:text-white font-semibold"
+                />
+              </div>
+              <div>
+                <label className="block font-bold text-slate-600 dark:text-slate-300 mb-1">MRN / Patient ID</label>
+                <input
+                  type="text"
+                  value={bookPatientId}
+                  onChange={(e) => setBookPatientId(e.target.value)}
+                  placeholder="PT-... or DFU-..."
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-[#223229] bg-slate-50 dark:bg-[#15221b] text-slate-900 dark:text-white font-mono"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div>
+                <label className="block font-bold text-slate-600 dark:text-slate-300 mb-1">Visit Date</label>
+                <input
+                  type="date"
+                  required
+                  min={todayIso}
+                  value={bookDate}
+                  onChange={(e) => setBookDate(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-[#223229] bg-slate-50 dark:bg-[#15221b] text-slate-900 dark:text-white font-semibold"
+                />
+              </div>
+              <div>
+                <label className="block font-bold text-slate-600 dark:text-slate-300 mb-1">Time Slot</label>
+                <input
+                  type="text"
+                  value={bookTime}
+                  onChange={(e) => setBookTime(e.target.value)}
+                  placeholder="10:00 AM"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-[#223229] bg-slate-50 dark:bg-[#15221b] text-slate-900 dark:text-white font-semibold"
+                />
+              </div>
+            </div>
+
+            <div className="text-xs">
+              <label className="block font-bold text-slate-600 dark:text-slate-300 mb-1">Reason for Visit</label>
+              <input
+                type="text"
+                required
+                value={bookReason}
+                onChange={(e) => setBookReason(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-[#223229] bg-slate-50 dark:bg-[#15221b] text-slate-900 dark:text-white"
+              />
+            </div>
+
+            <div className="text-xs">
+              <label className="block font-bold text-slate-600 dark:text-slate-300 mb-1">Notes (Visible to Patient)</label>
+              <textarea
+                rows={2}
+                value={bookNotes}
+                onChange={(e) => setBookNotes(e.target.value)}
+                placeholder="Bring offloading footwear and blood glucose log..."
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-[#223229] bg-slate-50 dark:bg-[#15221b] text-slate-900 dark:text-white"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setBookModalOpen(false)}
+                className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/5 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={bookSaving}
+                className="px-5 py-2 rounded-xl text-xs font-bold bg-[#12464e] text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              >
+                {bookSaving ? 'Scheduling...' : 'Confirm & Sync to Mobile'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   )
 }

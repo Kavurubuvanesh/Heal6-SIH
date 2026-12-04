@@ -56,29 +56,39 @@ def _sha256_file(path: Path) -> str:
 
 def _download_file(url: str, target: Path, expected_sha256: str = "") -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.with_suffix(target.suffix + ".downloading")
+    # Per-PID temp file avoids collisions when multiple workers boot concurrently
+    tmp_path = target.with_suffix(target.suffix + f".{os.getpid()}.downloading")
     logger.info(f"Downloading model weight {target.name} from {url}")
     headers = {}
     bearer = (os.getenv("HEAL6_MODELS_AUTH_TOKEN") or "").strip()
     if bearer:
         headers["Authorization"] = f"Bearer {bearer}"
 
-    with httpx.Client(timeout=300.0, follow_redirects=True) as client:
-        with client.stream("GET", url, headers=headers) as resp:
-            if resp.status_code != 200:
-                raise RuntimeError(f"Failed to download {target.name} (HTTP {resp.status_code})")
-            with tmp_path.open("wb") as out:
-                for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
-                    out.write(chunk)
+    try:
+        with httpx.Client(timeout=300.0, follow_redirects=True) as client:
+            with client.stream("GET", url, headers=headers) as resp:
+                if resp.status_code != 200:
+                    raise RuntimeError(f"Failed to download {target.name} (HTTP {resp.status_code})")
+                ctype = (resp.headers.get("content-type") or "").lower()
+                if "text/html" in ctype or "application/json" in ctype:
+                    raise RuntimeError(f"Unexpected content-type '{ctype}' downloading {target.name} (likely auth/404 page)")
+                with tmp_path.open("wb") as out:
+                    for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
+                        out.write(chunk)
 
-    if expected_sha256:
-        actual = _sha256_file(tmp_path)
-        if actual.lower() != expected_sha256.strip().lower():
-            tmp_path.unlink(missing_ok=True)
-            raise RuntimeError(f"SHA-256 mismatch for {target.name}: expected {expected_sha256}, got {actual}")
+        if tmp_path.stat().st_size < 1_000_000:
+            raise RuntimeError(f"Downloaded weight {target.name} is suspiciously small ({tmp_path.stat().st_size} bytes)")
 
-    tmp_path.replace(target)
-    logger.info(f"Provisioned model weight {target.name} ({target.stat().st_size:,} bytes)")
+        if expected_sha256:
+            actual = _sha256_file(tmp_path)
+            if actual.lower() != expected_sha256.strip().lower():
+                raise RuntimeError(f"SHA-256 mismatch for {target.name}: expected {expected_sha256}, got {actual}")
+
+        tmp_path.replace(target)
+        logger.info(f"Provisioned model weight {target.name} ({target.stat().st_size:,} bytes)")
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def ensure_models_present() -> Dict[str, Any]:

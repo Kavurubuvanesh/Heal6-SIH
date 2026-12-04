@@ -12,16 +12,25 @@ import AppointmentModal from './components/AppointmentModal'
 import ReverifyModal from './components/ReverifyModal'
 import ToolkitModal from './components/ToolkitModal'
 import ScannerCropperModal from './components/ScannerCropperModal'
-import { CloudArrowUp, Camera, Crop } from '@phosphor-icons/react'
+import { CloudArrowUp, Camera, Crop, Key, Copy, Check, SignIn, X } from '@phosphor-icons/react'
 
 import {
   submitPatientDiagnostic,
   fetchPatientDoctorReview,
   fetchPatientReferrals,
   fetchFreshPdfLink,
+  fetchFreshImageLink,
   fetchPatientAppointments,
   cancelPatientAppointment,
-  setPatientSessionToken
+  setPatientSessionToken,
+  lookupWalkinReport,
+  loginPatientAccount,
+  fetchAuthenticatedReports,
+  saveActiveWebReportState,
+  loadActiveWebReportState,
+  clearActiveWebReportState,
+  getSavedWebPatientUser,
+  setSavedWebPatientUser
 } from "./services/api"
 import { runEdgeInference } from "./services/edgeInference"
 import {
@@ -60,7 +69,7 @@ export default function App() {
   const [consentAccepted, setConsentAccepted] = useState(false)
   const [reportMetadata, setReportMetadata] = useState({ id: '', date: '' })
 
-  // --- MODAL STATES ---
+  // --- MODAL & RECOVERY STATES ---
   const [isScannerOpen, setIsScannerOpen] = useState(false)
   const [isScheduleOpen, setIsScheduleOpen] = useState(false)
   const [isAppointmentOpen, setIsAppointmentOpen] = useState(false)
@@ -71,6 +80,55 @@ export default function App() {
   const [confirmedAppointment, setConfirmedAppointment] = useState(null)
   const [appointmentsList, setAppointmentsList] = useState([])
   const [vascularReferrals, setVascularReferrals] = useState([])
+
+  // Persistent session recovery, signed-in mobile account, retry choice & inline banners
+  const [isRecoveryModalOpen, setIsRecoveryModalOpen] = useState(false)
+  const [recoveryTab, setRecoveryTab] = useState('code') // 'code' | 'account'
+  const [lookupReportNo, setLookupReportNo] = useState('')
+  const [lookupCodeInput, setLookupCodeInput] = useState('')
+  const [loginEmail, setLoginEmail] = useState('')
+  const [loginPassword, setLoginPassword] = useState('')
+  const [recoveryBusy, setRecoveryBusy] = useState(false)
+  const [recoveryError, setRecoveryError] = useState('')
+  const [webAccountUser, setWebAccountUser] = useState(() => getSavedWebPatientUser())
+  const [accountReports, setAccountReports] = useState([])
+  const [copiedCode, setCopiedCode] = useState(false)
+  const [isRefreshingStatus, setIsRefreshingStatus] = useState(false)
+  const [confirmNewScanOpen, setConfirmNewScanOpen] = useState(false)
+  const [cloudUploadError, setCloudUploadError] = useState('')
+  const [inlineNotice, setInlineNotice] = useState(null) // { type: 'info' | 'error' | 'success', text: string }
+
+  const showNotice = (type, text) => {
+    setInlineNotice({ type, text })
+    setTimeout(() => setInlineNotice(null), 5000)
+  }
+
+  // Hydrate previously active report on page reload / mobile tab switch so walk-in patients NEVER lose reports
+  useEffect(() => {
+    const saved = loadActiveWebReportState()
+    if (!saved || !saved.aiReport) return
+    setAiReport(saved.aiReport)
+    if (saved.formData) setFormData((prev) => ({ ...prev, ...saved.formData }))
+    if (saved.reportMetadata) setReportMetadata(saved.reportMetadata)
+    if (saved.imagePreview) setImagePreview(saved.imagePreview)
+    setAppState('report')
+
+    const repNum = saved.aiReport.reportNumber || saved.aiReport.report_number
+    if (repNum && !saved.aiReport.isOfflineEdge) {
+      fetchFreshImageLink(repNum)
+        .then((freshImgUrl) => {
+          if (freshImgUrl) setImagePreview(freshImgUrl)
+        })
+        .catch(() => {})
+    }
+  }, [])
+
+  // Persist active report whenever report state updates
+  useEffect(() => {
+    if (appState === 'report' && aiReport) {
+      saveActiveWebReportState({ aiReport, formData, reportMetadata, imagePreview })
+    }
+  }, [appState, aiReport, formData, reportMetadata, imagePreview])
 
   const promoteSyncedCloudReport = (syncRes) => {
     const syncedResults = syncRes?.syncedResults || []
@@ -111,7 +169,7 @@ export default function App() {
 
   const handleManualSync = async () => {
     if (!isOnline) {
-      alert("Cannot sync: device is currently offline.")
+      showNotice('error', 'Cannot sync while offline. Reconnect to mobile data or Wi-Fi and retry.')
       return
     }
     setIsSyncing(true)
@@ -120,33 +178,185 @@ export default function App() {
       promoteSyncedCloudReport(res)
       const remaining = await getPendingSyncCount()
       setPendingSyncCount(remaining)
-      alert(`Cloud Synchronization Complete: ${res.synced} of ${res.count} records synced.`)
+      showNotice('success', `Cloud sync complete: ${res.synced} of ${res.count} screening(s) transmitted.`)
     } catch (err) {
-      alert(`Sync failed: ${err.message}`)
+      showNotice('error', `Sync failed: ${err.message}`)
     } finally {
       setIsSyncing(false)
     }
   }
 
+  // iOS Safari-safe PDF Download: open blank tab synchronously BEFORE awaiting signed PDF link!
   const handleDownloadOfficialPdf = async () => {
     if (patientData.isOfflineEdge) {
       window.print()
       return
     }
     const repNum = aiReport?.reportNumber || aiReport?.report_number
-    if (repNum) {
-      const freshUrl = await fetchFreshPdfLink(repNum).catch(() => null)
-      if (freshUrl) {
-        window.open(freshUrl, '_blank', 'noopener,noreferrer')
+    const fallbackSigned = aiReport?.pdfUrl || aiReport?.pdf_url
+    const popup = window.open('', '_blank', 'noopener')
+    try {
+      if (repNum) {
+        const freshUrl = await fetchFreshPdfLink(repNum).catch(() => null)
+        if (freshUrl) {
+          if (popup && !popup.closed) {
+            popup.location.href = freshUrl
+          } else {
+            window.location.assign(freshUrl)
+          }
+          return
+        }
+      }
+      if (fallbackSigned && fallbackSigned.includes('token=')) {
+        if (popup && !popup.closed) {
+          popup.location.href = fallbackSigned
+        } else {
+          window.location.assign(fallbackSigned)
+        }
         return
       }
+      if (popup && !popup.closed) popup.close()
+      window.print()
+    } catch {
+      if (popup && !popup.closed) popup.close()
+      window.print()
     }
-    const fallbackSigned = aiReport?.pdfUrl || aiReport?.pdf_url
-    if (fallbackSigned && fallbackSigned.includes('token=')) {
-      window.open(fallbackSigned, '_blank', 'noopener,noreferrer')
+  }
+
+  const openRecoveredReport = (reportObj) => {
+    if (!reportObj) return
+    const pid = reportObj.patient_id || reportObj.patientIdentifier || reportObj.patient_record?.id || ''
+    if (pid) {
+      sessionStorage.setItem('heal6_web_patient_id', pid)
+    }
+    const prof = reportObj.profile || {}
+    setFormData((prev) => ({
+      ...prev,
+      name: prof.name || prev.name || 'Patient',
+      age: prof.age ?? prev.age ?? '',
+      gender: prof.gender || prev.gender || 'Male',
+      diabetesType: prof.diabetesType || prev.diabetesType || 'Type 2 Diabetes',
+    }))
+    setAiReport(reportObj)
+    setImagePreview(reportObj.originalImage || null)
+    const genDate = reportObj.generatedAt ? new Date(reportObj.generatedAt) : new Date()
+    setReportMetadata({
+      id: pid,
+      date: (Number.isNaN(genDate.getTime()) ? new Date() : genDate).toLocaleDateString('en-US', {
+        year: 'numeric',
+        month: 'short',
+        day: 'numeric',
+      }),
+    })
+    setIsRecoveryModalOpen(false)
+    setAppState('report')
+  }
+
+  const handleLookupWalkinReport = async (e) => {
+    e.preventDefault()
+    setRecoveryError('')
+    if (!lookupReportNo.trim() || !lookupCodeInput.trim()) {
+      setRecoveryError('Please enter both your Report Number (e.g. H6-...) and 6-character Access Code.')
       return
     }
-    window.print()
+    setRecoveryBusy(true)
+    try {
+      const recovered = await lookupWalkinReport(lookupReportNo, lookupCodeInput)
+      openRecoveredReport(recovered)
+      showNotice('success', `Report ${recovered.reportNumber} restored with live physician status.`)
+    } catch (err) {
+      setRecoveryError(err?.message || 'Report number or access code did not match.')
+    } finally {
+      setRecoveryBusy(false)
+    }
+  }
+
+  const handleWebPatientSignIn = async (e) => {
+    e.preventDefault()
+    setRecoveryError('')
+    if (!loginEmail.trim() || !loginPassword) {
+      setRecoveryError('Please enter your Heal6 patient email and password.')
+      return
+    }
+    setRecoveryBusy(true)
+    try {
+      const authRes = await loginPatientAccount(loginEmail, loginPassword)
+      setWebAccountUser(authRes.user || null)
+      setLoginPassword('')
+      const reports = await fetchAuthenticatedReports()
+      setAccountReports(reports)
+      if (reports.length === 0) {
+        setRecoveryError('Signed in! No past screening reports yet — close this dialog to submit a new foot screening.')
+      }
+    } catch (err) {
+      setRecoveryError(err?.message || 'Invalid email or password.')
+    } finally {
+      setRecoveryBusy(false)
+    }
+  }
+
+  const handleWebAccountSignOut = () => {
+    setSavedWebPatientUser(null)
+    setWebAccountUser(null)
+    setAccountReports([])
+    setPatientSessionToken(null)
+    clearActiveWebReportState()
+    sessionStorage.removeItem('heal6_web_patient_id')
+    showNotice('info', 'Signed out of patient account.')
+  }
+
+  const handleManualStatusRefresh = async () => {
+    const activeId = reportMetadata.id || aiReport?.patient_id || aiReport?.patientIdentifier || aiReport?.patient_record?.id
+    if (!activeId || aiReport?.isOfflineEdge) return
+    setIsRefreshingStatus(true)
+    try {
+      const [review, refs, appts] = await Promise.all([
+        fetchPatientDoctorReview(activeId),
+        fetchPatientReferrals(activeId),
+        fetchPatientAppointments(),
+      ])
+      if (Array.isArray(refs)) setVascularReferrals(refs)
+      if (Array.isArray(appts)) {
+        setAppointmentsList(appts.map((a) => ({
+          rawId: a.id,
+          id: `APPT-${a.id}`,
+          title: a.reason,
+          provider: 'Diabetic Foot & Wound Care Clinic',
+          preferredDate: a.preferredDate,
+          preferredTime: a.preferredTime,
+          timeText: `${a.preferredDate || 'TBD'}${a.preferredTime ? ` at ${a.preferredTime}` : ''}`,
+          status: a.status || 'REQUESTED',
+        })))
+      }
+      if (review && review.verifiedByDoctor) {
+        setAiReport((prev) => ({
+          ...prev,
+          verifiedByDoctor: true,
+          reverificationRequested: false,
+          calculatedSinbad: typeof review.finalScore === 'number' ? review.finalScore : prev?.calculatedSinbad,
+          triageLevel: review.triageLevel || prev?.triageLevel,
+          riskLevel: review.triageLevel || prev?.riskLevel,
+          triageColor: review.triageColor || prev?.triageColor,
+          healingEstimateWeeks: review.healingEstimateWeeks || prev?.healingEstimateWeeks,
+          reviewingPhysician: review.physicianName || 'Attending Physician',
+          reviewStatus: review.reviewStatus || 'Reviewed & Prescribed',
+          followUpDate: review.followUpDate || null,
+          precautions: Array.isArray(review.precautions) ? review.precautions : [],
+          clinicalProtocol: {
+            ...(prev?.clinicalProtocol || {}),
+            doctorFeedback: typeof review.doctorNotes === 'string' ? review.doctorNotes.trim() : '',
+            medications: Array.isArray(review.prescriptions) ? review.prescriptions : [],
+          },
+        }))
+        showNotice('success', 'Latest physician review & directives synced.')
+      } else {
+        showNotice('info', 'Status checked — your report is currently in the physician review queue.')
+      }
+    } catch {
+      showNotice('error', 'Could not reach the clinic server right now. Will retry automatically.')
+    } finally {
+      setIsRefreshingStatus(false)
+    }
   }
 
   const handleCancelPatientAppointment = async (rawId) => {
@@ -333,18 +543,62 @@ export default function App() {
     URL.revokeObjectURL(url)
   }
 
+  const runOfflineEdgeScreening = async () => {
+    if (!imageFile) return
+    setCloudUploadError('')
+    setAppState('analyzing')
+    setAnalyzingStatus("Running on-device preliminary screening & queueing for clinic sync...")
+    let generatedPatientId = sessionStorage.getItem('heal6_web_patient_id')
+    if (!generatedPatientId) {
+      const randHex =
+        typeof crypto !== 'undefined' && crypto.randomUUID
+          ? crypto.randomUUID().replace(/-/g, '').slice(0, 8).toUpperCase()
+          : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`.slice(-8).toUpperCase()
+      generatedPatientId = `PAT-${randHex}`
+      sessionStorage.setItem('heal6_web_patient_id', generatedPatientId)
+    }
+    try {
+      const edgeResult = await runEdgeInference({
+        imageSource: imageFile,
+        isHindfoot: formData.isHindfoot,
+        hasIschemia: formData.hasIschemia,
+        hasNeuropathy: formData.hasNeuropathy,
+        isDeep: formData.isDeep,
+        patientName: formData.name,
+        patientAge: formData.age,
+        patientGender: formData.gender,
+        diabetesType: formData.diabetesType,
+        patientId: generatedPatientId
+      })
+      await saveOfflineAssessment(edgeResult, imageFile)
+      const updatedCount = await getPendingSyncCount()
+      setPendingSyncCount(updatedCount)
+      setAiReport(edgeResult)
+      setReportMetadata({
+        id: edgeResult.id,
+        date: new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' })
+      })
+      setAppState('report')
+    } catch (edgeError) {
+      console.error("Edge Inference Error:", edgeError)
+      showNotice('error', `Offline screening failed: ${edgeError.message}`)
+      setAppState('intake')
+    }
+  }
+
   const handleSubmit = async (e) => {
-    e.preventDefault()
+    if (e && e.preventDefault) e.preventDefault()
+    setCloudUploadError('')
     if (!formData.name || !formData.age) {
-      alert("Please provide patient demographics.")
+      showNotice('error', 'Please enter your full name and age before submitting.')
       return
     }
     if (!imageFile) {
-      alert("A clinical image capture is required.")
+      showNotice('error', 'Please upload or capture a clear foot photograph before submitting.')
       return
     }
     if (!consentAccepted) {
-      alert("Please confirm the Clinical Screening & Privacy Consent checkbox before submitting.")
+      showNotice('error', 'Please confirm the Clinical Screening & Privacy Consent checkbox before submitting.')
       return
     }
 
@@ -363,42 +617,11 @@ export default function App() {
     const shouldUseEdge = !isOnline
 
     if (shouldUseEdge) {
-      setAnalyzingStatus("Device offline — running temporary local screening & queueing for clinic sync...")
-      try {
-        const edgeResult = await runEdgeInference({
-          imageSource: imageFile,
-          isHindfoot: formData.isHindfoot,
-          hasIschemia: formData.hasIschemia,
-          hasNeuropathy: formData.hasNeuropathy,
-          isDeep: formData.isDeep,
-          patientName: formData.name,
-          patientAge: formData.age,
-          patientGender: formData.gender,
-          diabetesType: formData.diabetesType,
-          patientId: generatedPatientId
-        })
-
-        await saveOfflineAssessment(edgeResult, imageFile)
-        const updatedCount = await getPendingSyncCount()
-        setPendingSyncCount(updatedCount)
-
-        setAiReport(edgeResult)
-        setReportMetadata({
-          id: edgeResult.id,
-          date: new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' })
-        })
-
-        setAppState('report')
-        return
-      } catch (edgeError) {
-        console.error("Edge Inference Error:", edgeError)
-        alert("Edge Inference Failed: " + edgeError.message)
-        setAppState('intake')
-        return
-      }
+      await runOfflineEdgeScreening()
+      return
     }
 
-    // 2. Normal Cloud Inference with Graceful Offline Fallback
+    // 2. Cloud Inference — on transient 4G failure, let the user Retry Cloud Upload FIRST instead of blindly downloading 143 MB ONNX weights
     setAnalyzingStatus("Submitting your screening securely to Heal6 Clinic AI...")
     try {
       const clinicalDataPayload = {
@@ -437,40 +660,16 @@ export default function App() {
       // NEVER fall back to Edge AI when the server explicitly rejected the image (HTTP 400/413/422 quality/validation failure)
       const status = cloudError?.status
       if (status && status >= 400 && status < 500 && status !== 408 && status !== 429) {
-        alert(cloudError.message || "Your photo did not pass clinical image quality checks. Please retake a well-lit, focused photo of the foot.")
+        showNotice('error', cloudError.message || "Your photo did not pass clinical image quality checks. Please retake a well-lit, focused photo of the foot.")
         setAppState('intake')
         return
       }
-      console.warn("Cloud Pipeline Error, falling back to On-Device Edge Inference:", cloudError)
-      setAnalyzingStatus("⚠️ Cloud unreachable. Activating On-Device ONNX Edge Engine...")
-      try {
-        const fallbackEdge = await runEdgeInference({
-          imageSource: imageFile,
-          isHindfoot: formData.isHindfoot,
-          hasIschemia: formData.hasIschemia,
-          hasNeuropathy: formData.hasNeuropathy,
-          isDeep: formData.isDeep,
-          patientName: formData.name,
-          patientAge: formData.age,
-          patientGender: formData.gender,
-          diabetesType: formData.diabetesType,
-          patientId: generatedPatientId
-        })
-
-        await saveOfflineAssessment(fallbackEdge, imageFile)
-        const updatedCount = await getPendingSyncCount()
-        setPendingSyncCount(updatedCount)
-
-        setAiReport(fallbackEdge)
-        setReportMetadata({
-          id: fallbackEdge.id,
-          date: new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' })
-        })
-        setAppState('report')
-      } catch (fallbackError) {
-        alert("Diagnostic Pipeline Error: " + fallbackError.message)
-        setAppState('intake')
-      }
+      console.warn("Cloud Pipeline Error:", cloudError)
+      setCloudUploadError(
+        cloudError?.message ||
+        'Could not reach the Heal6 cloud server right now. Check your 4G/Wi-Fi signal to retry, or run a preliminary offline screening.'
+      )
+      setAppState('intake')
     }
   }
 
@@ -613,16 +812,25 @@ export default function App() {
   }, [appState, reportMetadata.id, aiReport?.patient_id, aiReport?.patientIdentifier, aiReport?.patient_record?.id, aiReport?.isOfflineEdge])
 
   // --- DYNAMIC REPORT DATA MAPPING ---
+  const resolvedSinbadScore = Number(
+    aiReport?.calculatedSinbad ??
+    aiReport?.sinbadBreakdown?.totalScore ??
+    aiReport?.sinbadScore ??
+    0
+  )
+
   const patientData = {
     name: formData.name,
     id: reportMetadata.id || aiReport?.patient_id || aiReport?.patientIdentifier || 'PAT-LIVE',
     age: formData.age,
     gender: formData.gender,
     diabetesType: formData.diabetesType,
+    sinbadScore: resolvedSinbadScore,
+    lookupCode: aiReport?.lookupCode || '',
 
     reportId: aiReport?.reportNumber || aiReport?.report_number || reportMetadata.id || 'REP-LIVE',
     reportDate: reportMetadata.date,
-    originalImage: imagePreview,
+    originalImage: imagePreview || aiReport?.originalImage || null,
     isOfflineEdge: aiReport?.isOfflineEdge || false,
 
     aiMaskImage: (() => {
@@ -722,15 +930,97 @@ export default function App() {
         <div className="max-w-4xl w-full bg-white rounded-3xl shadow-xl overflow-hidden border border-slate-200">
 
           {/* HEADER */}
-          <div className="bg-white px-10 py-8 border-b border-slate-100 flex justify-between items-center">
-            <div>
-              <h2 className="text-3xl font-extrabold text-slate-900 tracking-tight">Clinical Intake Portal</h2>
-              <p className="text-slate-500 text-sm mt-1 font-medium">Heal6 Edge Telemetry & Diagnostics</p>
+          <div className="bg-white px-6 sm:px-10 py-6 sm:py-8 border-b border-slate-100 flex flex-wrap justify-between items-center gap-4">
+            <div className="flex items-center gap-4">
+              <img src="/Heal6_LOGO.jpeg" alt="Heal6 Logo" className="h-14 object-contain" />
+              <div>
+                <h2 className="text-2xl sm:text-3xl font-extrabold text-slate-900 tracking-tight">Clinical Intake Portal</h2>
+                <p className="text-slate-500 text-xs sm:text-sm mt-0.5 font-medium">Heal6 Diabetic Foot Screening &amp; Physician Review</p>
+              </div>
             </div>
-            <img src="/Heal6_LOGO.jpeg" alt="Heal6 Logo" className="h-16 object-contain" />
+            <div className="flex flex-wrap items-center gap-2">
+              {webAccountUser ? (
+                <div className="flex items-center gap-2 bg-teal-50 border border-teal-200 px-3 py-1.5 rounded-xl text-xs">
+                  <span className="font-bold text-teal-900">{webAccountUser.name || webAccountUser.email}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRecoveryTab('account')
+                      setRecoveryError('')
+                      setIsRecoveryModalOpen(true)
+                      fetchAuthenticatedReports().then(setAccountReports).catch(() => {})
+                    }}
+                    className="text-teal-700 underline font-bold cursor-pointer"
+                  >
+                    My Reports
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleWebAccountSignOut}
+                    className="text-rose-600 font-bold cursor-pointer ml-1"
+                  >
+                    Sign Out
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRecoveryTab('code')
+                    setRecoveryError('')
+                    setIsRecoveryModalOpen(true)
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
+                >
+                  <Key weight="bold" className="text-teal-300 text-sm" />
+                  <span>Recover Report / Sign In</span>
+                </button>
+              )}
+            </div>
           </div>
 
-          <form onSubmit={handleSubmit} className="p-10">
+          <form onSubmit={handleSubmit} className="p-6 sm:p-10">
+            {/* Inline Validation / Sync Notification Banner */}
+            {inlineNotice && (
+              <div className={`mb-5 p-3.5 rounded-2xl border text-xs font-bold flex items-center justify-between gap-2 ${
+                inlineNotice.type === 'error'
+                  ? 'bg-rose-50 border-rose-300 text-rose-800'
+                  : inlineNotice.type === 'success'
+                  ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                  : 'bg-sky-50 border-sky-300 text-sky-900'
+              }`}>
+                <span>{inlineNotice.text}</span>
+                <button type="button" onClick={() => setInlineNotice(null)} className="p-1 cursor-pointer">
+                  <X weight="bold" />
+                </button>
+              </div>
+            )}
+
+            {/* Cloud Retry vs Offline Edge Choice Banner (prevents forced 143MB download on transient 4G glitches) */}
+            {cloudUploadError && (
+              <div className="mb-6 p-4 rounded-2xl bg-rose-50 border-2 border-rose-300 text-rose-950 text-xs space-y-3">
+                <div>
+                  <strong className="font-extrabold block text-sm text-rose-900">Cloud Upload Interrupted</strong>
+                  <p className="mt-1 leading-relaxed">{cloudUploadError}</p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleSubmit()}
+                    className="px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-bold cursor-pointer"
+                  >
+                    Retry Cloud Upload
+                  </button>
+                  <button
+                    type="button"
+                    onClick={runOfflineEdgeScreening}
+                    className="px-4 py-2 rounded-xl bg-white border border-rose-300 hover:bg-rose-100 text-rose-800 font-bold cursor-pointer"
+                  >
+                    Run Offline Preliminary Screening Instead
+                  </button>
+                </div>
+              </div>
+            )}
             {/* CLINICAL SCREENING DISCLAIMER BANNER */}
             <div className="mb-6 p-4 rounded-2xl bg-amber-50 border border-amber-200 text-amber-950 text-xs leading-relaxed">
               <strong className="font-extrabold uppercase tracking-wider text-amber-900 block mb-1">
@@ -965,6 +1255,166 @@ export default function App() {
             }}
           />
         )}
+
+        {/* Recover Walk-In Report / Registered Patient Sign-In Modal */}
+        {isRecoveryModalOpen && (
+          <div
+            className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
+            onClick={() => setIsRecoveryModalOpen(false)}
+          >
+            <div
+              className="bg-white rounded-3xl max-w-md w-full shadow-2xl border border-slate-200 overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="bg-[#0F594E] px-6 py-4 flex items-center justify-between text-white">
+                <div className="flex items-center gap-2">
+                  <Key weight="bold" className="text-xl text-teal-200" />
+                  <h3 className="font-extrabold text-base">Access Your Screening Reports</h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsRecoveryModalOpen(false)}
+                  className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
+                >
+                  <X weight="bold" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-4">
+                <div className="flex bg-slate-100 rounded-xl p-1 gap-1">
+                  <button
+                    type="button"
+                    onClick={() => { setRecoveryTab('code'); setRecoveryError('') }}
+                    className={`flex-1 py-2 rounded-lg text-xs font-bold cursor-pointer ${
+                      recoveryTab === 'code' ? 'bg-white text-teal-700 shadow-xs' : 'text-slate-500'
+                    }`}
+                  >
+                    Walk-In Access Code
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setRecoveryTab('account'); setRecoveryError('') }}
+                    className={`flex-1 py-2 rounded-lg text-xs font-bold cursor-pointer flex items-center justify-center gap-1 ${
+                      recoveryTab === 'account' ? 'bg-white text-teal-700 shadow-xs' : 'text-slate-500'
+                    }`}
+                  >
+                    <SignIn weight="bold" />
+                    <span>Mobile App Account</span>
+                  </button>
+                </div>
+
+                {recoveryError && (
+                  <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
+                    {recoveryError}
+                  </div>
+                )}
+
+                {recoveryTab === 'code' ? (
+                  <form onSubmit={handleLookupWalkinReport} className="space-y-3">
+                    <p className="text-xs text-slate-600 leading-relaxed">
+                      Enter the <strong>Report Number</strong> and <strong>6-character Access Code</strong> shown after your screening to view doctor updates and download your PDF.
+                    </p>
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Report Number</label>
+                      <input
+                        type="text"
+                        required
+                        value={lookupReportNo}
+                        onChange={(e) => setLookupReportNo(e.target.value)}
+                        placeholder="H6-20261128-AB12CD"
+                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-mono font-bold text-slate-800 uppercase"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Access Code</label>
+                      <input
+                        type="text"
+                        required
+                        value={lookupCodeInput}
+                        onChange={(e) => setLookupCodeInput(e.target.value)}
+                        placeholder="XXX-XXX"
+                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-mono font-bold text-slate-800 uppercase tracking-widest"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={recoveryBusy}
+                      className="w-full py-3 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+                    >
+                      {recoveryBusy ? 'Looking up report...' : 'Recover My Screening Report'}
+                    </button>
+                  </form>
+                ) : webAccountUser ? (
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between text-xs bg-teal-50 border border-teal-200 p-3 rounded-xl">
+                      <span className="font-bold text-teal-900">Signed in as {webAccountUser.email}</span>
+                      <button type="button" onClick={handleWebAccountSignOut} className="text-rose-600 font-bold cursor-pointer">
+                        Sign Out
+                      </button>
+                    </div>
+                    {accountReports.length === 0 ? (
+                      <p className="text-xs text-slate-500 text-center py-4">No screening reports on file yet.</p>
+                    ) : (
+                      <div className="max-h-60 overflow-y-auto space-y-2">
+                        {accountReports.map((rep) => (
+                          <button
+                            key={rep.reportNumber || rep.assessmentId}
+                            type="button"
+                            onClick={() => openRecoveredReport(rep)}
+                            className="w-full text-left p-3 rounded-xl border border-slate-200 hover:border-teal-400 hover:bg-teal-50/40 transition-colors cursor-pointer flex items-center justify-between gap-2"
+                          >
+                            <div>
+                              <div className="text-xs font-mono font-bold text-slate-900">{rep.reportNumber}</div>
+                              <div className="text-[11px] text-slate-500">
+                                {rep.generatedAt ? new Date(rep.generatedAt).toLocaleDateString() : ''} · {rep.riskLevel || rep.triageLevel}
+                              </div>
+                            </div>
+                            <span className="text-[11px] font-bold text-teal-700">Open →</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <form onSubmit={handleWebPatientSignIn} className="space-y-3">
+                    <p className="text-xs text-slate-600 leading-relaxed">
+                      Have a Heal6 Mobile App account? Sign in to access all your past foot screenings, doctor prescriptions, and appointments on the web.
+                    </p>
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Email Address</label>
+                      <input
+                        type="email"
+                        required
+                        value={loginEmail}
+                        onChange={(e) => setLoginEmail(e.target.value)}
+                        placeholder="patient@example.com"
+                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Password</label>
+                      <input
+                        type="password"
+                        required
+                        value={loginPassword}
+                        onChange={(e) => setLoginPassword(e.target.value)}
+                        placeholder="••••••••"
+                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={recoveryBusy}
+                      className="w-full py-3 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+                    >
+                      {recoveryBusy ? 'Signing in...' : 'Sign In & Load Reports'}
+                    </button>
+                  </form>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     )
   }
@@ -989,18 +1439,9 @@ export default function App() {
     <>
       <TopActionBar
         onOpenReverify={() => setIsReverifyOpen(true)}
-        onNewScan={() => {
-          sessionStorage.removeItem('heal6_web_patient_id')
-          localStorage.removeItem('heal6_web_patient_id')
-          setPatientSessionToken(null)
-          setAiReport(null)
-          setVascularReferrals([])
-          setAppointmentsList([])
-          setConfirmedAppointment(null)
-          setAppState('intake')
-          setImageFile(null)
-          setImagePreview(null)
-        }}
+        onRefreshStatus={handleManualStatusRefresh}
+        isRefreshing={isRefreshingStatus}
+        onNewScan={() => setConfirmNewScanOpen(true)}
         isOfflineEdge={patientData.isOfflineEdge}
         pendingSyncCount={pendingSyncCount}
         onSyncNow={handleManualSync}
@@ -1008,6 +1449,57 @@ export default function App() {
         pdfUrl={aiReport?.pdfUrl || aiReport?.pdf_url}
         onDownloadPdf={handleDownloadOfficialPdf}
       />
+
+      {inlineNotice && (
+        <div className="max-w-5xl mx-auto px-4 pt-4 no-print">
+          <div className={`p-3 rounded-xl border text-xs font-bold flex items-center justify-between gap-2 ${
+            inlineNotice.type === 'error'
+              ? 'bg-rose-50 border-rose-300 text-rose-800'
+              : inlineNotice.type === 'success'
+              ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+              : 'bg-sky-50 border-sky-300 text-sky-900'
+          }`}>
+            <span>{inlineNotice.text}</span>
+            <button type="button" onClick={() => setInlineNotice(null)} className="p-1 cursor-pointer">
+              <X weight="bold" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Save Your Walk-In Report Access Code Banner */}
+      {patientData.lookupCode && !patientData.isOfflineEdge && (
+        <div className="max-w-5xl mx-auto px-4 pt-4 no-print">
+          <div className="p-4 rounded-2xl bg-teal-50 border-2 border-teal-200 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-xl bg-teal-600 text-white flex items-center justify-center shrink-0">
+                <Key weight="bold" className="text-lg" />
+              </div>
+              <div className="text-xs text-teal-950">
+                <strong className="font-extrabold block text-sm">Save Your Report Recovery Code</strong>
+                <span className="text-teal-800">
+                  Use Report <strong className="font-mono">{patientData.reportId}</strong> and Access Code{' '}
+                  <strong className="font-mono bg-white px-2 py-0.5 rounded border border-teal-300 tracking-widest">{patientData.lookupCode}</strong>{' '}
+                  anytime to check doctor review updates or re-download your PDF.
+                </span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const txt = `Heal6 Report: ${patientData.reportId} | Access Code: ${patientData.lookupCode}`
+                navigator.clipboard?.writeText(txt).catch(() => {})
+                setCopiedCode(true)
+                setTimeout(() => setCopiedCode(false), 2500)
+              }}
+              className="px-3.5 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0"
+            >
+              {copiedCode ? <Check weight="bold" /> : <Copy weight="bold" />}
+              <span>{copiedCode ? 'Copied!' : 'Copy Details'}</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="report-paper animate-fade-in">
         <div className="top-accent" style={{ backgroundColor: patientData.triageColor }}></div>
@@ -1109,12 +1601,88 @@ export default function App() {
         isOpen={isReverifyOpen}
         onClose={() => setIsReverifyOpen(false)}
         onSubmitted={() => {
-          setAiReport(prev => (prev ? { ...prev, verifiedByDoctor: false, reverificationRequested: true } : prev))
+          setAiReport(prev => (
+            prev
+              ? {
+                  ...prev,
+                  verifiedByDoctor: false,
+                  reverificationRequested: true,
+                  reviewStatus: 'Pending Re-Verification',
+                  followUpDate: null,
+                  precautions: [],
+                  clinicalProtocol: {
+                    ...(prev.clinicalProtocol || {}),
+                    doctorFeedback: 'Re-verification requested — awaiting updated physician review.',
+                    medications: [],
+                  },
+                  clinical_protocol: {
+                    ...(prev.clinical_protocol || {}),
+                    doctor_feedback: 'Re-verification requested — awaiting updated physician review.',
+                    medications: [],
+                  },
+                }
+              : prev
+          ))
         }}
         patientId={patientData.id}
         reportNumber={patientData.reportId}
       />
       <ToolkitModal isOpen={isToolkitOpen} onClose={() => setIsToolkitOpen(false)} data={patientData} />
+
+      {/* Confirmation before wiping active screening report */}
+      {confirmNewScanOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 no-print"
+          onClick={() => setConfirmNewScanOpen(false)}
+        >
+          <div
+            className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-base font-extrabold text-slate-900">Start a New Foot Screening?</h3>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Returning to the Intake Portal will close this report view.
+              {patientData.lookupCode ? (
+                <>
+                  {' '}Make sure you saved Report <strong className="font-mono text-slate-900">{patientData.reportId}</strong> and Access Code{' '}
+                  <strong className="font-mono text-teal-700">{patientData.lookupCode}</strong> so you can reopen it later.
+                </>
+              ) : null}
+            </p>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setConfirmNewScanOpen(false)}
+                className="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer"
+              >
+                Stay on Report
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmNewScanOpen(false)
+                  clearActiveWebReportState()
+                  sessionStorage.removeItem('heal6_web_patient_id')
+                  localStorage.removeItem('heal6_web_patient_id')
+                  if (!webAccountUser) {
+                    setPatientSessionToken(null)
+                  }
+                  setAiReport(null)
+                  setVascularReferrals([])
+                  setAppointmentsList([])
+                  setConfirmedAppointment(null)
+                  setAppState('intake')
+                  setImageFile(null)
+                  setImagePreview(null)
+                }}
+                className="px-4 py-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold cursor-pointer"
+              >
+                Start New Screening
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </>
   )
 }

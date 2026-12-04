@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Alert,
   Modal,
   Platform,
   StyleSheet,
@@ -161,6 +162,25 @@ export const IsoDatePickerField: React.FC<Props> = ({
 
   const commitCustomModal = () => {
     const safeDay = Math.min(modalDay, maxDaysInMonth);
+    const chosen = new Date(modalYear, modalMonth - 1, safeDay);
+    if (minimumDate) {
+      const minMidnight = new Date(minimumDate.getFullYear(), minimumDate.getMonth(), minimumDate.getDate());
+      if (chosen < minMidnight) {
+        Alert.alert('Date Too Early', 'Please choose today or a future date.');
+        return;
+      }
+    }
+    if (effectiveMaxDate) {
+      const maxMidnight = new Date(
+        effectiveMaxDate.getFullYear(),
+        effectiveMaxDate.getMonth(),
+        effectiveMaxDate.getDate()
+      );
+      if (chosen > maxMidnight) {
+        Alert.alert('Invalid Date', 'Selected date cannot be in the future.');
+        return;
+      }
+    }
     const mStr = String(modalMonth).padStart(2, '0');
     const dStr = String(safeDay).padStart(2, '0');
     onChange(`${modalYear}-${mStr}-${dStr}`);
@@ -171,7 +191,7 @@ export const IsoDatePickerField: React.FC<Props> = ({
     <View style={[styles.container, style]}>
       <View style={styles.labelRow}>
         <Text style={styles.label}>{label}</Text>
-        <Text style={styles.fhirBadge}>{t.fhirBadgeLabel || 'FHIR ISO-8601'}</Text>
+        <Text style={styles.fhirBadge}>YYYY-MM-DD</Text>
       </View>
 
       <TouchableOpacity
@@ -209,17 +229,31 @@ export const IsoDatePickerField: React.FC<Props> = ({
         </View>
       </TouchableOpacity>
 
-      {/* Native DateTimePicker for iOS & fallback */}
+      {/* Native DateTimePicker for iOS (with Done bar) & Android fallback */}
       {showNativePicker && Platform.OS !== 'web' && (
-        <DateTimePicker
-          value={currentDate}
-          mode="date"
-          display={Platform.OS === 'ios' ? 'spinner' : 'default'}
-          maximumDate={effectiveMaxDate}
-          minimumDate={minimumDate}
-          onValueChange={handlePickerChange}
-          onDismiss={handleDismiss}
-        />
+        <View style={Platform.OS === 'ios' ? styles.iosPickerCard : undefined}>
+          {Platform.OS === 'ios' && (
+            <View style={styles.iosPickerHeader}>
+              <Text style={styles.iosPickerTitle}>{label}</Text>
+              <TouchableOpacity
+                style={styles.iosDoneBtn}
+                onPress={() => setShowNativePicker(false)}
+                activeOpacity={0.8}
+              >
+                <Text style={styles.iosDoneBtnText}>{t.done || 'Done'}</Text>
+              </TouchableOpacity>
+            </View>
+          )}
+          <DateTimePicker
+            value={currentDate}
+            mode="date"
+            display={Platform.OS === 'ios' ? 'spinner' : 'default'}
+            maximumDate={effectiveMaxDate}
+            minimumDate={minimumDate}
+            onValueChange={handlePickerChange}
+            onDismiss={handleDismiss}
+          />
+        </View>
       )}
 
       {/* Cross-Platform / Web Modal & Direct Stepper Modal */}
@@ -244,7 +278,7 @@ export const IsoDatePickerField: React.FC<Props> = ({
             </View>
 
             <Text style={styles.modalSubtitle}>
-              ISO-8601 YYYY-MM-DD · FHIR R4 interoperability standard
+              Format: YYYY-MM-DD
             </Text>
 
             {/* Quick decade jump for effortless birth year selection */}
@@ -342,7 +376,7 @@ export const IsoDatePickerField: React.FC<Props> = ({
             </View>
 
             <View style={styles.modalPreview}>
-              <Text style={styles.modalPreviewLabel}>ISO-8601:</Text>
+              <Text style={styles.modalPreviewLabel}>Selected Date:</Text>
               <Text style={styles.modalPreviewValue}>
                 {`${modalYear}-${String(modalMonth).padStart(2, '0')}-${String(modalDay).padStart(2, '0')}`}
               </Text>
@@ -574,6 +608,40 @@ const styles = StyleSheet.create({
   confirmBtnText: {
     color: Colors.white,
     fontSize: 13,
+    fontWeight: '800',
+  },
+  iosPickerCard: {
+    marginTop: 8,
+    backgroundColor: Colors.white,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    overflow: 'hidden',
+  },
+  iosPickerHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+    borderBottomColor: '#F1F5F9',
+    backgroundColor: '#F8FAFC',
+  },
+  iosPickerTitle: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: Colors.textSecondary,
+  },
+  iosDoneBtn: {
+    backgroundColor: Colors.primaryTeal,
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    borderRadius: 8,
+  },
+  iosDoneBtnText: {
+    color: Colors.white,
+    fontSize: 12,
     fontWeight: '800',
   },
 });

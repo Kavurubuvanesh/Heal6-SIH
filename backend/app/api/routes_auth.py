@@ -22,11 +22,13 @@ from app.core.security import (
 )
 from app.core.patient_auth import get_current_patient_id
 from app.core.config import settings
+from app.core.rate_limit import _client_ip
 from app.db.patient_db import (
     record_audit_event,
     list_audit_events,
     delete_patient_account_data,
 )
+from app.services.notification_service import is_email_configured, send_transactional_email
 
 router = APIRouter()
 
@@ -34,10 +36,7 @@ router = APIRouter()
 def _req_ip(request: Optional[Request]) -> str:
     if not request:
         return ""
-    fwd = request.headers.get("x-forwarded-for", "")
-    if fwd:
-        return fwd.split(",")[0].strip()
-    return request.client.host if request.client else ""
+    return _client_ip(request)
 
 
 class DoctorLoginRequest(BaseModel):
@@ -73,22 +72,27 @@ class TokenResponse(BaseModel):
 
 
 def _sync_persisted_doctors_from_db():
-    """Loads any custom registered doctors from SQLite into VERIFIED_STAFF_REGISTRY."""
+    """Loads persisted registered doctors (including license/department/facility) into VERIFIED_STAFF_REGISTRY."""
     try:
         from app.db.patient_db import init_patient_db, fetchall
         init_patient_db()
         rows = fetchall("SELECT * FROM users WHERE auth_provider = 'doctor'")
         for r in rows:
             email_key = (r["email"] or "").strip().lower()
-            if email_key and email_key not in VERIFIED_STAFF_REGISTRY:
+            if email_key:
+                keys = r.keys() if hasattr(r, "keys") else ()
+                role_val = (r["role"] if "role" in keys else "") or "Attending Podiatric & DFU Specialist"
+                dept_val = (r["department"] if "department" in keys else "") or "Endocrinology & Diabetic Foot Unit"
+                lic_val = (r["license"] if "license" in keys else "") or f"MED-IND-2026-{10000 + int(r['id'])}"
+                fac_val = (r["facility"] if "facility" in keys else "") or "Heal6 Podiatric & Limb Preservation Center"
                 VERIFIED_STAFF_REGISTRY[email_key] = {
                     "name": r["name"],
                     "email": email_key,
                     "password_hash": r["password_hash"] or "",
-                    "role": "Attending Podiatric & DFU Specialist",
-                    "department": "Endocrinology & Diabetic Foot Unit",
-                    "license": f"MED-IND-2026-{10000 + int(r['id'])}",
-                    "facility": "Heal6 Podiatric & Limb Preservation Center"
+                    "role": role_val,
+                    "department": dept_val,
+                    "license": lic_val,
+                    "facility": fac_val,
                 }
     except Exception:
         pass
@@ -146,20 +150,21 @@ async def register_doctor(payload: DoctorRegisterRequest, request: Request):
 
     pw_hash = await run_in_threadpool(hash_password, payload.password)
     now_iso = datetime.now(timezone.utc).isoformat()
-    await run_in_threadpool(
-        execute,
-        "INSERT INTO users(email, name, password_hash, auth_provider, created_at) VALUES(?, ?, ?, 'doctor', ?)",
-        (email_clean, name_clean, pw_hash, now_iso)
-    )
-
+    role_val = "Attending Podiatric & DFU Specialist"
     dept = (payload.department or "").strip() or "Endocrinology & Diabetic Foot Unit"
     fac = (payload.facility or "").strip() or "Heal6 Podiatric & Limb Preservation Center"
+
+    await run_in_threadpool(
+        execute,
+        "INSERT INTO users(email, name, password_hash, auth_provider, role, department, license, facility, created_at) VALUES(?, ?, ?, 'doctor', ?, ?, ?, ?, ?)",
+        (email_clean, name_clean, pw_hash, role_val, dept, license_clean, fac, now_iso)
+    )
 
     VERIFIED_STAFF_REGISTRY[email_clean] = {
         "name": name_clean,
         "email": email_clean,
         "password_hash": pw_hash,
-        "role": "Attending Podiatric & DFU Specialist",
+        "role": role_val,
         "department": dept,
         "license": license_clean,
         "facility": fac
@@ -214,9 +219,11 @@ async def login_doctor(payload: DoctorLoginRequest, request: Request):
         if p_row and p_row['auth_provider'] == 'doctor' and p_row['password_hash']:
             is_valid_doc = await run_in_threadpool(verify_password, payload.password, p_row['password_hash'])
             if is_valid_doc:
-                role_label = "Attending Podiatric & DFU Specialist"
-                dept_label = payload.department or "Endocrinology & Diabetic Foot Unit"
-                lic_label = f"MED-IND-2026-{10000 + int(p_row['id'])}"
+                p_keys = p_row.keys() if hasattr(p_row, "keys") else ()
+                role_label = (p_row["role"] if "role" in p_keys else "") or "Attending Podiatric & DFU Specialist"
+                dept_label = payload.department or (p_row["department"] if "department" in p_keys else "") or "Endocrinology & Diabetic Foot Unit"
+                lic_label = (p_row["license"] if "license" in p_keys else "") or f"MED-IND-2026-{10000 + int(p_row['id'])}"
+                fac_label = (p_row["facility"] if "facility" in p_keys else "") or "Heal6 Podiatric & Limb Preservation Center"
 
                 VERIFIED_STAFF_REGISTRY[email_clean] = {
                     "name": p_row["name"],
@@ -225,7 +232,7 @@ async def login_doctor(payload: DoctorLoginRequest, request: Request):
                     "role": role_label,
                     "department": dept_label,
                     "license": lic_label,
-                    "facility": "Heal6 Podiatric & Limb Preservation Center"
+                    "facility": fac_label
                 }
 
                 p_token_data = {
@@ -252,7 +259,7 @@ async def login_doctor(payload: DoctorLoginRequest, request: Request):
                         role=role_label,
                         department=dept_label,
                         license=lic_label,
-                        facility="Heal6 Podiatric & Limb Preservation Center"
+                        facility=fac_label
                     )
                 )
         await run_in_threadpool(
@@ -573,37 +580,15 @@ class PasswordResetConfirmBody(BaseModel):
 
 
 def _send_reset_email_if_configured(recipient_email: str, code: str) -> bool:
-    import os
-    import smtplib
-    from email.message import EmailMessage
-
-    host = (os.getenv("SMTP_HOST") or "").strip()
-    user = (os.getenv("SMTP_USER") or "").strip()
-    password = (os.getenv("SMTP_PASS") or "").strip()
-    if not host or not user or not password:
-        return False
-
-    port = int(os.getenv("SMTP_PORT", "587"))
-    sender = (os.getenv("SMTP_FROM") or user).strip()
-    msg = EmailMessage()
-    msg["Subject"] = "Heal6 Password Reset Verification Code"
-    msg["From"] = sender
-    msg["To"] = recipient_email
-    msg.set_content(
+    return send_transactional_email(
+        recipient_email,
+        "Heal6 Password Reset Verification Code",
         f"Your Heal6 password reset code is: {code}\n\n"
-        "This code expires in 15 minutes. If you did not request a password reset, you can safely ignore this email."
+        "This code expires in 15 minutes. If you did not request a password reset, you can safely ignore this email.",
     )
-    try:
-        with smtplib.SMTP(host, port, timeout=10) as server:
-            server.starttls()
-            server.login(user, password)
-            server.send_message(msg)
-        return True
-    except Exception:
-        return False
 
 
-@router.post('/password-reset-request', summary="Request Mobile Patient Password Reset Code")
+@router.post('/password-reset-request', summary="Request Patient or Clinician Password Reset Code")
 async def request_password_reset(body: PasswordResetRequestBody, request: Request):
     import hashlib
     import secrets
@@ -614,13 +599,20 @@ async def request_password_reset(body: PasswordResetRequestBody, request: Reques
     if not email_clean or "@" not in email_clean:
         raise HTTPException(status_code=400, detail="Please enter a valid email address.")
 
+    email_ready = is_email_configured()
     generic_response: Dict[str, Any] = {
         "success": True,
-        "message": "If an account exists for this email, a 6-digit verification code has been issued (valid for 15 minutes).",
+        "emailConfigured": email_ready,
+        "emailDelivered": email_ready,
+        "message": (
+            "If an account exists for this email, a 6-digit verification code has been emailed (valid for 15 minutes)."
+            if email_ready
+            else "Email delivery is not yet configured on this server. Please contact your clinic administrator for password recovery."
+        ),
     }
 
     row = await run_in_threadpool(fetchone, "SELECT id, email, name, auth_provider FROM users WHERE LOWER(email) = ?", (email_clean,))
-    if not row or row["auth_provider"] == "doctor":
+    if not row:
         return generic_response
 
     code = f"{secrets.randbelow(900000) + 100000:06d}"
@@ -639,25 +631,31 @@ async def request_password_reset(body: PasswordResetRequestBody, request: Reques
         (row["id"], email_clean, code_hash, expires_iso, now_dt.isoformat()),
     )
     email_sent = await run_in_threadpool(_send_reset_email_if_configured, email_clean, code)
+    actor_role = "doctor" if row["auth_provider"] == "doctor" else "patient"
     await run_in_threadpool(
         record_audit_event,
-        "patient", str(row["id"]), row["name"],
+        actor_role, str(row["id"]), row["name"],
         "PASSWORD_RESET_REQUESTED", "account", str(row["id"]),
-        {"emailSent": email_sent}, _req_ip(request),
+        {"emailSent": email_sent, "emailConfigured": email_ready}, _req_ip(request),
     )
 
     if email_sent:
-        return generic_response
+        return {**generic_response, "emailDelivered": True}
     if not settings.IS_PRODUCTION:
         return {
             **generic_response,
+            "emailDelivered": False,
             "deliveryMode": "local_dev_preview",
             "devResetCode": code,
-            "message": f"Local dev mode (no SMTP configured): use verification code {code} within 15 minutes.",
+            "message": f"Local dev mode (no email provider configured): use verification code {code} within 15 minutes.",
         }
     return {
         **generic_response,
-        "message": "Password reset requested. Please check your email or contact your clinic administrator if SMTP is not configured.",
+        "emailDelivered": False,
+        "message": (
+            "We could not deliver a reset email right now because transactional email (Resend/SMTP) is unavailable. "
+            "Please contact your clinic administrator for assistance."
+        ),
     }
 
 
@@ -717,12 +715,23 @@ async def confirm_password_reset(body: PasswordResetConfirmBody, request: Reques
 
     _RESET_CODE_ATTEMPTS.pop(int(rec["id"]), None)
 
+    user_row = await run_in_threadpool(
+        fetchone,
+        "SELECT id, email, name, auth_provider FROM users WHERE id = ? LIMIT 1",
+        (rec["user_id"],),
+    )
+    is_doctor_acct = bool(user_row and user_row["auth_provider"] == "doctor")
+    if is_doctor_acct and len(body.new_password or "") < 8:
+        raise HTTPException(status_code=400, detail="Clinician password must be at least 8 characters long.")
+
     new_hash = await run_in_threadpool(hash_password, body.new_password)
     await run_in_threadpool(
         execute,
         "UPDATE users SET password_hash = ? WHERE id = ?",
         (new_hash, rec["user_id"]),
     )
+    if is_doctor_acct and email_clean in VERIFIED_STAFF_REGISTRY:
+        VERIFIED_STAFF_REGISTRY[email_clean]["password_hash"] = new_hash
     await run_in_threadpool(
         execute,
         "UPDATE password_reset_codes SET used = 1 WHERE user_id = ? AND used = 0",
@@ -730,7 +739,9 @@ async def confirm_password_reset(body: PasswordResetConfirmBody, request: Reques
     )
     await run_in_threadpool(
         record_audit_event,
-        "patient", str(rec["user_id"]), "",
+        "doctor" if is_doctor_acct else "patient",
+        email_clean if is_doctor_acct else str(rec["user_id"]),
+        user_row["name"] if user_row else "",
         "PASSWORD_RESET_COMPLETED", "account", str(rec["user_id"]),
         {}, _req_ip(request),
     )

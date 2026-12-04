@@ -1,10 +1,11 @@
 from typing import List, Optional, Dict, Any
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, desc
+from sqlalchemy import select, desc, func, update
 from sqlalchemy.orm import selectinload
 from app.db.models.assessment import WoundAssessment
 from app.db.models.patient import Patient
 from app.db.models.validation import PhysicianValidation
+from app.db.models.reverify import ReverificationRequest
 
 def _coalesce(*values, default=0.0):
     for v in values:
@@ -23,40 +24,117 @@ def _triage_metadata_for_sinbad(score: int) -> tuple[str, str, str, str]:
     return ("LOW RISK", "#10b981", "#ecfdf5", "3 - 4 Weeks")
 
 
-async def get_active_triage_queue(db: AsyncSession) -> List[Dict[str, Any]]:
+async def get_active_triage_queue(
+    db: AsyncSession,
+    include_archived: bool = False,
+    archived_only: bool = False,
+    search: Optional[str] = None,
+    risk: Optional[str] = None,
+    verified: Optional[bool] = None,
+    reverify_only: bool = False,
+    limit: Optional[int] = None,
+    offset: int = 0,
+    compact_list: bool = True,
+) -> List[Dict[str, Any]]:
     """
-    Returns each active patient's LATEST assessment, sorted by SINBAD severity descending.
-    Eager-loads patient and validation relationships to eliminate N+1 queries.
+    Returns each patient's LATEST assessment, sorted by SINBAD severity descending then
+    newest timestamp descending. Uses SQL aggregation to fetch ONLY the latest assessment
+    row per patient (preventing OOM from loading all historical assessments & 3D meshes).
     """
+    # 1. Compute scan counts and latest timestamp per patient via lightweight SQL aggregation
+    counts_stmt = (
+        select(
+            WoundAssessment.patient_id,
+            func.count(WoundAssessment.id).label("scan_count"),
+            func.max(WoundAssessment.timestamp).label("max_ts"),
+        )
+        .join(WoundAssessment.patient)
+    )
+    if archived_only:
+        counts_stmt = counts_stmt.where(Patient.is_archived == True)
+    elif not include_archived:
+        counts_stmt = counts_stmt.where(Patient.is_archived == False)
+
+    counts_stmt = counts_stmt.group_by(WoundAssessment.patient_id)
+    agg_rows = (await db.execute(counts_stmt)).all()
+    if not agg_rows:
+        return []
+
+    scan_counts: Dict[str, int] = {r.patient_id: int(r.scan_count) for r in agg_rows}
+    latest_subq = counts_stmt.subquery()
+
+    # 2. Fetch ONLY the latest WoundAssessment rows (joining on patient_id + max_ts)
     stmt = (
         select(WoundAssessment)
         .options(
             selectinload(WoundAssessment.patient),
-            selectinload(WoundAssessment.validation)
+            selectinload(WoundAssessment.validation),
         )
-        .join(WoundAssessment.patient)
-        .where(Patient.is_archived == False)
+        .join(
+            latest_subq,
+            (WoundAssessment.patient_id == latest_subq.c.patient_id)
+            & (WoundAssessment.timestamp == latest_subq.c.max_ts),
+        )
         .order_by(desc(WoundAssessment.timestamp))
     )
     result = await db.execute(stmt)
     assessments = result.scalars().all()
 
-    # Count total scans per patient and de-duplicate keeping each patient's LATEST assessment
-    scan_counts: Dict[str, int] = {}
-    for a in assessments:
-        scan_counts[a.patient_id] = scan_counts.get(a.patient_id, 0) + 1
-
     seen_patient_ids = set()
     queue = []
-    for a in assessments:
-        if a.patient_id not in seen_patient_ids:
-            seen_patient_ids.add(a.patient_id)
-            item = a.to_dict()
-            item["scanCount"] = scan_counts.get(a.patient_id, 1)
-            queue.append(item)
+    search_q = (search or "").strip().lower()
+    risk_q = (risk or "").strip().lower()
 
-    # Sort latest assessments by SINBAD severity descending, then timestamp descending
-    queue.sort(key=lambda item: (-(item.get("calculatedSinbad") or 0), item.get("timestamp") or ""))
+    for a in assessments:
+        if a.patient_id in seen_patient_ids:
+            continue
+        seen_patient_ids.add(a.patient_id)
+        item = a.to_dict()
+        item["scanCount"] = scan_counts.get(a.patient_id, 1)
+
+        if search_q:
+            haystack = f"{item.get('name') or ''} {item.get('id') or ''} {item.get('locationLabel') or ''}".lower()
+            if search_q not in haystack:
+                continue
+        if risk_q in ("critical", "high"):
+            if (item.get("calculatedSinbad") or 0) < 4:
+                continue
+        elif risk_q == "moderate":
+            sc = item.get("calculatedSinbad") or 0
+            if sc < 2 or sc >= 4:
+                continue
+        elif risk_q == "low":
+            if (item.get("calculatedSinbad") or 0) >= 2:
+                continue
+        if verified is not None and bool(item.get("verifiedByDoctor")) != verified:
+            continue
+        if reverify_only and not bool(item.get("reverificationRequested")):
+            continue
+
+        # Trim heavy 3D mesh vertices from queue list payload (full chart is loaded via GET /patients/{id})
+        if compact_list:
+            item["mesh3d"] = {}
+            if isinstance(item.get("actionPlan"), dict):
+                ap_copy = dict(item["actionPlan"])
+                if isinstance(ap_copy.get("volumetricMetrology"), dict):
+                    vm = dict(ap_copy["volumetricMetrology"])
+                    vm.pop("mesh_3d", None)
+                    ap_copy["volumetricMetrology"] = vm
+                item["actionPlan"] = ap_copy
+
+        queue.append(item)
+
+    # Sort by SINBAD severity descending, then newest timestamp descending
+    def _sort_key(it: Dict[str, Any]):
+        ts = it.get("timestamp") or ""
+        return (int(it.get("calculatedSinbad") or 0), ts)
+
+    queue.sort(key=_sort_key, reverse=True)
+
+    if offset > 0:
+        queue = queue[offset:]
+    if limit is not None and limit > 0:
+        queue = queue[:limit]
     return queue
 
 
@@ -165,10 +243,13 @@ async def create_wound_assessment(db: AsyncSession, patient: Patient, data: dict
 async def verify_patient_assessment(
     db: AsyncSession,
     patient_id: str,
+    assessment_id: Optional[str] = None,
     final_score: Optional[int] = None,
     verified_site: Optional[bool] = None,
     verified_ischemia: Optional[bool] = None,
     verified_neuropathy: Optional[bool] = None,
+    verified_bacterial: Optional[bool] = None,
+    verified_area: Optional[bool] = None,
     verified_depth: Optional[bool] = None,
     doctor_notes: Optional[str] = None,
     physician_name: Optional[str] = "Dr. Sharma, MD",
@@ -179,7 +260,13 @@ async def verify_patient_assessment(
     call_back_days: Optional[int] = None
 ) -> Optional[WoundAssessment]:
     """Records physician digital validation sign-off and clinical prescriptions in the database."""
-    assessment = await get_patient_latest_assessment(db, patient_id)
+    assessment = None
+    if assessment_id:
+        candidate = await get_assessment_by_id(db, assessment_id)
+        if candidate and candidate.patient_id == patient_id:
+            assessment = candidate
+    if not assessment:
+        assessment = await get_patient_latest_assessment(db, patient_id)
     if not assessment:
         return None
 
@@ -187,19 +274,23 @@ async def verify_patient_assessment(
     resolved_site = bool(verified_site) if verified_site is not None else bool(assessment.site_score == 1)
     resolved_ischemia = bool(verified_ischemia) if verified_ischemia is not None else bool(assessment.ischemia_score == 1)
     resolved_neuropathy = bool(verified_neuropathy) if verified_neuropathy is not None else bool(assessment.neuropathy_score == 1)
+    resolved_bacterial = bool(verified_bacterial) if verified_bacterial is not None else bool(assessment.bacterial_score == 1)
+    resolved_area = bool(verified_area) if verified_area is not None else bool(assessment.area_score == 1)
     resolved_depth = bool(verified_depth) if verified_depth is not None else bool(assessment.depth_score == 1)
 
     assessment.site_score = 1 if resolved_site else 0
     assessment.ischemia_score = 1 if resolved_ischemia else 0
     assessment.neuropathy_score = 1 if resolved_neuropathy else 0
+    assessment.bacterial_score = 1 if resolved_bacterial else 0
+    assessment.area_score = 1 if resolved_area else 0
     assessment.depth_score = 1 if resolved_depth else 0
 
     recomputed_score = (
         assessment.site_score
         + assessment.ischemia_score
         + assessment.neuropathy_score
-        + int(assessment.bacterial_score or 0)
-        + int(assessment.area_score or 0)
+        + assessment.bacterial_score
+        + assessment.area_score
         + assessment.depth_score
     )
     resolved_score = max(0, min(6, int(final_score))) if final_score is not None else recomputed_score
@@ -215,9 +306,17 @@ async def verify_patient_assessment(
     assessment.triage_bg = triage_bg
     assessment.healing_estimate_weeks = healing_weeks
 
-    # Clear pending patient re-verification flag upon physician completion
+    # Clear pending patient re-verification flag & resolve ReverificationRequest audit rows
     if assessment.patient:
         assessment.patient.reverification_requested = False
+    await db.execute(
+        update(ReverificationRequest)
+        .where(
+            ReverificationRequest.patient_id == patient_id,
+            ReverificationRequest.status == "PENDING",
+        )
+        .values(status="RESOLVED")
+    )
 
     # Insert or update PhysicianValidation record
     existing_stmt = select(PhysicianValidation).where(PhysicianValidation.assessment_id == assessment.id)

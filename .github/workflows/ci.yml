@@ -47,6 +47,46 @@ jobs:
             tests/test_voice_agent.py \
             tests/test_crop_pipeline.py
 
+  postgres-integration:
+    name: Backend PostgreSQL 16 Migrations & Main-Chain E2E
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: heal6_ci
+          POSTGRES_PASSWORD: heal6_ci_password
+          POSTGRES_DB: heal6_ci_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install CPU-only PyTorch & test dependencies
+        run: |
+          pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.2.0,<2.7.0" "torchvision>=0.17.0,<0.22.0"
+          pip install -r requirements-dev.txt
+      - name: Run Alembic upgrade head against real PostgreSQL 16
+        env:
+          DATABASE_URL: postgresql+asyncpg://heal6_ci:heal6_ci_password@localhost:5432/heal6_ci_db
+        run: alembic upgrade head
+      - name: Run main clinical chain E2E against real PostgreSQL 16
+        env:
+          DATABASE_URL: postgresql+asyncpg://heal6_ci:heal6_ci_password@localhost:5432/heal6_ci_db
+        run: pytest -v --tb=short tests/test_main_chain_e2e.py tests/test_persistence.py
+
   doctor-portal:
     name: Doctor Portal Build
     runs-on: ubuntu-latest

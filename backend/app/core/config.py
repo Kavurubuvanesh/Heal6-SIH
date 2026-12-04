@@ -2,7 +2,7 @@ import os
 import warnings
 from typing import List
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 _BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _DEFAULT_SQLITE_PATH = os.path.join(_BACKEND_DIR, "heal6_clinical.db").replace("\\", "/")
@@ -25,7 +25,8 @@ def _resolve_jwt_secret() -> str:
     secret = (os.getenv("JWT_SECRET_KEY") or os.getenv("SECRET_KEY") or "").strip()
     lower = secret.lower()
     is_placeholder = (
-        "change_me" in lower
+        secret == _DEV_FALLBACK_JWT_SECRET
+        or "change_me" in lower
         or "changeme" in lower
         or "heal6_clinical_jwt_secret" in lower
         or "replace_me" in lower
@@ -100,6 +101,19 @@ def _strip_asyncpg_incompatible_params(url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(filtered), parts.fragment))
 
 
+def _strip_psycopg2_incompatible_params(url: str) -> str:
+    """Strip pooler-only query parameters like pgbouncer=true rejected by psycopg2."""
+    parts = urlsplit(url)
+    if not parts.query:
+        return url
+    filtered = [
+        (k, v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if k.lower() not in ("pgbouncer",)
+    ]
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(filtered), parts.fragment))
+
+
 class Settings(BaseModel):
     PROJECT_NAME: str = "Heal6 Clinical Telemetry API"
     VERSION: str = "3.2.0"
@@ -115,12 +129,15 @@ class Settings(BaseModel):
     CORS_ORIGINS: List[str] = _resolve_cors_origins()
     DOCTOR_INVITE_CODE: str = _resolve_doctor_invite_code()
     PUBLIC_BASE_URL: str = (os.getenv("PUBLIC_BASE_URL") or "").strip().rstrip("/")
+    TRUST_PROXY_HEADERS: bool = _resolve_bool_env("TRUST_PROXY_HEADERS", default=False)
+    TRUSTED_PROXY_COUNT: int = max(1, int(os.getenv("TRUSTED_PROXY_COUNT", "1") or "1"))
 
     # Unified Dual-Engine Database URL (SQLite locally, PostgreSQL/Supabase in Cloud)
     DATABASE_URL: str = os.getenv(
         "DATABASE_URL",
         f"sqlite+aiosqlite:///{_DEFAULT_SQLITE_PATH}"
     )
+    DIRECT_DATABASE_URL: str = (os.getenv("DIRECT_DATABASE_URL") or "").strip()
 
     # Cloud Object Storage (local | supabase | s3)
     STORAGE_BACKEND: str = (os.getenv("STORAGE_BACKEND") or "local").strip().lower()
@@ -135,10 +152,29 @@ class Settings(BaseModel):
     S3_REGION: str = (os.getenv("S3_REGION") or "auto").strip()
     S3_PUBLIC_BASE_URL: str = (os.getenv("S3_PUBLIC_BASE_URL") or "").strip().rstrip("/")
 
+    # Transactional Email & Mobile Push Notifications
+    SMTP_HOST: str = (os.getenv("SMTP_HOST") or "").strip()
+    SMTP_PORT: int = int(os.getenv("SMTP_PORT", "587") or "587")
+    SMTP_USER: str = (os.getenv("SMTP_USER") or "").strip()
+    SMTP_PASS: str = (os.getenv("SMTP_PASS") or "").strip()
+    SMTP_FROM: str = (os.getenv("SMTP_FROM") or "").strip()
+    RESEND_API_KEY: str = (os.getenv("RESEND_API_KEY") or "").strip()
+    EXPO_PUSH_ACCESS_TOKEN: str = (os.getenv("EXPO_PUSH_ACCESS_TOKEN") or "").strip()
+
     # AI Model Provisioning & Observability
     HEAL6_MODELS_BASE_URL: str = (os.getenv("HEAL6_MODELS_BASE_URL") or "").strip().rstrip("/")
     SENTRY_DSN: str = (os.getenv("SENTRY_DSN") or "").strip()
     SENTRY_TRACES_SAMPLE_RATE: float = float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0.1"))
+
+    @model_validator(mode="after")
+    def _reject_weak_production_secret(self):
+        if (self.ENVIRONMENT or "").strip().lower() in ("prod", "production"):
+            secret = (self.JWT_SECRET_KEY or "").strip()
+            if not secret or len(secret) < 24 or secret == _DEV_FALLBACK_JWT_SECRET:
+                raise ValueError(
+                    "JWT_SECRET_KEY must be a strong random value (>=24 chars) in production."
+                )
+        return self
 
     @property
     def is_postgres(self) -> bool:
@@ -174,9 +210,8 @@ class Settings(BaseModel):
             url = _strip_asyncpg_incompatible_params(url)
         return url
 
-    @property
-    def sync_database_url(self) -> str:
-        url = self.DATABASE_URL.strip()
+    def _to_sync_url(self, raw_url: str) -> str:
+        url = raw_url.strip()
         if url.startswith("sqlite+aiosqlite://"):
             return url.replace("sqlite+aiosqlite://", "sqlite://", 1)
         if url.startswith("postgresql+asyncpg://"):
@@ -185,10 +220,21 @@ class Settings(BaseModel):
             url = url.replace("postgresql://", "postgresql+psycopg2://", 1)
         elif url.startswith("postgres://"):
             url = url.replace("postgres://", "postgresql+psycopg2://", 1)
-        if url.startswith("postgresql+psycopg2://") and self.postgres_ssl_required and "sslmode=" not in url.lower():
-            sep = "&" if "?" in url else "?"
-            url = f"{url}{sep}sslmode=require"
+        if url.startswith("postgresql+psycopg2://"):
+            url = _strip_psycopg2_incompatible_params(url)
+            if self.postgres_ssl_required and "sslmode=" not in url.lower():
+                sep = "&" if "?" in url else "?"
+                url = f"{url}{sep}sslmode=require"
         return url
+
+    @property
+    def sync_database_url(self) -> str:
+        return self._to_sync_url(self.DATABASE_URL)
+
+    @property
+    def alembic_database_url(self) -> str:
+        """Uses DIRECT_DATABASE_URL (session port :5432) for Alembic DDL when configured, else sync_database_url."""
+        return self._to_sync_url(self.DIRECT_DATABASE_URL or self.DATABASE_URL)
 
 
 settings = Settings()

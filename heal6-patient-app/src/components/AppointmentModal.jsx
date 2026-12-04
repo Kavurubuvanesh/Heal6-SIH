@@ -45,14 +45,20 @@ function getStatusBadgeClass(status) {
 }
 
 export default function AppointmentModal({ isOpen, onClose, data, appointment, appointments = [], onCancelAppointment }) {
-  const [successToast, setSuccessToast] = useState('')
+  const [toast, setToast] = useState(null) // { type: 'success' | 'error', text: string }
   const [cancellingId, setCancellingId] = useState(null)
+  const [confirmCancelId, setConfirmCancelId] = useState(null)
 
   if (!isOpen) return null
 
   const activeList = appointments.length > 0
     ? appointments
     : (appointment ? [appointment] : [])
+
+  const showToast = (type, text) => {
+    setToast({ type, text })
+    setTimeout(() => setToast(null), 4000)
+  }
 
   const downloadIcsCalendar = (appt) => {
     if (!appt) return
@@ -85,8 +91,7 @@ export default function AppointmentModal({ isOpen, onClose, data, appointment, a
     link.click()
     document.body.removeChild(link)
     window.URL.revokeObjectURL(url)
-    setSuccessToast('Calendar reminder (.ics) with date & time downloaded!')
-    setTimeout(() => setSuccessToast(''), 3000)
+    showToast('success', 'Calendar reminder (.ics) with date & time downloaded!')
   }
 
   const handleCancel = async (rawId) => {
@@ -94,10 +99,10 @@ export default function AppointmentModal({ isOpen, onClose, data, appointment, a
     setCancellingId(rawId)
     try {
       await onCancelAppointment(rawId)
-      setSuccessToast('Appointment request cancelled.')
-      setTimeout(() => setSuccessToast(''), 3000)
+      setConfirmCancelId(null)
+      showToast('success', 'Appointment request cancelled.')
     } catch (err) {
-      setSuccessToast(err?.message || 'Could not cancel appointment.')
+      showToast('error', err?.message || 'Could not cancel appointment. Please check your connection and try again.')
     } finally {
       setCancellingId(null)
     }
@@ -128,10 +133,14 @@ export default function AppointmentModal({ isOpen, onClose, data, appointment, a
 
         {/* Modal Body */}
         <div className="p-6 overflow-y-auto space-y-5">
-          {successToast && (
-            <div className="p-3 rounded-xl bg-emerald-100 text-emerald-800 text-xs font-bold flex items-center gap-2 border border-emerald-300 animate-in fade-in">
-              <CheckCircle weight="fill" className="text-lg text-emerald-600" />
-              <span>{successToast}</span>
+          {toast && (
+            <div className={`p-3 rounded-xl text-xs font-bold flex items-center gap-2 border animate-in fade-in ${
+              toast.type === 'error'
+                ? 'bg-rose-50 text-rose-800 border-rose-300'
+                : 'bg-emerald-100 text-emerald-800 border-emerald-300'
+            }`}>
+              <CheckCircle weight="fill" className={`text-lg shrink-0 ${toast.type === 'error' ? 'text-rose-600' : 'text-emerald-600'}`} />
+              <span>{toast.text}</span>
             </div>
           )}
 
@@ -177,13 +186,33 @@ export default function AppointmentModal({ isOpen, onClose, data, appointment, a
                           <span>Add to Calendar (.ics)</span>
                         </button>
                         {!isCompleted && rawId && onCancelAppointment && (
-                          <button
-                            onClick={() => handleCancel(rawId)}
-                            disabled={cancellingId === rawId}
-                            className="py-2 px-3 bg-white border border-rose-300 hover:bg-rose-50 text-rose-700 rounded-xl text-xs font-bold transition-all cursor-pointer disabled:opacity-50"
-                          >
-                            {cancellingId === rawId ? 'Cancelling...' : 'Cancel Request'}
-                          </button>
+                          confirmCancelId === rawId ? (
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleCancel(rawId)}
+                                disabled={cancellingId === rawId}
+                                className="py-2 px-3 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold cursor-pointer disabled:opacity-50"
+                              >
+                                {cancellingId === rawId ? 'Cancelling...' : 'Confirm Cancel'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmCancelId(null)}
+                                className="py-2 px-2.5 bg-slate-100 text-slate-700 rounded-xl text-xs font-bold cursor-pointer"
+                              >
+                                Keep
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmCancelId(rawId)}
+                              className="py-2 px-3 bg-white border border-rose-300 hover:bg-rose-50 text-rose-700 rounded-xl text-xs font-bold transition-all cursor-pointer"
+                            >
+                              Cancel Request
+                            </button>
+                          )
                         )}
                       </div>
                     )}

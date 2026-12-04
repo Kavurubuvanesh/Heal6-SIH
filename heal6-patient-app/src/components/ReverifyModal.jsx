@@ -1,6 +1,6 @@
 import React, { useState, useRef } from 'react'
 import { ArrowClockwise, CameraPlus, CheckCircle, Trash, X, ShieldCheck } from '@phosphor-icons/react'
-import { submitPatientReverification } from '../services/api'
+import { submitPatientReverification, compressImageFileForUpload } from '../services/api'
 
 export default function ReverifyModal({ isOpen, onClose, onSubmitted, patientId = 'DFU-8842', reportNumber = null }) {
   const [isSubmitting, setIsSubmitting] = useState(false)
@@ -12,16 +12,27 @@ export default function ReverifyModal({ isOpen, onClose, onSubmitted, patientId 
 
   if (!isOpen) return null
 
-  const handlePhotoUpload = (e) => {
+  const handlePhotoUpload = async (e) => {
     if (e.target.files && e.target.files.length > 0) {
-      const files = Array.from(e.target.files)
-      files.forEach(file => {
-        const reader = new FileReader()
-        reader.onload = (event) => {
-          setExtraPhotos(prev => [...prev, { name: file.name, url: event.target.result }])
+      const remainingSlots = Math.max(0, 4 - extraPhotos.length)
+      const files = Array.from(e.target.files).slice(0, remainingSlots)
+      e.target.value = ''
+      for (const file of files) {
+        try {
+          const compressed = await compressImageFileForUpload(file)
+          const dataUrl = await new Promise((resolve, reject) => {
+            const reader = new FileReader()
+            reader.onload = (ev) => resolve(ev.target?.result)
+            reader.onerror = reject
+            reader.readAsDataURL(compressed)
+          })
+          if (dataUrl) {
+            setExtraPhotos(prev => [...prev.slice(0, 3), { name: file.name, url: dataUrl }])
+          }
+        } catch {
+          // ignore unreadable file
         }
-        reader.readAsDataURL(file)
-      })
+      }
     }
   }
 
@@ -30,6 +41,10 @@ export default function ReverifyModal({ isOpen, onClose, onSubmitted, patientId 
   }
 
   const handleSubmit = async () => {
+    if (!notes.trim() && extraPhotos.length === 0) {
+      setErrorMsg("Please add a brief note or at least one additional foot photo angle before submitting.")
+      return
+    }
     setIsSubmitting(true)
     setErrorMsg("")
     try {

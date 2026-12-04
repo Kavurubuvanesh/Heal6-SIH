@@ -139,6 +139,7 @@ export const AuthScreen = () => {
   const [consentAccepted, setConsentAccepted] = useState(false);
   const [privacyModalOpen, setPrivacyModalOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [checkingSession, setCheckingSession] = useState(true);
 
   // Forgot / Reset Password Modal State
   const [resetModalOpen, setResetModalOpen] = useState(false);
@@ -146,7 +147,9 @@ export const AuthScreen = () => {
   const [resetEmail, setResetEmail] = useState('');
   const [resetCode, setResetCode] = useState('');
   const [resetNewPassword, setResetNewPassword] = useState('');
+  const [showResetPassword, setShowResetPassword] = useState(false);
   const [resetInfoBanner, setResetInfoBanner] = useState<string | null>(null);
+  const [resetWarningBanner, setResetWarningBanner] = useState<string | null>(null);
   const [resetBusy, setResetBusy] = useState(false);
 
   const completeNavigation = async (profile: UserProfile | null, forceProfileSetup: boolean) => {
@@ -161,18 +164,28 @@ export const AuthScreen = () => {
   useEffect(() => {
     let mounted = true;
     (async () => {
-      const token = await AppStorage.getToken();
-      if (!token) return;
-      const valid = await AuthService.validateSession();
-      if (!mounted) return;
-      if (!valid) {
-        await AppStorage.clearAuth();
-        return;
+      try {
+        const token = await AppStorage.getToken();
+        if (!token) return;
+        const valid = await AuthService.validateSession();
+        if (!mounted) return;
+        if (!valid) {
+          await AppStorage.clearAuth();
+          return;
+        }
+        const profileRes = await AuthService.getProfileResult();
+        const cached = await AppStorage.getProfile();
+        const resolved = profileRes.profile || cached;
+        if (!mounted) return;
+        if (!resolved && profileRes.transientError) {
+          // Preserve returning session when 4G briefly drops during cold boot
+          navigation.replace(ROUTES.MAIN_APP);
+          return;
+        }
+        await completeNavigation(resolved, false);
+      } finally {
+        if (mounted) setCheckingSession(false);
       }
-      const remoteProfile = await AuthService.getProfile();
-      const profile = remoteProfile || (await AppStorage.getProfile());
-      if (!mounted) return;
-      await completeNavigation(profile, false);
     })();
     return () => {
       mounted = false;
@@ -219,12 +232,22 @@ export const AuthScreen = () => {
       } else {
         await AuthService.register(email.trim(), password, name.trim(), consentAccepted);
       }
-      const profile = await AuthService.getProfile();
+      const profileRes = await AuthService.getProfileResult();
+      const cleanEmail = email.trim().toLowerCase();
+      if (!isNewSignup && !profileRes.ok && profileRes.transientError) {
+        const cached = await AppStorage.getProfile();
+        if (cached && (!cached.email || cached.email.toLowerCase() === cleanEmail)) {
+          setProfile(cached);
+        }
+        navigation.replace(ROUTES.MAIN_APP);
+        return;
+      }
+      const profile = profileRes.profile;
       const hydratedProfile: UserProfile | null = profile
-        ? { ...profile, email: profile.email || email.trim().toLowerCase() }
+        ? { ...profile, email: profile.email || cleanEmail }
         : {
             name: name.trim(),
-            email: email.trim().toLowerCase(),
+            email: cleanEmail,
             age: '',
             gender: '',
             dateOfBirth: '',
@@ -283,7 +306,9 @@ export const AuthScreen = () => {
     setResetStep('request');
     setResetCode('');
     setResetNewPassword('');
+    setShowResetPassword(false);
     setResetInfoBanner(null);
+    setResetWarningBanner(null);
     setResetModalOpen(true);
   };
 
@@ -294,8 +319,18 @@ export const AuthScreen = () => {
       return;
     }
     setResetBusy(true);
+    setResetWarningBanner(null);
     try {
       const res = await AuthService.requestPasswordReset(clean);
+      if (res.emailDelivered === false && !res.devResetCode) {
+        setResetInfoBanner(null);
+        setResetWarningBanner(
+          res.message ||
+            'Email delivery is not configured on this server. Please contact your clinic administrator to reset your password.'
+        );
+        setResetStep('request');
+        return;
+      }
       setResetInfoBanner(res.message);
       setResetStep('confirm');
     } catch (err: any) {
@@ -327,6 +362,16 @@ export const AuthScreen = () => {
       setResetBusy(false);
     }
   };
+
+  if (checkingSession) {
+    return (
+      <View style={styles.sessionSplash}>
+        <Heal6Logo />
+        <ActivityIndicator size="large" color={Colors.primaryTeal} style={{ marginTop: 22 }} />
+        <Text style={styles.sessionSplashText}>Restoring your secure Heal6 session...</Text>
+      </View>
+    );
+  }
 
   return (
     <KeyboardAvoidingView style={styles.container} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
@@ -556,90 +601,132 @@ export const AuthScreen = () => {
         animationType="slide"
         onRequestClose={() => setResetModalOpen(false)}
       >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalCard}>
-            <Text style={styles.modalTitle}>{t.resetPasswordTitle || 'Reset Your Password'}</Text>
-            <Text style={styles.resetSubtitle}>
-              {resetStep === 'request'
-                ? (t.resetPasswordSubtitle || 'Enter your registered email to receive a 6-digit reset verification code.')
-                : 'Enter the 6-digit verification code and choose a new password.'}
-            </Text>
+        <KeyboardAvoidingView
+          style={styles.modalBackdrop}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        >
+          <ScrollView
+            contentContainerStyle={{ flexGrow: 1, justifyContent: 'center' }}
+            keyboardShouldPersistTaps="handled"
+          >
+            <View style={styles.modalCard}>
+              <Text style={styles.modalTitle}>{t.resetPasswordTitle || 'Reset Your Password'}</Text>
+              <Text style={styles.resetSubtitle}>
+                {resetStep === 'request'
+                  ? (t.resetPasswordSubtitle || 'Enter your registered email to receive a 6-digit reset verification code.')
+                  : 'Enter the 6-digit verification code and choose a new password.'}
+              </Text>
 
-            {resetInfoBanner && (
-              <View style={styles.resetInfoBox}>
-                <Ionicons name="information-circle-outline" size={18} color={Colors.primaryDark} />
-                <Text style={styles.resetInfoText}>{resetInfoBanner}</Text>
-              </View>
-            )}
-
-            <View style={styles.fieldGroup}>
-              <Text style={styles.label}>{t.email || 'Email'}</Text>
-              <TextInput
-                style={styles.input}
-                value={resetEmail}
-                onChangeText={setResetEmail}
-                autoCapitalize="none"
-                keyboardType="email-address"
-                placeholder="name@example.com"
-                placeholderTextColor={Colors.textMuted}
-                editable={resetStep === 'request'}
-              />
-            </View>
-
-            {resetStep === 'confirm' && (
-              <>
-                <View style={styles.fieldGroup}>
-                  <Text style={styles.label}>{t.resetCodeLabel || '6-Digit Verification Code'}</Text>
-                  <TextInput
-                    style={styles.input}
-                    value={resetCode}
-                    onChangeText={setResetCode}
-                    keyboardType="number-pad"
-                    maxLength={6}
-                    placeholder="123456"
-                    placeholderTextColor={Colors.textMuted}
-                  />
+              {resetWarningBanner && (
+                <View style={styles.resetWarnBox}>
+                  <Ionicons name="warning-outline" size={18} color="#B45309" />
+                  <Text style={styles.resetWarnText}>{resetWarningBanner}</Text>
                 </View>
-                <View style={styles.fieldGroup}>
-                  <Text style={styles.label}>{t.newPasswordLabel || 'New Password (min 6 chars)'}</Text>
-                  <TextInput
-                    style={styles.input}
-                    value={resetNewPassword}
-                    onChangeText={setResetNewPassword}
-                    secureTextEntry
-                    placeholder="••••••••"
-                    placeholderTextColor={Colors.textMuted}
-                  />
-                </View>
-              </>
-            )}
-
-            <TouchableOpacity
-              style={styles.primaryButton}
-              disabled={resetBusy}
-              onPress={resetStep === 'request' ? handleRequestResetCode : handleConfirmReset}
-              activeOpacity={0.85}
-            >
-              {resetBusy ? (
-                <ActivityIndicator color={Colors.white} />
-              ) : (
-                <Text style={styles.primaryText}>
-                  {resetStep === 'request'
-                    ? (t.sendResetCode || 'Send 6-Digit Code')
-                    : (t.updatePassword || 'Update Password')}
-                </Text>
               )}
-            </TouchableOpacity>
 
-            <TouchableOpacity
-              style={styles.resetCancelBtn}
-              onPress={() => setResetModalOpen(false)}
-              disabled={resetBusy}
-            >
-              <Text style={styles.resetCancelText}>{t.cancel || 'Cancel'}</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
+              {resetInfoBanner && (
+                <View style={styles.resetInfoBox}>
+                  <Ionicons name="information-circle-outline" size={18} color={Colors.primaryDark} />
+                  <Text style={styles.resetInfoText}>{resetInfoBanner}</Text>
+                </View>
+              )}
+
+              <View style={styles.fieldGroup}>
+                <Text style={styles.label}>{t.email || 'Email'}</Text>
+                <TextInput
+                  style={styles.input}
+                  value={resetEmail}
+                  onChangeText={setResetEmail}
+                  autoCapitalize="none"
+                  keyboardType="email-address"
+                  placeholder="name@example.com"
+                  placeholderTextColor={Colors.textMuted}
+                  editable={resetStep === 'request'}
+                />
+              </View>
+
+              {resetStep === 'confirm' && (
+                <>
+                  <View style={styles.resetHelperRow}>
+                    <TouchableOpacity
+                      disabled={resetBusy}
+                      onPress={() => {
+                        setResetStep('request');
+                        setResetCode('');
+                      }}
+                    >
+                      <Text style={styles.resetHelperLink}>Change Email</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity disabled={resetBusy} onPress={handleRequestResetCode}>
+                      <Text style={styles.resetHelperLink}>Resend Code</Text>
+                    </TouchableOpacity>
+                  </View>
+                  <View style={styles.fieldGroup}>
+                    <Text style={styles.label}>{t.resetCodeLabel || '6-Digit Verification Code'}</Text>
+                    <TextInput
+                      style={styles.input}
+                      value={resetCode}
+                      onChangeText={setResetCode}
+                      keyboardType="number-pad"
+                      maxLength={6}
+                      placeholder="123456"
+                      placeholderTextColor={Colors.textMuted}
+                    />
+                  </View>
+                  <View style={styles.fieldGroup}>
+                    <Text style={styles.label}>{t.newPasswordLabel || 'New Password (min 6 chars)'}</Text>
+                    <View style={styles.passwordContainer}>
+                      <TextInput
+                        style={styles.passwordInput}
+                        value={resetNewPassword}
+                        onChangeText={setResetNewPassword}
+                        secureTextEntry={!showResetPassword}
+                        placeholder="••••••••"
+                        placeholderTextColor={Colors.textMuted}
+                      />
+                      <TouchableOpacity
+                        style={styles.eyeBtn}
+                        onPress={() => setShowResetPassword((v) => !v)}
+                        hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                      >
+                        <Ionicons
+                          name={showResetPassword ? 'eye-off-outline' : 'eye-outline'}
+                          size={20}
+                          color={Colors.textSecondary}
+                        />
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+                </>
+              )}
+
+              <TouchableOpacity
+                style={styles.primaryButton}
+                disabled={resetBusy}
+                onPress={resetStep === 'request' ? handleRequestResetCode : handleConfirmReset}
+                activeOpacity={0.85}
+              >
+                {resetBusy ? (
+                  <ActivityIndicator color={Colors.white} />
+                ) : (
+                  <Text style={styles.primaryText}>
+                    {resetStep === 'request'
+                      ? (t.sendResetCode || 'Send 6-Digit Code')
+                      : (t.updatePassword || 'Update Password')}
+                  </Text>
+                )}
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.resetCancelBtn}
+                onPress={() => setResetModalOpen(false)}
+                disabled={resetBusy}
+              >
+                <Text style={styles.resetCancelText}>{t.cancel || 'Cancel'}</Text>
+              </TouchableOpacity>
+            </View>
+          </ScrollView>
+        </KeyboardAvoidingView>
       </Modal>
     </KeyboardAvoidingView>
   );
@@ -814,6 +901,41 @@ const styles = StyleSheet.create({
   resetCancelText: { fontSize: 13, fontWeight: '700', color: Colors.textSecondary },
   modalScroll: { maxHeight: 320, marginBottom: 14 },
   modalBody: { fontSize: 13, lineHeight: 20, color: Colors.textSecondary },
+  sessionSplash: {
+    flex: 1,
+    backgroundColor: Colors.background,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 24,
+  },
+  sessionSplashText: {
+    marginTop: 12,
+    fontSize: 13,
+    fontWeight: '600',
+    color: Colors.textSecondary,
+  },
+  resetWarnBox: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+    backgroundColor: '#FFFBEB',
+    borderWidth: 1,
+    borderColor: '#FDE68A',
+    borderRadius: 10,
+    padding: 10,
+    marginBottom: 12,
+  },
+  resetWarnText: { flex: 1, fontSize: 12, lineHeight: 17, color: '#92400E', fontWeight: '600' },
+  resetHelperRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    marginBottom: 10,
+  },
+  resetHelperLink: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: Colors.primaryTeal,
+  },
 });
 
 export default AuthScreen;

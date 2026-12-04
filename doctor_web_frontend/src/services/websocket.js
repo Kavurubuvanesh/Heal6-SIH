@@ -4,7 +4,7 @@
  * clinician JWT token authentication, and clean disconnect on sign-out.
  */
 
-import { API_BASE_URL, getAuthToken } from './api'
+import { API_BASE_URL, getAuthToken, notifyAuthExpired } from './api'
 
 const resolveStreamEndpoints = () => {
   const envUrl = (import.meta.env.VITE_API_URL ?? '').trim().replace(/\/+$/, '')
@@ -34,17 +34,16 @@ const resolveStreamEndpoints = () => {
   }
 
   if (typeof window !== 'undefined' && window.location?.host) {
-    const { protocol, hostname, host, port } = window.location
+    const { protocol, hostname, host } = window.location
     const wsProto = protocol === 'https:' ? 'wss:' : 'ws:'
-    // 3. Hosted behind Nginx / Cloud reverse proxy on standard ports (80/443) or non-Vite ports: use same-origin!
-    const isViteDevPort = port === '5173' || port === '5174'
-    if (!isViteDevPort) {
+    // 3. Production builds (including Docker Compose Nginx on :5173 or cloud proxies): ALWAYS use same-origin
+    if (!import.meta.env.DEV) {
       return {
         wsBase: `${wsProto}//${host}/api/v1/stream/ws/triage`,
         sseBase: `${protocol}//${host}/api/v1/stream/events/triage`,
       }
     }
-    // 4. Local Vite dev server on :5173 (localhost or LAN IP) -> target backend :8000
+    // 4. Local Vite dev server -> target backend :8000
     const devHost = hostname === 'localhost' ? '127.0.0.1' : hostname
     return {
       wsBase: `${wsProto}//${devHost}:8000/api/v1/stream/ws/triage`,
@@ -74,12 +73,16 @@ class TriageStreamClient {
     this.lastPingTime = 0
     this.manuallyDisconnected = false
 
+    this.hasConnectedOnce = false
     this.listeners = {
       intake: [],
       critical: [],
       verified: [],
       reverify: [],
       appointment: [],
+      appointmentUpdated: [],
+      archived: [],
+      reconnected: [],
       status: []
     }
   }
@@ -101,11 +104,16 @@ class TriageStreamClient {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` }
       })
-      if (!res.ok) return null
+      if (res.status === 401 || res.status === 403) {
+        notifyAuthExpired('Your clinical session expired. Please sign in again to resume real-time triage alerts.')
+        this.manuallyDisconnected = true
+        return { ticket: null, authExpired: true }
+      }
+      if (!res.ok) return { ticket: null, authExpired: false }
       const data = await res.json().catch(() => null)
-      return data?.ticket || null
+      return { ticket: data?.ticket || null, authExpired: false }
     } catch {
-      return null
+      return { ticket: null, authExpired: false }
     }
   }
 
@@ -121,10 +129,14 @@ class TriageStreamClient {
     }
 
     try {
-      const ticket = await this.fetchStreamTicket(token)
-      if (this.manuallyDisconnected) return
-      const authQuery = ticket ? `ticket=${encodeURIComponent(ticket)}` : `token=${encodeURIComponent(token)}`
-      const wsUrl = `${WS_BASE_URL}?${authQuery}`
+      const { ticket, authExpired } = await this.fetchStreamTicket(token)
+      if (this.manuallyDisconnected || authExpired) return
+      // Never leak long-lived 24h JWT into URL query strings — retry cleanly if short-lived ticket endpoint is temporarily unreachable
+      if (!ticket) {
+        this.scheduleReconnect()
+        return
+      }
+      const wsUrl = `${WS_BASE_URL}?ticket=${encodeURIComponent(ticket)}`
       this.ws = new WebSocket(wsUrl)
 
       this.ws.onopen = () => {
@@ -132,11 +144,16 @@ class TriageStreamClient {
           this.sse.close()
           this.sse = null
         }
+        const wasReconnect = this.hasConnectedOnce
+        this.hasConnectedOnce = true
         this.isConnected = true
         this.protocol = 'WS'
         this.reconnectAttempts = 0
         this.notifyStatus()
         this.startHeartbeat()
+        if (wasReconnect) {
+          this.listeners.reconnected.forEach((fn) => fn())
+        }
         console.log('⚡ [Heal6 WS] Authenticated triage stream connected via WebSocket.')
       }
 
@@ -154,7 +171,12 @@ class TriageStreamClient {
         this.isConnected = false
         this.protocol = 'DISCONNECTED'
         this.notifyStatus()
-        if (this.manuallyDisconnected || ev?.code === 4401) {
+        if (ev?.code === 4401) {
+          notifyAuthExpired('Your clinical session expired. Please sign in again.')
+          this.manuallyDisconnected = true
+          return
+        }
+        if (this.manuallyDisconnected) {
           return
         }
         this.scheduleReconnect()
@@ -175,16 +197,24 @@ class TriageStreamClient {
     if (this.sse) this.sse.close()
 
     try {
-      const ticket = await this.fetchStreamTicket(token)
-      if (this.manuallyDisconnected) return
-      const authQuery = ticket ? `ticket=${encodeURIComponent(ticket)}` : `token=${encodeURIComponent(token)}`
-      const sseUrl = `${SSE_BASE_URL}?${authQuery}`
+      const { ticket, authExpired } = await this.fetchStreamTicket(token)
+      if (this.manuallyDisconnected || authExpired) return
+      if (!ticket) {
+        this.reconnectTimer = setTimeout(() => this.initWebSocket(), 4000)
+        return
+      }
+      const sseUrl = `${SSE_BASE_URL}?ticket=${encodeURIComponent(ticket)}`
       this.sse = new EventSource(sseUrl)
 
       this.sse.onopen = () => {
+        const wasReconnect = this.hasConnectedOnce
+        this.hasConnectedOnce = true
         this.isConnected = true
         this.protocol = 'SSE'
         this.notifyStatus()
+        if (wasReconnect) {
+          this.listeners.reconnected.forEach((fn) => fn())
+        }
         console.log('📡 [Heal6 SSE] Authenticated triage stream connected via SSE.')
       }
 
@@ -235,6 +265,10 @@ class TriageStreamClient {
       this.listeners.reverify.forEach(fn => fn(data))
     } else if (type === 'APPOINTMENT_REQUESTED') {
       this.listeners.appointment.forEach(fn => fn(data))
+    } else if (type === 'APPOINTMENT_UPDATED') {
+      this.listeners.appointmentUpdated.forEach(fn => fn(data))
+    } else if (type === 'PATIENT_ARCHIVED') {
+      this.listeners.archived.forEach(fn => fn(data))
     }
   }
 

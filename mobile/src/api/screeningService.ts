@@ -1,13 +1,37 @@
 import { Image, Platform } from 'react-native';
 import * as ImageManipulator from 'expo-image-manipulator';
-import { apiClient } from './client';
+import { apiClient, rewriteMediaUrlToApiOrigin } from './client';
 import { ClinicalRequest, SinbadResponse } from '../types/sinbad.types';
 
 const MAX_UPLOAD_DIMENSION = 1280;
 const UPLOAD_JPEG_QUALITY = 0.78;
 
+function normalizeReportUrls(report: SinbadResponse): SinbadResponse {
+  if (!report || typeof report !== 'object') return report;
+  const copy: any = { ...report };
+  if (typeof copy.pdfUrl === 'string' && copy.pdfUrl) {
+    copy.pdfUrl = rewriteMediaUrlToApiOrigin(copy.pdfUrl);
+  }
+  if (typeof copy.originalImage === 'string' && copy.originalImage) {
+    copy.originalImage = rewriteMediaUrlToApiOrigin(copy.originalImage);
+  }
+  if (typeof copy.croppedImage === 'string' && copy.croppedImage) {
+    copy.croppedImage = rewriteMediaUrlToApiOrigin(copy.croppedImage);
+  }
+  if (typeof copy.imageUri === 'string' && copy.imageUri) {
+    copy.imageUri = rewriteMediaUrlToApiOrigin(copy.imageUri);
+  }
+  return copy as SinbadResponse;
+}
+
 async function compressPhotoForUpload(uri: string): Promise<string> {
-  if (Platform.OS === 'web' || !uri || uri.startsWith('http://') || uri.startsWith('https://')) {
+  if (
+    Platform.OS === 'web' ||
+    !uri ||
+    uri.startsWith('http://') ||
+    uri.startsWith('https://') ||
+    uri.startsWith('data:')
+  ) {
     return uri;
   }
   try {
@@ -25,6 +49,9 @@ async function compressPhotoForUpload(uri: string): Promise<string> {
       } else if (dims.height > dims.width && dims.height > MAX_UPLOAD_DIMENSION) {
         actions.push({ resize: { height: MAX_UPLOAD_DIMENSION } });
       }
+    } else {
+      // Fallback downscale when native content:// dimensions cannot be probed
+      actions.push({ resize: { width: MAX_UPLOAD_DIMENSION } });
     }
     const manipulated = await ImageManipulator.manipulateAsync(uri, actions, {
       compress: UPLOAD_JPEG_QUALITY,
@@ -95,26 +122,23 @@ export const ScreeningService = {
         'Accept': 'application/json',
       },
       transformRequest: [(data) => data],
-      timeout: 45000,
+      timeout: 60000,
     });
-    return data;
+    return normalizeReportUrls(data);
   },
   async listReports(): Promise<SinbadResponse[]> {
     const { data } = await apiClient.get<SinbadResponse[]>('/api/v1/reports');
-    return data;
+    return Array.isArray(data) ? data.map(normalizeReportUrls) : [];
   },
   getPdfUrl(reportNumber: string, token?: string) {
     return `${apiClient.defaults.baseURL}/api/v1/reports/${encodeURIComponent(reportNumber)}/pdf${token ? `?token=${encodeURIComponent(token)}` : ''}`;
   },
   async getPdfLink(reportNumber: string): Promise<string> {
     const { data } = await apiClient.get<{ url: string }>(`/api/v1/reports/${encodeURIComponent(reportNumber)}/pdf-link`);
-    const base = apiClient.defaults.baseURL || '';
-    if (data.url && base && (data.url.includes('127.0.0.1') || data.url.includes('localhost'))) {
-      return data.url.replace(/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?/, base);
-    }
-    return data.url;
+    return rewriteMediaUrlToApiOrigin(data?.url || '');
   },
   async getLatestDoctorReview(reportNumber?: string): Promise<{
+    ok?: boolean;
     hasReview: boolean;
     reverificationRequested?: boolean;
     patientIdentifier?: string;
@@ -151,31 +175,37 @@ export const ScreeningService = {
     try {
       const params = reportNumber ? { report_number: reportNumber } : undefined;
       const { data } = await apiClient.get<any>('/api/v1/screenings/latest-review', { params });
-      return data;
+      return { ok: true, ...(data || { hasReview: false }) };
     } catch {
-      return { hasReview: false };
+      return { ok: false, hasReview: false };
     }
   },
   async requestReverification(
     patientIdentifier: string,
     patientNotes: string,
-    reportNumber?: string
+    reportNumber?: string,
+    extraPhotos?: string[]
   ): Promise<{ status: string; message?: string }> {
     const { data } = await apiClient.post<any>(
       `/api/v1/patients/${encodeURIComponent(patientIdentifier)}/reverify`,
       {
         patientNotes,
         ...(reportNumber ? { reportNumber } : {}),
+        ...(extraPhotos && extraPhotos.length > 0 ? { extraPhotos } : {}),
       }
     );
     return data;
   },
-  async getMyReferrals(): Promise<PatientReferral[]> {
+  async getMyReferralsResult(): Promise<{ ok: boolean; referrals: PatientReferral[] }> {
     try {
       const { data } = await apiClient.get<{ success?: boolean; referrals?: PatientReferral[] }>('/api/v1/screenings/referrals');
-      return Array.isArray(data?.referrals) ? data.referrals : [];
+      return { ok: true, referrals: Array.isArray(data?.referrals) ? data.referrals : [] };
     } catch {
-      return [];
+      return { ok: false, referrals: [] };
     }
+  },
+  async getMyReferrals(): Promise<PatientReferral[]> {
+    const res = await this.getMyReferralsResult();
+    return res.referrals;
   },
 };

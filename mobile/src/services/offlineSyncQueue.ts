@@ -1,7 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Platform } from 'react-native';
 import * as ImageManipulator from 'expo-image-manipulator';
-import { apiClient } from '../api/client';
+import { apiClient, checkBackendHealth } from '../api/client';
 import { ScreeningService } from '../api/screeningService';
 import { OfflineStorage } from './offlineStorage';
 import { AppStorage } from './appStorage';
@@ -214,16 +214,37 @@ export const OfflineSyncQueue = {
         readList<PendingAppointmentItem>(apptsKey),
       ]);
 
+      const currentCounts: PendingSyncCounts = {
+        scans: pendingScans.length,
+        appointments: pendingAppts.length,
+        total: pendingScans.length + pendingAppts.length,
+      };
+      if (currentCounts.total === 0) {
+        return {
+          syncedScans: 0,
+          syncedAppointments: 0,
+          droppedInvalidScans: 0,
+          remaining: currentCounts,
+        };
+      }
+
+      // Check connectivity BEFORE draining so offline polls NEVER touch attempts or drop queued scans
+      const isOnline = await checkBackendHealth();
+      if (!isOnline) {
+        return {
+          syncedScans: 0,
+          syncedAppointments: 0,
+          droppedInvalidScans: 0,
+          remaining: currentCounts,
+        };
+      }
+
       let syncedScans = 0;
       let droppedInvalidScans = 0;
       let syncedAppointments = 0;
 
       const remainingScans: PendingScanItem[] = [];
       for (const scan of pendingScans) {
-        if ((scan.attempts || 0) >= MAX_SYNC_ATTEMPTS) {
-          droppedInvalidScans += 1;
-          continue;
-        }
         try {
           let result;
           try {
@@ -265,14 +286,17 @@ export const OfflineSyncQueue = {
           syncedScans += 1;
         } catch (err: any) {
           const status = err?.response?.status;
-          // 400/403/413/422 means server permanently rejected this item — stop retrying forever
+          // 400/403/413/422 means server permanently rejected this item (e.g. blurry photo) — drop cleanly
           if (status === 400 || status === 403 || status === 413 || status === 422) {
             droppedInvalidScans += 1;
             continue;
           }
-          // Stop early on 401 so user can sign back in without losing queued items
-          if (status === 401) {
-            remainingScans.push(scan);
+          // Never drop or burn attempts on network outage, auth expiry, rate limit, or 5xx outage
+          if (!status || status === 401 || status === 408 || status === 429 || status >= 500) {
+            remainingScans.push({
+              ...scan,
+              lastError: err?.response?.data?.detail || err?.message || 'Network unavailable',
+            });
             continue;
           }
           const nextAttempts = (scan.attempts || 0) + 1;
@@ -283,7 +307,7 @@ export const OfflineSyncQueue = {
           remainingScans.push({
             ...scan,
             attempts: nextAttempts,
-            lastError: err?.response?.data?.detail || err?.message || 'Network unavailable',
+            lastError: err?.response?.data?.detail || err?.message || 'Sync error',
           });
         }
       }
@@ -291,9 +315,6 @@ export const OfflineSyncQueue = {
 
       const remainingAppts: PendingAppointmentItem[] = [];
       for (const appt of pendingAppts) {
-        if ((appt.attempts || 0) >= MAX_SYNC_ATTEMPTS) {
-          continue;
-        }
         try {
           await apiClient.post('/api/v1/appointments', {
             reason: appt.reason,
@@ -308,6 +329,14 @@ export const OfflineSyncQueue = {
           if (status === 400 || status === 403 || status === 422) {
             continue;
           }
+          // Preserve offline/server-error appointments indefinitely without burning retries
+          if (!status || status === 401 || status === 408 || status === 429 || status >= 500) {
+            remainingAppts.push({
+              ...appt,
+              lastError: err?.response?.data?.detail || err?.message || 'Network unavailable',
+            });
+            continue;
+          }
           const nextAttempts = (appt.attempts || 0) + 1;
           if (nextAttempts >= MAX_SYNC_ATTEMPTS) {
             continue;
@@ -315,7 +344,7 @@ export const OfflineSyncQueue = {
           remainingAppts.push({
             ...appt,
             attempts: nextAttempts,
-            lastError: err?.response?.data?.detail || err?.message || 'Network unavailable',
+            lastError: err?.response?.data?.detail || err?.message || 'Sync error',
           });
         }
       }

@@ -38,10 +38,21 @@ RUN pip install --no-cache-dir -r requirements.txt
 # 3. Copy application source code & Alembic migrations
 COPY . /app
 
-# Optional build-time model weight download when HEAL6_MODELS_BASE_URL is supplied
+# Optional build-time model weight download when remote model URLs are supplied
 ARG HEAL6_MODELS_BASE_URL=""
-RUN if [ -n "$HEAL6_MODELS_BASE_URL" ]; then \
-        HEAL6_MODELS_BASE_URL="$HEAL6_MODELS_BASE_URL" python scripts/fetch_models.py; \
+ARG HEAL6_CONVNEXT_URL=""
+ARG HEAL6_UNETPP_URL=""
+ARG HEAL6_MODELS_AUTH_TOKEN=""
+ARG HEAL6_CONVNEXT_SHA256=""
+ARG HEAL6_UNETPP_SHA256=""
+RUN if [ -n "$HEAL6_MODELS_BASE_URL" ] || [ -n "$HEAL6_CONVNEXT_URL" ] || [ -n "$HEAL6_UNETPP_URL" ]; then \
+        HEAL6_MODELS_BASE_URL="$HEAL6_MODELS_BASE_URL" \
+        HEAL6_CONVNEXT_URL="$HEAL6_CONVNEXT_URL" \
+        HEAL6_UNETPP_URL="$HEAL6_UNETPP_URL" \
+        HEAL6_MODELS_AUTH_TOKEN="$HEAL6_MODELS_AUTH_TOKEN" \
+        HEAL6_CONVNEXT_SHA256="$HEAL6_CONVNEXT_SHA256" \
+        HEAL6_UNETPP_SHA256="$HEAL6_UNETPP_SHA256" \
+        python scripts/fetch_models.py; \
     fi
 
 RUN mkdir -p /app/storage/uploads /app/storage/reports /app/models /app/app/ml_engine/weights && \
@@ -51,9 +62,9 @@ USER heal6
 
 EXPOSE 8000
 
-# Dynamic-port readiness probe (compatible with Railway, Render, Fly.io, Cloud Run)
-HEALTHCHECK --interval=30s --timeout=8s --start-period=30s --retries=3 \
-    CMD sh -c 'curl -fsS "http://127.0.0.1:${PORT:-8000}/health" || exit 1'
+# Strict readiness probe (returns 503 until DB, PyTorch weights, and storage are ready)
+HEALTHCHECK --interval=30s --timeout=8s --start-period=60s --retries=3 \
+    CMD sh -c 'curl -fsS "http://127.0.0.1:${PORT:-8000}/ready" || exit 1'
 
 # Run Alembic migrations cleanly then boot Uvicorn with --proxy-headers for HTTPS TLS terminators
 CMD ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers ${UVICORN_WORKERS:-1} --proxy-headers --forwarded-allow-ips='*'"]

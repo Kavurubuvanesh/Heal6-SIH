@@ -15,7 +15,7 @@ import {
 import Heal6Logo from './Heal6Logo'
 import { loginDoctor, registerDoctor } from '../services/api'
 
-export default function DoctorAuthModal({ isOpen, onClose, onLoginSuccess }) {
+export default function DoctorAuthModal({ isOpen, onClose, onLoginSuccess, noticeMessage = '' }) {
   const [authMode, setAuthMode] = useState('signin')
 
   // Sign In state (never pre-fill credentials in client code)
@@ -28,6 +28,8 @@ export default function DoctorAuthModal({ isOpen, onClose, onLoginSuccess }) {
   // Sign Up state (invite-code gated clinician registration)
   const [signupName, setSignupName] = useState('')
   const [signupEmail, setSignupEmail] = useState('')
+  const [signupDepartment, setSignupDepartment] = useState('Endocrinology & Diabetic Foot Unit')
+  const [signupFacility, setSignupFacility] = useState('Heal6 Podiatric & Limb Preservation Center')
   const [signupLicense, setSignupLicense] = useState('')
   const [signupInviteCode, setSignupInviteCode] = useState('')
   const [signupPassword, setSignupPassword] = useState('')
@@ -109,7 +111,8 @@ export default function DoctorAuthModal({ isOpen, onClose, onLoginSuccess }) {
         name: signupName.trim(),
         email: signupEmail.trim(),
         password: signupPassword,
-        department: 'Endocrinology & Diabetic Foot Unit',
+        department: signupDepartment.trim() || 'Endocrinology & Diabetic Foot Unit',
+        facility: signupFacility.trim() || 'Heal6 Podiatric & Limb Preservation Center',
         license: signupLicense.trim(),
         inviteCode: signupInviteCode.trim()
       })
@@ -185,10 +188,16 @@ export default function DoctorAuthModal({ isOpen, onClose, onLoginSuccess }) {
 
         {authMode === 'signin' && (
           <form onSubmit={handleSignIn} className="p-8 pt-4 space-y-4">
+            {noticeMessage && !errorMessage && (
+              <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300 text-xs font-semibold flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{noticeMessage}</span>
+              </div>
+            )}
             {errorMessage && (
               <div className="p-3 rounded-xl bg-[#fff1f2] dark:bg-rose-950/50 border border-[#f43f5e]/40 text-[#f43f5e] dark:text-rose-400 text-xs font-semibold flex items-center gap-2">
                 <AlertCircle className="w-4 h-4 shrink-0" />
-                <span>{errorMessage}</span>
+                <span>{typeof errorMessage === 'string' ? errorMessage : 'Authentication failed.'}</span>
               </div>
             )}
 
@@ -294,6 +303,33 @@ export default function DoctorAuthModal({ isOpen, onClose, onLoginSuccess }) {
                   onChange={(e) => setSignupEmail(e.target.value)}
                   placeholder="doctor@hospital.org"
                   className={inputClass}
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  Department / Specialty
+                </label>
+                <input
+                  type="text"
+                  value={signupDepartment}
+                  onChange={(e) => setSignupDepartment(e.target.value)}
+                  placeholder="Endocrinology & DFU Unit"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/90 dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 text-xs font-semibold focus:outline-hidden focus:border-[#0d9488] focus:ring-2 focus:ring-[#0d9488]/20 transition-all"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  Hospital / Clinic Facility
+                </label>
+                <input
+                  type="text"
+                  value={signupFacility}
+                  onChange={(e) => setSignupFacility(e.target.value)}
+                  placeholder="Clinic or Hospital Name"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/90 dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 text-xs font-semibold focus:outline-hidden focus:border-[#0d9488] focus:ring-2 focus:ring-[#0d9488]/20 transition-all"
                 />
               </div>
             </div>

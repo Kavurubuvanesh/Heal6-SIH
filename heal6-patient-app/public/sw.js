@@ -1,6 +1,6 @@
 // Heal6 Patient Web Offline Edge Asset Cache Service Worker
 // Caches ONNX models and WASM binaries so offline fallback inference works reliably on 4G/5G/offline devices.
-const CACHE_NAME = 'heal6-edge-assets-v1';
+const CACHE_NAME = 'heal6-edge-assets-v2';
 
 self.addEventListener('install', () => {
   self.skipWaiting();
@@ -27,9 +27,17 @@ self.addEventListener('fetch', (event) => {
   event.respondWith(
     caches.open(CACHE_NAME).then(async (cache) => {
       const cached = await cache.match(req);
-      if (cached) return cached;
+      if (cached) {
+        const cachedType = (cached.headers.get('content-type') || '').toLowerCase();
+        if (!cachedType.includes('text/html')) {
+          return cached;
+        }
+        await cache.delete(req);
+      }
       const response = await fetch(req);
-      if (response && response.ok) {
+      const respType = (response?.headers?.get('content-type') || '').toLowerCase();
+      // Never poison ONNX/WASM cache with an SPA HTML rewrite fallback page
+      if (response && response.ok && !respType.includes('text/html')) {
         cache.put(req, response.clone()).catch(() => {});
       }
       return response;
