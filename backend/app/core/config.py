@@ -121,6 +121,10 @@ class Settings(BaseModel):
     ENVIRONMENT: str = (os.getenv("HEAL6_ENV") or os.getenv("ENVIRONMENT") or "development").strip().lower()
     IS_PRODUCTION: bool = _is_production()
     ENABLE_API_DOCS: bool = _resolve_bool_env("ENABLE_API_DOCS", default=not _is_production())
+    ENABLE_RESEARCH_SIMULATION_ENDPOINTS: bool = _resolve_bool_env(
+        "ENABLE_RESEARCH_SIMULATION_ENDPOINTS",
+        default=not _is_production(),
+    )
 
     # Cryptographic JWT Authentication Settings
     JWT_SECRET_KEY: str = _resolve_jwt_secret()

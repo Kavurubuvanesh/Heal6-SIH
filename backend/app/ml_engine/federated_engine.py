@@ -141,7 +141,14 @@ class FederatedCoordinator:
     """
 
     def __init__(self):
-        self.nodes = [dict(n) for n in DEFAULT_HOSPITAL_NODES]
+        self.nodes = [
+            {
+                **dict(n),
+                "is_simulated_node": True,
+                "simulation_notice": "Synthetic consortium node — not connected to live hospital networks",
+            }
+            for n in DEFAULT_HOSPITAL_NODES
+        ]
         self.current_round = 3
         self.max_rounds = 10
         self.dp_engine = DifferentialPrivacyEngine(target_epsilon=1.25, target_delta=1e-5, clipping_threshold=1.0)
@@ -296,6 +303,11 @@ class FederatedCoordinator:
         return {
             "round": self.current_round,
             "status": "COMPLETED",
+            "simulation_mode": True,
+            "clinical_use_warning": (
+                "Research sandbox simulation only — synthetic hospital nodes and weight trajectories; "
+                "not connected to live clinical hospital networks."
+            ),
             "global_metrics": {
                 "accuracy": new_accuracy,
                 "loss": new_loss,

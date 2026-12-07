@@ -82,10 +82,39 @@ def test_simulated_call_end_to_end():
     assert "रमेश" not in hi_script["closing_safe"]
 
 
+def test_negation_clause_isolation_safety():
+    """
+    Wave 3.1 clinical safety regression:
+    - 'No fever and severe throbbing pain' MUST detect throbbing_pain (NOT negate it into STABLE!).
+    - 'Severe throbbing pain and no fever' MUST detect throbbing_pain (NOT negate via trailing 'no ').
+    - 'No fever or throbbing pain' MUST still negate both over 'or'.
+    - Mixed Hindi 'बुखार नहीं है और पैर में तेज दर्द है' MUST detect throbbing_pain while negating fever.
+    """
+    res1 = clinical_voice_agent.analyze_patient_speech("No fever and severe throbbing pain", language="en", sinbad_score=3)
+    assert "fever" not in res1["detected_symptoms"]
+    assert "throbbing_pain" in res1["detected_symptoms"]
+    assert res1["urgency"] in ["HIGH", "CRITICAL"]
+
+    res2 = clinical_voice_agent.analyze_patient_speech("Severe throbbing pain and no fever", language="en", sinbad_score=3)
+    assert "fever" not in res2["detected_symptoms"]
+    assert "throbbing_pain" in res2["detected_symptoms"]
+    assert res2["urgency"] in ["HIGH", "CRITICAL"]
+
+    res3 = clinical_voice_agent.analyze_patient_speech("No fever or throbbing pain today", language="en", sinbad_score=2)
+    assert res3["detected_symptoms"] == []
+    assert res3["urgency"] == "STABLE"
+
+    res4 = clinical_voice_agent.analyze_patient_speech("बुखार नहीं है और पैर में तेज दर्द है", language="hi", sinbad_score=3)
+    assert "fever" not in res4["detected_symptoms"]
+    assert "throbbing_pain" in res4["detected_symptoms"]
+    assert res4["urgency"] in ["HIGH", "CRITICAL"]
+
+
 if __name__ == "__main__":
     print("Running Multilingual Voice Telemetry Tests...")
     test_prompt_script_multilingual()
     test_speech_nlp_distress_extraction()
     test_fhir_resource_generation()
     test_simulated_call_end_to_end()
+    test_negation_clause_isolation_safety()
     print("ALL VOICE AGENT TESTS PASSED!")

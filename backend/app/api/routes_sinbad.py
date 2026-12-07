@@ -11,7 +11,7 @@ from typing import Dict, Any, Tuple
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException, status, Depends, Request
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.ext.asyncio import AsyncSession
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 # Import Core Clinical ML Modules
 from app.ml_engine.inference import predict_wound
@@ -60,28 +60,37 @@ def parse_form_bool(val: str | bool) -> bool:
 
 def _execute_cv_pipeline_sync(
     image_bytes: bytes,
-    is_deep_bool: bool
+    is_deep_bool: bool,
+    has_infection_bool: bool = False,
 ) -> Tuple[Image.Image, Dict[str, Any]]:
     """
     Synchronous CPU/GPU-intensive Computer Vision & Deep Learning pipeline.
     Executed inside a background OS worker thread via `run_in_threadpool` so the
     main FastAPI asyncio event loop (WebSockets, SSE, health checks) never freezes.
     """
-    pil_image = downscale_pil_for_inference(Image.open(io.BytesIO(image_bytes)).convert("RGB"), max_dim=1600)
+    pil_raw = ImageOps.exif_transpose(Image.open(io.BytesIO(image_bytes))).convert("RGB")
+    pil_image = downscale_pil_for_inference(pil_raw, max_dim=1600)
     orig_w, orig_h = pil_image.size
     open_cv_image = np.array(pil_image)[:, :, ::-1].copy()
 
-    # 0. Pre-inference Image Quality Gate (reject pitch-black, blown-out, or severely blurred photos)
+    # 0. Pre-inference Image Quality & Non-Photographic Graphic Gate
     gray_check = cv2.cvtColor(open_cv_image, cv2.COLOR_BGR2GRAY)
     laplacian_var = float(cv2.Laplacian(gray_check, cv2.CV_64F).var())
     mean_luma = float(np.mean(gray_check))
-    if mean_luma < 12.0 or mean_luma > 252.0:
+    std_luma = float(np.std(gray_check))
+    if mean_luma < 12.0 or mean_luma > 252.0 or std_luma < 7.5:
         raise ValueError(
-            "Photo is too dark or overexposed to screen safely. Please retake the photo in bright, even lighting."
+            "Photo is too dark, overexposed, or blank/uniform to screen safely. Please retake the photo in bright, even lighting."
         )
     if laplacian_var < 12.0:
         raise ValueError(
             "Photo is too blurry to evaluate safely. Hold the camera steady and tap to focus before capturing."
+        )
+    dx = np.abs(np.diff(gray_check.astype(np.int16), axis=1))
+    flat_ratio = float(np.mean(dx == 0))
+    if flat_ratio > 0.78:
+        raise ValueError(
+            "Image appears to be a graphic, screenshot, or flat surface rather than a real clinical foot photograph. Please capture a clear photo of the foot."
         )
 
     # 1. ArUco 25mm Marker Calibration (Fiducial 42)
@@ -142,11 +151,26 @@ def _execute_cv_pipeline_sync(
         is_authentic = is_classified_ulcer
 
     real_mask_pixels = int(seg_results.get("mask_pixel_count", 0))
+    ulcer_prob = float(task1_results.get("ulcer_probability", convnext_conf / 100.0))
     if not is_authentic or real_mask_pixels == 0:
         pred_label = "Normal (Healthy skin)"
         calculated_area_cm2 = 0.0
-        ai_infection_prob = 0.045
+        ai_infection_prob = 0.785 if has_infection_bool else 0.0
+        seg_results["mask_pixel_count"] = 0
+        seg_results["coverage_percentage"] = 0.0
+        seg_results["is_wound_detected"] = False
         seg_results["mask_image_base64"] = ""
+        seg_results["wound_roi"] = {}
+        seg_results["cropped_image_base64"] = ""
+        seg_results["cropped_mask_base64"] = ""
+        gradcam_hotspot = {}
+        gradcam_results = {
+            "gradcam_heatmap_base64": "",
+            "gradcam_overlay_base64": "",
+            "peak_intensity": 0.0,
+            "hotspot_coordinates": {},
+            "clinical_focus": "Intact skin (no ulcer focus detected)"
+        }
         tissue_breakdown = {
             "intact_epithelium": 100.0,
             "granulation": 0.0,
@@ -158,6 +182,7 @@ def _execute_cv_pipeline_sync(
             "mean_depth_mm": 0.0,
             "wound_volume_cm3": 0.0,
             "depth_classification": "Intact Epithelium",
+            "depth_visual_alert": False,
             "sinbad_depth_points": 0,
             "cross_section_profile": [],
             "mesh_3d": {},
@@ -166,15 +191,18 @@ def _execute_cv_pipeline_sync(
     else:
         calculated_area_cm2 = calculate_real_world_area(real_mask_pixels, pixels_per_cm)
         tissue_breakdown = seg_results.get("tissue_breakdown", {
-            "granulation": 45.0,
-            "slough": 35.0,
-            "necrotic": 20.0
+            "granulation": 0.0,
+            "slough": 0.0,
+            "necrotic": 0.0
         })
         necrotic_pct = float(tissue_breakdown.get("necrotic", 0.0))
         slough_pct = float(tissue_breakdown.get("slough", 0.0))
-        biofilm_risk = 28.0 + (necrotic_pct * 0.5) + (slough_pct * 0.3)
-        ulcer_prob = float(task1_results.get("ulcer_probability", convnext_conf / 100.0))
-        ai_infection_prob = round(min(0.95, max(ulcer_prob, biofilm_risk / 100.0)), 3)
+        # Separate ulcer presence probability (ConvNeXt binary Abnormal vs Healthy) from visual biofilm/devitalized burden
+        biofilm_signal = min(92.0, round((necrotic_pct * 0.85) + (slough_pct * 0.55), 1))
+        if has_infection_bool:
+            ai_infection_prob = round(max(0.785, biofilm_signal / 100.0), 3)
+        else:
+            ai_infection_prob = round(biofilm_signal / 100.0, 3)
 
         try:
             volumetric_results = compute_volumetric_depth_metrology(
@@ -190,7 +218,8 @@ def _execute_cv_pipeline_sync(
                 "max_depth_mm": 6.8 if is_deep_bool else 2.4,
                 "mean_depth_mm": 4.1 if is_deep_bool else 1.6,
                 "wound_volume_cm3": 0.42 if is_deep_bool else 0.12,
-                "depth_classification": "Probe-to-Bone / Deep Fascia" if is_deep_bool else "Superficial Dermal Ulcer",
+                "depth_classification": "Probe-to-Bone / Deep Fascia (Clinically Flagged)" if is_deep_bool else "Superficial Dermal Ulcer (2D Heuristic)",
+                "depth_visual_alert": False,
                 "sinbad_depth_points": 1 if is_deep_bool else 0,
                 "cross_section_profile": [],
                 "mesh_3d": {},
@@ -202,6 +231,7 @@ def _execute_cv_pipeline_sync(
         "aruco_detected": aruco_detected,
         "pred_label": pred_label,
         "convnext_conf": convnext_conf,
+        "ulcer_prob": ulcer_prob,
         "gradcam_results": gradcam_results,
         "gradcam_hotspot": gradcam_hotspot,
         "seg_results": seg_results,
@@ -246,6 +276,7 @@ async def analyze_wound(
     has_ischemia: str = Form("false", description="Reduced pedal pulses or ABI < 0.8"),
     has_neuropathy: str = Form("false", description="Loss of 10g monofilament protective sensation"),
     is_deep: str = Form("false", description="Ulcer probing to deep tendon, fascia, or bone"),
+    has_infection: str = Form("false", description="Clinical signs of infection (>=2 IWGDF inflammatory signs or purulence)"),
     patient_name: str = Form("New Patient", description="Full Legal Name"),
     patient_age: str = Form("58", description="Patient Age"),
     patient_gender: str = Form("Male", description="Patient Gender"),
@@ -269,6 +300,7 @@ async def analyze_wound(
         has_ischemia_bool = parse_form_bool(has_ischemia)
         has_neuropathy_bool = parse_form_bool(has_neuropathy)
         is_deep_bool = parse_form_bool(is_deep)
+        has_infection_bool = parse_form_bool(has_infection)
 
         # Link to registered mobile patient account when clinician supplies MRN, email, or phone
         from app.db.patient_db import resolve_mobile_user_id, resolve_mobile_user_by_contact
@@ -296,7 +328,8 @@ async def analyze_wound(
             pil_image, cv_out = await run_in_threadpool(
                 _execute_cv_pipeline_sync,
                 image_bytes,
-                is_deep_bool
+                is_deep_bool,
+                has_infection_bool,
             )
         except ValueError as qual_err:
             raise HTTPException(
@@ -327,14 +360,19 @@ async def analyze_wound(
         tissue_breakdown = cv_out["tissue_breakdown"]
         volumetric_results = cv_out["volumetric_results"]
 
-        # Authoritative IWGDF SINBAD Scoring Matrix (0 - 6) — unified >=60% bacterial cutoff
+        # Authoritative IWGDF SINBAD Scoring Matrix (0 - 6):
+        # - Bacterial infection point requires explicit clinical flag OR severe necrotic/slough burden (>=30% necrotic or >=60% biofilm signal)
+        # - Depth point requires documented bedside deep/Probe-to-Bone flag (NEVER auto-awarded from 2D shading)
         wound_present = bool(is_authentic and calculated_area_cm2 > 0.0)
+        necrotic_pct = float(tissue_breakdown.get("necrotic", 0.0))
         site_pt = 1 if (wound_present and is_hindfoot_bool) else 0
         ischemia_pt = 1 if has_ischemia_bool else 0
         neuropathy_pt = 1 if has_neuropathy_bool else 0
-        infection_pt = 1 if (wound_present and ai_infection_prob >= 0.6) else 0
+        infection_pt = 1 if (has_infection_bool or (wound_present and (necrotic_pct >= 30.0 or ai_infection_prob >= 0.6))) else 0
         area_pt = 1 if (wound_present and calculated_area_cm2 >= 1.0) else 0
-        depth_pt = 1 if (wound_present and (is_deep_bool or volumetric_results.get("max_depth_mm", 0.0) >= 4.0)) else 0
+        depth_pt = 1 if (wound_present and is_deep_bool) else 0
+        depth_visual_alert = bool(volumetric_results.get("depth_visual_alert", False))
+        ulcer_prob_pct = round(float(cv_out.get("ulcer_prob", convnext_conf / 100.0)) * 100.0, 1)
 
         sinbad_score = site_pt + ischemia_pt + neuropathy_pt + infection_pt + area_pt + depth_pt
         infection_risk_pct = round(ai_infection_prob * 100, 1)
@@ -424,6 +462,8 @@ async def analyze_wound(
             "arucoDetected": aruco_detected,
             "areaIsUncalibrated": not aruco_detected,
             "depthIsHeuristic": True,
+            "depthVisualAlert": depth_visual_alert,
+            "ulcerProbabilityPercent": ulcer_prob_pct,
             "infectionRiskPercent": infection_risk_pct,
             "convnextConfidence": convnext_conf,
             "tissueBreakdown": tissue_breakdown,
@@ -639,6 +679,8 @@ async def analyze_wound(
                 "aruco_detected": aruco_detected,
                 "area_is_uncalibrated": not aruco_detected,
                 "depth_is_heuristic": True,
+                "depth_visual_alert": depth_visual_alert,
+                "ulcer_probability_percent": ulcer_prob_pct,
                 "pixels_per_cm": round(pixels_per_cm, 1),
                 "tissue_breakdown": tissue_breakdown,
                 "mask_image_base64": mask_image_data_url,

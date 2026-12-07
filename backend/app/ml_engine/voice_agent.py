@@ -83,23 +83,53 @@ SYMPTOM_LEXICON = {
     ]
 }
 
-_NEGATION_TOKENS = (
-    "no ", "not ", "without ", "never ", "none ", "denies ",
-    "नहीं", "कोई नहीं", "नाही", "ନାହିଁ", "না", "নেই", "আসেনি", "இல்லை", "எதுவும் இல்லை"
+# Prefix negators precede the symptom in English / Indic phrases (checked ONLY before the match)
+_PREFIX_NEGATION_TOKENS = (
+    "no ", "not ", "without ", "never ", "none ", "denies ", "no longer ",
+    "कोई नहीं",
+)
+
+# Suffix/post-verbal negators follow the symptom in Indic SOV languages (checked ONLY after the match)
+_SUFFIX_NEGATION_TOKENS = (
+    "नहीं", "नाही", "ନାହିଁ", "নেই", "আসেনি", "இல்லை", "எதுவும் இல்லை",
+)
+
+# Conjunctions that terminate negation scope across distinct clauses (while keeping "or"/"nor" inside scope)
+_CLAUSE_BREAK_RE = re.compile(
+    r'[.!?।,;:]|\b(?:and|but|however|although|though|yet|while|whereas)\b|'
+    r'(?:और|लेकिन|पर|मगर|आणि|पण|ଆଉ|କିନ୍ତୁ|এবং|কিন্তু|மற்றும்|ஆனால்)',
+    re.IGNORECASE,
 )
 
 
 def _is_negated(text: str, match_start: int, match_end: int) -> bool:
-    """Checks if a matched symptom phrase is negated within a local clause window."""
-    # Split into clause around the match (stop at punctuation / conjunctions)
-    before = text[max(0, match_start - 36):match_start]
-    after = text[match_end:min(len(text), match_end + 28)]
-    # Keep only text after last sentence/clause break before match, and before next break after match
-    before_clause = re.split(r'[.!?।,;]', before)[-1]
-    after_clause = re.split(r'[.!?।,;]', after)[0]
-    for neg in _NEGATION_TOKENS:
-        if neg in before_clause or neg in after_clause:
+    """
+    Checks if a matched symptom phrase is negated within its own local clause:
+    - Splits clauses at punctuation AND coordinating/adversative conjunctions ('and', 'but', etc.)
+      so 'no fever and severe throbbing pain' negates ONLY 'fever', while 'no fever or throbbing pain'
+      continues negation scope over 'or'.
+    - English prefix negators ('no ', 'not ', 'without ', ...) are checked ONLY before the match,
+      preventing 'severe throbbing pain and no fever' from negating 'throbbing'.
+    - Indic post-verbal negators ('नहीं', 'नाही', 'ନାହିଁ', 'নেই', 'আসেনি', 'இல்லை') are checked after the match.
+    """
+    before = text[max(0, match_start - 40):match_start]
+    after = text[match_end:min(len(text), match_end + 32)]
+
+    before_clause = _CLAUSE_BREAK_RE.split(before)[-1]
+    after_clause = _CLAUSE_BREAK_RE.split(after)[0]
+
+    for neg in _PREFIX_NEGATION_TOKENS:
+        if neg in before_clause:
             return True
+
+    for neg in _SUFFIX_NEGATION_TOKENS:
+        if neg in after_clause:
+            return True
+
+    # Standalone Bengali "না" immediately following the symptom in the same clause
+    if re.search(r'(?:^|\s)না(?:\s|$)', after_clause):
+        return True
+
     return False
 
 
@@ -174,6 +204,11 @@ class ClinicalVoiceAgent:
             urgency = "STABLE"
 
         return {
+            "simulation_mode": True,
+            "clinical_disclaimer": (
+                "Rule-based multilingual keyword triage simulation only — not connected to live PSTN telephony "
+                "and not a substitute for clinical assessment."
+            ),
             "transcript": transcript_text,
             "language": language,
             "detected_symptoms": detected_symptoms,
@@ -322,6 +357,7 @@ class ClinicalVoiceAgent:
         closing_statement = scripts["closing_urgent"] if analysis["urgency"] in ["HIGH", "CRITICAL"] else scripts["closing_safe"]
 
         call_record = {
+            "simulation_mode": True,
             "call_id": f"call-{int(datetime.datetime.now().timestamp())}",
             "patient_id": patient_id,
             "patient_name": patient_name,

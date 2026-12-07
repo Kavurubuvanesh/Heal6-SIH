@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Uploa
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
 from pydantic import BaseModel
-from PIL import Image
+from PIL import Image, ImageOps
 import cv2
 import numpy as np
 
@@ -85,8 +85,46 @@ def _hash_lookup_code(report_number: str, code: str) -> str:
 
 
 class ScreeningLookupRequest(BaseModel):
-    reportNumber: str
-    accessCode: str
+    reportNumber: Optional[str] = None
+    accessCode: Optional[str] = None
+    report_number: Optional[str] = None
+    access_code: Optional[str] = None
+
+
+def apply_crop_data_to_pil(
+    pil_full: Image.Image,
+    crop_data: Optional[str],
+    raw_width: int,
+    raw_height: int,
+) -> Image.Image:
+    """
+    Applies client reticle crop_data onto the downscaled full image while accurately
+    scaling coordinates from the client's source image dimensions (or raw pre-downscale
+    dimensions) into pil_full's pixel space.
+    """
+    if not crop_data:
+        return pil_full
+    try:
+        cd = json.loads(crop_data) if isinstance(crop_data, str) else crop_data
+        if not isinstance(cd, dict):
+            return pil_full
+        src_w = float(cd.get("sourceWidth") or cd.get("source_width") or raw_width or pil_full.width)
+        src_h = float(cd.get("sourceHeight") or cd.get("source_height") or raw_height or pil_full.height)
+        scale_x = pil_full.width / max(1.0, src_w)
+        scale_y = pil_full.height / max(1.0, src_h)
+
+        cx = max(0, int(round(float(cd.get("x", 0)) * scale_x)))
+        cy = max(0, int(round(float(cd.get("y", 0)) * scale_y)))
+        cw = int(round(float(cd.get("width", 0)) * scale_x))
+        ch = int(round(float(cd.get("height", 0)) * scale_y))
+        if cw > 20 and ch > 20:
+            cx2 = min(pil_full.width, cx + cw)
+            cy2 = min(pil_full.height, cy + ch)
+            if cx2 - cx > 20 and cy2 - cy > 20:
+                return pil_full.crop((cx, cy, cx2, cy2))
+    except Exception as crop_err:
+        print(f"⚠️ [CROP DATA WARNING] {crop_err}")
+    return pil_full
 
 
 def risk_from_score(score: int, wound_detected: bool = False, necrotic_percent: float = 0.0, area: float = 0.0):
@@ -112,7 +150,9 @@ def _run_screening_cv_sync(
     Synchronous worker function executing image decoding, cropping, ArUco calibration,
     ConvNeXt, UNet++, Authenticity Veto, 3D Depth Metrology, and Grad-CAM off the event loop.
     """
-    pil_full = downscale_pil_for_inference(Image.open(io.BytesIO(raw_bytes)).convert('RGB'), max_dim=1600)
+    pil_raw = ImageOps.exif_transpose(Image.open(io.BytesIO(raw_bytes))).convert('RGB')
+    raw_w, raw_h = pil_raw.size
+    pil_full = downscale_pil_for_inference(pil_raw, max_dim=1600)
     full_cv = np.array(pil_full)[:, :, ::-1].copy()
     warnings = []
 
@@ -153,21 +193,7 @@ def _run_screening_cv_sync(
             f"Uncalibrated area estimate: no 25mm ArUco marker detected (estimated scale {pixels_per_cm:.1f} px/cm)."
         )
 
-    pil = pil_full
-    if crop_data:
-        try:
-            cd = json.loads(crop_data)
-            cx = max(0, int(cd.get('x', 0)))
-            cy = max(0, int(cd.get('y', 0)))
-            cw = int(cd.get('width', 0))
-            ch = int(cd.get('height', 0))
-            if cw > 20 and ch > 20:
-                cx2 = min(pil.width, cx + cw)
-                cy2 = min(pil.height, cy + ch)
-                if cx2 > cx and cy2 > cy:
-                    pil = pil.crop((cx, cy, cx2, cy2))
-        except Exception as crop_err:
-            print(f"⚠️ [CROP DATA WARNING] {crop_err}")
+    pil = apply_crop_data_to_pil(pil_full, crop_data, raw_w, raw_h)
 
     pil.save(image_path, format='JPEG', quality=90)
     open_cv = np.array(pil)[:, :, ::-1].copy()
@@ -408,24 +434,31 @@ async def create_screening(
 
     necrotic_pct = float(tissue_breakdown.get('necrotic', 0.0))
     slough_pct = float(tissue_breakdown.get('slough', 0.0))
+    ulcer_prob_pct = round(
+        float(task1.get('ulcer_probability', task1.get('infection_probability', 0.0))) * 100.0,
+        1,
+    )
+    biofilm_signal = min(92.0, round((necrotic_pct * 0.85) + (slough_pct * 0.55), 1))
 
+    # Separate ulcer detection probability (ConvNeXt Abnormal vs Healthy) from bacterial infection burden
     if not wound_detected and not has_bacterial_override:
-        infection_risk_percent = 4.5
+        infection_risk_percent = 0.0
     elif has_bacterial_override:
-        infection_risk_percent = max(78.5, round(float(task1.get('infection_probability', 0.785)) * 100, 1))
+        infection_risk_percent = max(78.5, biofilm_signal)
     else:
-        biofilm_risk = 25.0 + (necrotic_pct * 0.5) + (slough_pct * 0.3)
-        ulcer_prob_pct = float(task1.get('infection_probability', 0.5)) * 100.0
-        infection_risk_percent = round(min(92.0, max(20.0, biofilm_risk, ulcer_prob_pct)), 1)
+        infection_risk_percent = biofilm_signal
 
     # 5. Clinical SINBAD Scoring Matrix (0 - 6)
+    # - Bacterial point requires explicit clinical signs OR severe necrotic/slough burden (NOT raw ulcer probability)
+    # - Depth point requires documented bedside deep/Probe-to-Bone flag (NEVER auto-awarded from 2D shading)
     site_val = str(clinical.get('site') or 'none').strip().lower()
     site_pt = 1 if (wound_detected and site_val not in ('none', 'forefoot', '')) else 0
     ischemia_pt = 1 if clinical.get('ischemia') in ('reduced_or_absent', 'reduced', 'yes', True) else 0
     neuropathy_pt = 1 if has_neuropathy_override else 0
-    infection_pt = 1 if (has_bacterial_override or infection_risk_percent >= 60.0) else 0
+    infection_pt = 1 if (has_bacterial_override or (wound_detected and (necrotic_pct >= 30.0 or infection_risk_percent >= 60.0))) else 0
     area_pt = 1 if (wound_detected and (area >= 1.0 or has_ulcer_override)) else 0
-    depth_pt = 1 if (wound_detected and (is_deep_clinical or volumetric_results.get('max_depth_mm', 0.0) >= 4.0)) else 0
+    depth_pt = 1 if (wound_detected and is_deep_clinical) else 0
+    depth_visual_alert = bool(volumetric_results.get('depth_visual_alert', False))
 
     score = sum([site_pt, ischemia_pt, neuropathy_pt, infection_pt, area_pt, depth_pt])
     risk, category = risk_from_score(score, wound_detected=wound_detected, necrotic_percent=necrotic_pct, area=area)
@@ -498,10 +531,12 @@ async def create_screening(
             'task1Classification': pred_label,
             'convnextConfidence': conf,
             'infectionRiskPercent': infection_risk_percent,
+            'ulcerProbabilityPercent': ulcer_prob_pct,
             'calculatedAreaCm2': round(area, 2),
             'arucoDetected': aruco_detected,
             'areaIsUncalibrated': not aruco_detected,
             'depthIsHeuristic': True,
+            'depthVisualAlert': depth_visual_alert,
             'pixelsPerCm': round(float(pixels_per_cm), 1),
             'coveragePercentage': float(seg.get('coverage_percentage', 0.0)) if wound_detected else 0.0,
             'woundDetected': wound_detected,
@@ -713,8 +748,8 @@ async def create_screening(
 
 @router.post('/screenings/lookup', summary="Recover Walk-In Screening Report & Re-Issue Session via Report Number + Access Code")
 async def lookup_walkin_screening(body: ScreeningLookupRequest, request: Request):
-    rep_num = (body.reportNumber or "").strip().upper()
-    code_raw = (body.accessCode or "").strip()
+    rep_num = (body.reportNumber or body.report_number or "").strip().upper()
+    code_raw = (body.accessCode or body.access_code or "").strip()
     if not _REPORT_NUMBER_RE.match(rep_num) or len(re.sub(r"[^A-Za-z0-9]", "", code_raw)) < 6:
         raise HTTPException(status_code=400, detail="Enter a valid Report Number (e.g. H6-20261128-XXXXXX) and 6-character Access Code.")
 

@@ -184,8 +184,10 @@ ${citationsMd}`
     p.depthMetrology?.max_depth_mm ??
     p.maxDepthMm ??
     p.max_depth_mm ??
-    (p.depthScore === 1 ? 6.5 : Number(p.woundAreaCm2 ?? 0) > 0 ? 3.2 : 0)
-  const displayDepth = Number(rawDepthMm || 0).toFixed(1)
+    null
+  const displayDepth = rawDepthMm != null && Number.isFinite(Number(rawDepthMm))
+    ? `${Number(rawDepthMm).toFixed(1)} mm`
+    : '--'
   const rawVolMm3 =
     p.craterVolumeMm3 ??
     p.crater_volume_mm3 ??
@@ -193,10 +195,10 @@ ${citationsMd}`
       ? Number(p.depthMetrology.estimated_volume_cm3) * 1000
       : p.woundVolumeCm3 != null
       ? Number(p.woundVolumeCm3) * 1000
-      : Number(p.woundAreaCm2 ?? 0) > 0
-      ? Number(p.woundAreaCm2) * Number(rawDepthMm || 2.5) * 42
-      : 0)
-  const displayVol = Number(rawVolMm3 || 0).toFixed(1)
+      : null)
+  const displayVol = rawVolMm3 != null && Number.isFinite(Number(rawVolMm3))
+    ? `${Number(rawVolMm3).toFixed(1)} mm³`
+    : '--'
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 bg-black/75 backdrop-blur-md animate-fadeIn">
@@ -213,11 +215,11 @@ ${citationsMd}`
                   Clinical SOAP &amp; Discharge Scribe
                 </h2>
                 <span className="px-2 py-0.5 text-[10px] font-semibold bg-emerald-950/80 text-emerald-300 border border-emerald-500/30 rounded-full flex items-center gap-1">
-                  <ShieldCheck className="w-3 h-3" /> Editable EHR Draft
+                  <ShieldCheck className="w-3 h-3" /> IWGDF 2023 Template Draft
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-0.5">
-                Auto-populated from wound telemetry &amp; exam — edit any section before copying to EHR
+                Deterministic IWGDF 2023 template populated from wound telemetry — physician edit &amp; sign-off required
               </p>
             </div>
           </div>
@@ -279,11 +281,11 @@ ${citationsMd}`
             </span>
             <span className="text-slate-600">|</span>
             <span>
-              Depth: <strong className="text-amber-300">{displayDepth} mm</strong>
+              Est. Depth (2D): <strong className="text-amber-300">{displayDepth}</strong>
             </span>
             <span className="text-slate-600">|</span>
             <span>
-              Vol: <strong className="text-amber-300">{displayVol} mm³</strong>
+              Est. Vol: <strong className="text-amber-300">{displayVol}</strong>
             </span>
           </div>
 

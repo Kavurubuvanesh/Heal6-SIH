@@ -14,10 +14,12 @@ export default function ScannerCropperModal({
   isOpen,
   onClose,
   initialImageSrc = null,
+  initialFile = null,
   onConfirmCrop
 }) {
   const [mode, setMode] = useState(initialImageSrc ? 'crop' : 'camera')
   const [imageSrc, setImageSrc] = useState(initialImageSrc)
+  const [sourceFile, setSourceFile] = useState(initialFile)
   const [zoom, setZoom] = useState(1.15)
   const [pan, setPan] = useState({ x: 0, y: 0 })
   const [isDragging, setIsDragging] = useState(false)
@@ -44,6 +46,17 @@ export default function ScannerCropperModal({
       return
     }
     let cancelled = false
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+      Promise.resolve().then(() => {
+        if (cancelled) return
+        setCameraError('Live camera requires HTTPS or a supported browser. Upload or take a photo using the button below.')
+        setMode('crop')
+      })
+      return () => {
+        cancelled = true
+        stopCamera()
+      }
+    }
     const constraints = {
       video: {
         facingMode: { ideal: 'environment' },
@@ -93,7 +106,12 @@ export default function ScannerCropperModal({
     const ctx = tempCanvas.getContext('2d')
     ctx.drawImage(video, 0, 0, w, h)
 
-    const capturedDataUrl = tempCanvas.toDataURL('image/jpeg', 0.95)
+    const capturedDataUrl = tempCanvas.toDataURL('image/jpeg', 0.94)
+    tempCanvas.toBlob((blob) => {
+      if (blob) {
+        setSourceFile(new File([blob], 'camera_foot_scan.jpg', { type: 'image/jpeg' }))
+      }
+    }, 'image/jpeg', 0.94)
     setImageSrc(capturedDataUrl)
     stopCamera()
     setMode('crop')
@@ -105,6 +123,7 @@ export default function ScannerCropperModal({
   const handleFileUpload = (e) => {
     if (e.target.files && e.target.files[0]) {
       const file = e.target.files[0]
+      setSourceFile(file)
       const reader = new FileReader()
       reader.onload = (event) => {
         setImageSrc(event.target.result)
@@ -201,33 +220,32 @@ export default function ScannerCropperModal({
     img.src = imageSrc
   }
 
-  // Generate cropped high-res JPEG
+  // Non-destructive framing: preserve the FULL uncropped image (so bedside ArUco markers stay intact!)
+  // and pass exact reticle cropData coordinates + a cropped visual preview thumbnail.
   const handleConfirmCrop = () => {
     if (!imageSrc) return
 
     const img = new Image()
     img.crossOrigin = 'anonymous'
     img.onload = () => {
-      const cropSize = 640 // High-res standardized square
+      const natW = img.naturalWidth || img.width
+      const natH = img.naturalHeight || img.height
+      const cropSize = 640 // Preview thumbnail size only
       const canvas = document.createElement('canvas')
       canvas.width = cropSize
       canvas.height = cropSize
       const ctx = canvas.getContext('2d')
 
-      // Fill neutral medical background
       ctx.fillStyle = '#1e293b'
       ctx.fillRect(0, 0, cropSize, cropSize)
 
-      // Calculate source crop window based on pan and zoom
+      // Calculate source crop window in natural image coordinates based on pan and zoom
       const containerSize = containerRef.current?.clientWidth || 320
       const displayedWidth = containerSize * zoom
+      const scaleToRaw = natW / displayedWidth
 
-      // Scale between container coordinates and raw image coordinates
-      const scaleToRaw = img.width / displayedWidth
-
-      // Image is centered inside the square viewfinder, so center in image coords is (img.width/2, img.height/2) minus pan
-      const centerX = img.width / 2 - pan.x * scaleToRaw
-      const centerY = img.height / 2 - pan.y * scaleToRaw
+      const centerX = natW / 2 - pan.x * scaleToRaw
+      const centerY = natH / 2 - pan.y * scaleToRaw
       const rawCropDimension = containerSize * scaleToRaw
 
       const srcX = centerX - rawCropDimension / 2
@@ -245,18 +263,50 @@ export default function ScannerCropperModal({
         cropSize
       )
 
-      canvas.toBlob((blob) => {
-        if (!blob) return
-        const croppedFile = new File([blob], 'focused_wound_scan.jpg', { type: 'image/jpeg' })
-        const croppedDataUrl = canvas.toDataURL('image/jpeg', 0.92)
+      const clampedX = Math.max(0, Math.min(natW - 1, Math.round(srcX)))
+      const clampedY = Math.max(0, Math.min(natH - 1, Math.round(srcY)))
+      const clampedX2 = Math.max(clampedX + 1, Math.min(natW, Math.round(srcX + rawCropDimension)))
+      const clampedY2 = Math.max(clampedY + 1, Math.min(natH, Math.round(srcY + rawCropDimension)))
+      const cropData = {
+        x: clampedX,
+        y: clampedY,
+        width: clampedX2 - clampedX,
+        height: clampedY2 - clampedY,
+        sourceWidth: natW,
+        sourceHeight: natH
+      }
 
+      const previewDataUrl = canvas.toDataURL('image/jpeg', 0.9)
+
+      if (sourceFile instanceof Blob) {
         onConfirmCrop({
-          file: croppedFile,
-          dataUrl: croppedDataUrl,
+          file: sourceFile,
+          dataUrl: previewDataUrl,
+          previewDataUrl,
+          cropData,
           isCropped: true
         })
         onClose()
-      }, 'image/jpeg', 0.92)
+        return
+      }
+
+      // Fallback when opened from a dataURL without a File reference: preserve full natural resolution
+      const fullCanvas = document.createElement('canvas')
+      fullCanvas.width = natW
+      fullCanvas.height = natH
+      fullCanvas.getContext('2d').drawImage(img, 0, 0, natW, natH)
+      fullCanvas.toBlob((blob) => {
+        if (!blob) return
+        const fullFile = new File([blob], 'clinical_foot_scan.jpg', { type: 'image/jpeg' })
+        onConfirmCrop({
+          file: fullFile,
+          dataUrl: previewDataUrl,
+          previewDataUrl,
+          cropData,
+          isCropped: true
+        })
+        onClose()
+      }, 'image/jpeg', 0.93)
     }
     img.src = imageSrc
   }
@@ -288,22 +338,20 @@ export default function ScannerCropperModal({
         <div className="px-6 pt-3 pb-2 bg-slate-900 border-b border-slate-800/80 flex gap-2">
           <button
             onClick={() => setMode('camera')}
-            className={`flex-1 py-2 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
-              mode === 'camera'
+            className={`flex-1 py-2 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer ${mode === 'camera'
                 ? 'bg-teal-600 text-white shadow-sm'
                 : 'bg-slate-800/60 text-slate-400 hover:text-slate-200'
-            }`}
+              }`}
           >
             <Camera weight="bold" />
             <span>Live Camera Scanner</span>
           </button>
           <button
             onClick={() => setMode('crop')}
-            className={`flex-1 py-2 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
-              mode === 'crop'
+            className={`flex-1 py-2 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer ${mode === 'crop'
                 ? 'bg-teal-600 text-white shadow-sm'
                 : 'bg-slate-800/60 text-slate-400 hover:text-slate-200'
-            }`}
+              }`}
           >
             <Crop weight="bold" />
             <span>Target Frame & Crop</span>
@@ -311,7 +359,7 @@ export default function ScannerCropperModal({
         </div>
 
         {/* Scanner Viewport */}
-        <div className="p-6 flex flex-col items-center justify-center bg-slate-950/60 select-none gap-3">
+        <div className="p-4 sm:p-6 flex-1 overflow-y-auto flex flex-col items-center justify-center bg-slate-950/60 select-none gap-3">
           {cameraError && (
             <div className="w-full max-w-[320px] px-3 py-2 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-200 text-[11px] flex items-start gap-2">
               <WarningCircle weight="fill" className="text-amber-400 text-base shrink-0 mt-0.5" />
@@ -330,7 +378,7 @@ export default function ScannerCropperModal({
             onTouchMove={handlePointerMove}
             onTouchEnd={handlePointerUp}
             onTouchCancel={handlePointerUp}
-            className="relative w-[300px] h-[300px] sm:w-[320px] sm:h-[320px] rounded-2xl overflow-hidden bg-slate-900 border-2 border-teal-500/40 shadow-inner flex items-center justify-center cursor-grab active:cursor-grabbing"
+            className="relative w-[280px] h-[280px] sm:w-[320px] sm:h-[320px] shrink-0 touch-none rounded-2xl overflow-hidden bg-slate-900 border-2 border-teal-500/40 shadow-inner flex items-center justify-center cursor-grab active:cursor-grabbing"
           >
             {/* Viewfinder Corners */}
             <div className="absolute top-2 left-2 w-6 h-6 border-t-3 border-l-3 border-teal-400 rounded-tl-sm pointer-events-none z-20" />

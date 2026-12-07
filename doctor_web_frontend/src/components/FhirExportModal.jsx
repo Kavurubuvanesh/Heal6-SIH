@@ -100,6 +100,8 @@ export default function FhirExportModal({
   const reportResource = entries.find(e => e.resource?.resourceType === 'DiagnosticReport')?.resource
   const conditionResource = entries.find(e => e.resource?.resourceType === 'Condition')?.resource
   const observationResources = entries.filter(e => e.resource?.resourceType === 'Observation').map(e => e.resource)
+  const medicationRequests = entries.filter(e => e.resource?.resourceType === 'MedicationRequest').map(e => e.resource)
+  const carePlanResource = entries.find(e => e.resource?.resourceType === 'CarePlan')?.resource
   const hba1cObs = observationResources.find(o => o.code?.coding?.[0]?.code === '4548-4')
   const hba1cDisplay = hba1cObs?.valueQuantity?.value != null
     ? `${hba1cObs.valueQuantity.value}%`
@@ -146,19 +148,16 @@ export default function FhirExportModal({
             <ShieldCheck className="w-3.5 h-3.5 text-teal-400" /> Terminology Codes:
           </span>
           <span className="bg-slate-800/80 text-cyan-300 px-2 py-0.5 rounded border border-cyan-900/50">
-            LOINC 72230-6 <span className="text-slate-400 text-[10px] font-sans">(Wound Report)</span>
+            LOINC 39135-9 <span className="text-slate-400 text-[10px] font-sans">(Wound Assessment / SINBAD)</span>
           </span>
           <span className="bg-slate-800/80 text-emerald-300 px-2 py-0.5 rounded border border-emerald-900/50">
             LOINC 89260-4 <span className="text-slate-400 text-[10px] font-sans">(Surface Area cm²)</span>
           </span>
-          <span className="bg-slate-800/80 text-amber-300 px-2 py-0.5 rounded border border-amber-900/50">
-            LOINC 98124-1 <span className="text-slate-400 text-[10px] font-sans">(SINBAD 0-6)</span>
-          </span>
           <span className="bg-slate-800/80 text-indigo-300 px-2 py-0.5 rounded border border-indigo-900/50">
-            SNOMED 280137004 <span className="text-slate-400 text-[10px] font-sans">(DFU — Active Ulcer Only)</span>
+            SNOMED 371087003 <span className="text-slate-400 text-[10px] font-sans">(DFU — Active Ulcer Only)</span>
           </span>
           <span className="bg-slate-800/80 text-purple-300 px-2 py-0.5 rounded border border-purple-900/50">
-            UCUM: cm², %, px/cm
+            UCUM: cm2, %, {'{pixels}'}/cm
           </span>
         </div>
 
@@ -315,12 +314,33 @@ export default function FhirExportModal({
                     </span>
                   </div>
                   <p className="text-xs text-slate-400 mt-1">
-                    SNOMED CT Code: <code className="text-rose-300 font-mono">280137004</code> • Body Site: <strong className="text-slate-200">{conditionResource.bodySite?.[0]?.text}</strong>
+                    SNOMED CT Code: <code className="text-rose-300 font-mono">{conditionResource.code?.coding?.[0]?.code || '371087003'}</code> • Body Site: <strong className="text-slate-200">{conditionResource.bodySite?.[0]?.text}</strong>
                   </p>
                 </div>
               ) : (
                 <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800 text-xs text-slate-400">
                   No active DFU <code className="text-teal-300 font-mono">Condition</code> resource emitted (measured ulcer area is 0.0 cm²).
+                </div>
+              )}
+
+              {(medicationRequests.length > 0 || carePlanResource) && (
+                <div className="p-4 rounded-xl bg-slate-900 border border-emerald-500/30 space-y-2">
+                  <div className="flex items-center gap-2">
+                    <span className="bg-emerald-950 text-emerald-300 font-mono text-xs px-2 py-0.5 rounded border border-emerald-800">
+                      MedicationRequest / CarePlan
+                    </span>
+                    <span className="font-bold text-white text-xs">Physician-Verified Directives</span>
+                  </div>
+                  {medicationRequests.length > 0 && (
+                    <ul className="space-y-1 text-xs text-slate-300 list-disc list-inside">
+                      {medicationRequests.map((rx, idx) => (
+                        <li key={rx.id || idx}>{rx.medicationCodeableConcept?.text}</li>
+                      ))}
+                    </ul>
+                  )}
+                  {carePlanResource?.description && (
+                    <p className="text-xs text-slate-400 pt-1">{carePlanResource.description}</p>
+                  )}
                 </div>
               )}
 

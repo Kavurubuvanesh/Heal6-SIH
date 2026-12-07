@@ -18,7 +18,7 @@ import io
 import base64
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 from typing import Dict, Any
 
 from app.ml_engine.segmentation_inference import predict_wound_mask
@@ -69,9 +69,9 @@ class ThermalIschemiaEngine:
         lab = cv2.cvtColor(rgb_256, cv2.COLOR_RGB2LAB)
         l_chan, a_chan, b_chan = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
 
-        # Skin & soft tissue exhibit non-neutral chrominance or moderate luminance
+        # Skin & soft tissue exhibit non-neutral chrominance or moderate luminance (inclusive of Fitzpatrick I-VI)
         chroma_dist = np.hypot(a_chan.astype(np.float32) - 128.0, b_chan.astype(np.float32) - 128.0)
-        skin_like = (l_chan > 20) & (l_chan < 245) & (chroma_dist > 6.0)
+        skin_like = (l_chan > 12) & (l_chan < 245) & (chroma_dist > 5.0)
 
         # Always include the detected wound region and its immediate periwound halo
         fg_mask = (skin_like | (wound_mask_256 > 0)).astype(np.uint8)
@@ -93,7 +93,7 @@ class ThermalIschemiaEngine:
         """
         Synthesizes calibrated thermal radiance and perfusion telemetry from RGB image bytes.
         """
-        pil_img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        pil_img = ImageOps.exif_transpose(Image.open(io.BytesIO(image_bytes))).convert("RGB")
         orig_w, orig_h = pil_img.size
 
         # 1. Run real UNet++ segmentation to anchor wound bed & tissue breakdown
@@ -120,22 +120,28 @@ class ThermalIschemiaEngine:
         a_star = lab[:, :, 1] - 128.0         # [-128, +127] Red-Green Hemoglobin axis
         b_star = lab[:, :, 2] - 128.0         # [-128, +127] Yellow-Blue axis
 
-        # Normalize red-green perfusion chrominance around tissue median
+        # Normalize red-green perfusion chrominance and luminance around the patient's own intact skin median
+        # (skin-tone invariant across Fitzpatrick I-VI — never penalize naturally darker skin as ischemic)
         fg_mask = self._segment_anatomical_foreground(rgb_256, wound_mask_256)
         fg_bool = fg_mask > 0
+        intact_fg = fg_bool & (wound_mask_256 == 0)
+        ref_mask = intact_fg if int(np.sum(intact_fg)) >= 64 else fg_bool
 
-        median_a = float(np.median(a_star[fg_bool])) if np.any(fg_bool) else 8.0
-        std_a = max(float(np.std(a_star[fg_bool])), 4.0) if np.any(fg_bool) else 6.0
+        median_a = float(np.median(a_star[ref_mask])) if np.any(ref_mask) else 8.0
+        std_a = max(float(np.std(a_star[ref_mask])), 4.0) if np.any(ref_mask) else 6.0
+        median_L = float(np.median(L_star[ref_mask])) if np.any(ref_mask) else 55.0
+        std_L = max(float(np.std(L_star[ref_mask])), 8.0) if np.any(ref_mask) else 12.0
 
-        # Relative hemoglobin perfusion Z-score
+        # Relative hemoglobin perfusion Z-score & relative darkening vs patient's own skin baseline
         erythema_z = np.clip((a_star - median_a) / std_a, -3.0, 3.5)
+        rel_darkening = np.clip((median_L - L_star) / std_L, 0.0, 2.5)
 
-        # 3. Construct Physical Temperature Field (°C)
+        # 3. Construct Optical Proxy Temperature Field (°C)
         # Start at physiological baseline (default 31.8°C)
         temp_field = np.full((256, 256), float(baseline_temp_c), dtype=np.float32)
 
-        # Baseline microvascular variation across intact skin (+/- 1.5°C based on erythema & luminance)
-        vascular_delta = (erythema_z * 0.85) - np.clip((45.0 - L_star) / 25.0, 0.0, 1.8)
+        # Baseline microvascular variation across intact skin (+/- 1.5°C based on relative erythema & local darkening)
+        vascular_delta = (erythema_z * 0.85) - (np.maximum(0.0, rel_darkening - 1.2) * 0.8)
         temp_field += vascular_delta
 
         # 4. Apply Wound Bed & Periwound Biological Modulations
@@ -146,12 +152,19 @@ class ThermalIschemiaEngine:
             periwound_halo = (dilated_wound > 0) & (wound_mask_256 == 0)
             wound_bed = wound_mask_256 > 0
 
-            # Inside wound bed: classify pixel-level tissue thermal signature
-            # Dark/low-L* pixels = Necrotic Eschar (Cold Ischemic Deficit: -2.6°C to -4.8°C)
-            # High-a* red pixels = Granulation (Warm Hyperemic Bed: +1.6°C to +3.8°C)
-            # High-b* yellow pixels = Fibrinous Slough (Mild Hypoperfusion: -0.8°C to -1.8°C)
-            necrotic_weight = np.clip((42.0 - L_star) / 30.0, 0.0, 1.0) * np.clip((10.0 - a_star) / 20.0, 0.2, 1.0)
-            granulation_weight = np.clip((a_star - 8.0) / 28.0, 0.0, 1.0) * np.clip(L_star / 35.0, 0.3, 1.0)
+            # Inside wound bed: classify pixel-level tissue thermal proxy relative to patient's skin tone
+            # Significantly darker than patient skin = Necrotic Eschar proxy
+            # High-a* red pixels = Granulation hyperemic proxy
+            # High-b* yellow pixels = Fibrinous Slough proxy
+            necrotic_thresh = min(42.0, max(16.0, median_L - 1.2 * std_L))
+            necrotic_weight = (
+                np.clip((necrotic_thresh - L_star) / max(15.0, necrotic_thresh), 0.0, 1.0)
+                * np.clip((median_a - a_star + 4.0) / 20.0, 0.2, 1.0)
+            )
+            granulation_weight = (
+                np.clip((a_star - max(6.0, median_a - 2.0)) / 24.0, 0.0, 1.0)
+                * np.clip(L_star / max(18.0, median_L * 0.65), 0.3, 1.0)
+            )
             slough_weight = np.clip((b_star - 10.0) / 25.0, 0.0, 1.0) * (1.0 - granulation_weight)
 
             wound_delta = (
@@ -229,6 +242,13 @@ class ThermalIschemiaEngine:
         grid_sample = np.round(calibrated_temps[::8, ::8], 2).tolist()
 
         return {
+            "is_simulated_thermal": True,
+            "simulation_mode": True,
+            "modality": "optical_rgb_proxy_not_ir_camera",
+            "clinical_disclaimer": (
+                "Optical RGB chrominance/luminance proxy only — NOT a calibrated hardware infrared thermography camera. "
+                "Confirm perfusion/ischemia via clinical pedal pulses, ABI/TBI, or vascular Doppler."
+            ),
             "thermal_heatmap_base64": thermal_base64,
             "metrics": {
                 "mean_temperature_c": round(mean_temp, 2),

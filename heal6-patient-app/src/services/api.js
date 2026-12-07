@@ -243,6 +243,9 @@ export const submitPatientDiagnostic = async (imageFileOrPayload, clinicalDataAr
   if (typeof clinicalData.longitude === 'number' && !Number.isNaN(clinicalData.longitude)) {
     formData.append("longitude", String(clinicalData.longitude));
   }
+  if (clinicalData.cropData && typeof clinicalData.cropData === 'object') {
+    formData.append("crop_data", JSON.stringify(clinicalData.cropData));
+  }
 
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), UPLOAD_TIMEOUT_MS);
@@ -364,8 +367,8 @@ export const lookupWalkinReport = async (reportNumber, accessCode) => {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      report_number: String(reportNumber || '').trim().toUpperCase(),
-      access_code: String(accessCode || '').trim().toUpperCase(),
+      reportNumber: String(reportNumber || '').trim().toUpperCase(),
+      accessCode: String(accessCode || '').trim().toUpperCase(),
     }),
   }, 20000);
   if (!response.ok) {

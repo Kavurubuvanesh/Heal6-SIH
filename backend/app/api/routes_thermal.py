@@ -9,13 +9,17 @@ from pydantic import BaseModel, Field
 from typing import Optional, Dict, Any
 import base64
 
-from app.core.security import get_current_doctor
+from app.core.security import get_current_doctor, require_research_simulations_enabled
 from app.ml_engine.thermal_gan import thermal_ischemia_engine
 from app.api.routes_sinbad import _ML_PIPELINE_LOCK
 
 MAX_THERMAL_UPLOAD_BYTES = 20 * 1024 * 1024
 
-router = APIRouter(prefix="/api/v1/thermal", tags=["Thermal Ischemia"], dependencies=[Depends(get_current_doctor)])
+router = APIRouter(
+    prefix="/api/v1/thermal",
+    tags=["Thermal Ischemia"],
+    dependencies=[Depends(get_current_doctor), Depends(require_research_simulations_enabled)],
+)
 
 
 def _run_thermal_locked(image_bytes: bytes, baseline_temp_c: float):
@@ -92,11 +96,15 @@ async def predict_thermal_base64(request: ThermalBase64Request):
 async def get_reference_scale():
     """Returns the clinical thermal reference scale and color ranges"""
     return {
+        "is_simulated_thermal": True,
+        "simulation_mode": True,
+        "modality": "optical_rgb_proxy_not_ir_camera",
         "unit": "Celsius (°C)",
         "min_temperature": 24.0,
         "max_temperature": 38.0,
         "baseline_physiologic": 31.8,
         "ischemia_threshold_delta": -2.2,
         "infection_threshold_delta": +2.2,
-        "palette": "FLIR Ironbow (Medical Grade)"
+        "palette": "Ironbow Pseudo-Color (Optical RGB Research Proxy — Not Hardware IR)",
+        "clinical_disclaimer": "Optical RGB proxy for research visualization only; not a calibrated infrared camera."
     }

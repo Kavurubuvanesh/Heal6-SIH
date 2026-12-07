@@ -64,6 +64,8 @@ def compute_volumetric_depth_metrology(
             "wound_volume_cm3": 0.0,
             "calibration_px_per_cm": round(px_per_cm, 1),
             "depth_classification": "Intact Epithelium",
+            "depth_is_heuristic": True,
+            "depth_visual_alert": False,
             "sinbad_depth_points": 0,
             "cross_section_profile": flat_profile,
             "mesh_3d": flat_mesh,
@@ -153,14 +155,25 @@ def compute_volumetric_depth_metrology(
     _, buffer = cv2.imencode(".png", depth_colored)
     depth_map_base64 = f"data:image/png;base64,{base64.b64encode(buffer).decode('utf-8')}"
 
+    # Under IWGDF SINBAD, depth=1 (Probe-to-Bone / muscle/tendon/bone) MUST come from bedside exam (is_deep),
+    # NEVER automatically from 2D monocular shading heuristics. Emit a visual alert when 2D shading >= 4.0mm.
+    depth_visual_alert = bool(max_depth_mm >= 4.0 and not is_deep)
+    if is_deep:
+        depth_classification = "Probe-to-Bone / Deep Fascia (Clinically Flagged)"
+    elif depth_visual_alert:
+        depth_classification = "Visual Deep Crater Alert (>=4mm 2D Shading — Confirm Probe-to-Bone)"
+    else:
+        depth_classification = "Superficial Dermal Ulcer (2D Heuristic)"
+
     return {
         "max_depth_mm": round(max_depth_mm, 2),
         "mean_depth_mm": round(mean_depth_mm, 2),
         "wound_volume_cm3": round(wound_volume_cm3, 3),
         "calibration_px_per_cm": round(px_per_cm, 1),
-        "depth_classification": "Probe-to-Bone / Deep Fascia (Confirm Clinically)" if (is_deep or max_depth_mm >= 4.0) else "Superficial Dermal Ulcer (2D Heuristic)",
+        "depth_classification": depth_classification,
         "depth_is_heuristic": True,
-        "sinbad_depth_points": 1 if (is_deep or max_depth_mm >= 4.0) else 0,
+        "depth_visual_alert": depth_visual_alert,
+        "sinbad_depth_points": 1 if is_deep else 0,
         "cross_section_profile": cross_section,
         "mesh_3d": mesh_3d,
         "depth_map_base64": depth_map_base64

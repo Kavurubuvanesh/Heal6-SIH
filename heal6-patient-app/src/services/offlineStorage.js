@@ -32,7 +32,7 @@ function openDB() {
 /**
  * Saves an edge-inferred clinical assessment locally in IndexedDB.
  */
-export async function saveOfflineAssessment(assessmentData, imageFileOrBlob = null) {
+export async function saveOfflineAssessment(assessmentData, imageFileOrBlob = null, cropData = null) {
   const db = await openDB()
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, 'readwrite')
@@ -43,7 +43,8 @@ export async function saveOfflineAssessment(assessmentData, imageFileOrBlob = nu
       sync_status: 'PENDING_SYNC',
       created_at: new Date().toISOString(),
       assessment: assessmentData,
-      imageBlob: imageFileOrBlob
+      imageBlob: imageFileOrBlob,
+      cropData: cropData || assessmentData.cropData || null
     }
 
     const request = store.put(record)
@@ -136,7 +137,8 @@ export async function syncPendingAssessmentsToCloud(apiUploadFn) {
           diabetesType: a.diabetesType,
           id: a.id,
           patientId: a.id,
-          locationLabel: a.locationLabel
+          locationLabel: a.locationLabel,
+          cropData: record.cropData || a.cropData || null
         }
 
         const res = await apiUploadFn(record.imageBlob, payload)

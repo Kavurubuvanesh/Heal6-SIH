@@ -108,22 +108,25 @@ async def test_fhir_bundle_serializer():
             # Serialize to FHIR Bundle
             bundle_dict = build_fhir_bundle(patient, assessment)
 
-            # 1. Structural Validation
+            # 1. Structural Validation (including mandatory FHIR R4 bdl-9 Bundle.identifier)
             assert bundle_dict["resourceType"] == "Bundle"
             assert bundle_dict["type"] == "document"
-            assert len(bundle_dict["entry"]) >= 9, f"Expected >=9 entries, got {len(bundle_dict['entry'])}"
+            assert bundle_dict.get("identifier", {}).get("value"), "Document Bundle MUST carry Bundle.identifier (bdl-9)"
+            assert len(bundle_dict["entry"]) >= 10, f"Expected >=10 entries, got {len(bundle_dict['entry'])}"
 
             # 2. Schema Validation via Pydantic FHIR Model
             validated_bundle = FHIRBundle(**bundle_dict)
             assert validated_bundle.resourceType == "Bundle"
             assert len(validated_bundle.entry) == len(bundle_dict["entry"])
 
-            # 3. HL7 FHIR R4 Document Bundle Composition & Terminology Validation
+            # 3. HL7 FHIR R4 Document Bundle Composition, References & Terminology Validation
+            full_urls = {e["fullUrl"] for e in bundle_dict["entry"]}
             resource_types = [e["resource"]["resourceType"] for e in bundle_dict["entry"]]
             assert resource_types[0] == "Composition", "FHIR R4 document Bundle entry[0] MUST be Composition"
             assert "DiagnosticReport" in resource_types
             assert "Patient" in resource_types
             assert "Condition" in resource_types
+            assert ("Organization" in resource_types or "Practitioner" in resource_types)
             assert resource_types.count("Observation") >= 7
             # Verify all fullUrl entries are valid RFC 4122 urn:uuid URIs
             import uuid as _uuid_mod
@@ -131,14 +134,32 @@ async def test_fhir_bundle_serializer():
                 assert e["fullUrl"].startswith("urn:uuid:")
                 _uuid_mod.UUID(e["fullUrl"].replace("urn:uuid:", ""))
 
-            # Check LOINC Wound Area
+            # Verify ZERO dangling Composition.author or DiagnosticReport.performer references
+            comp = bundle_dict["entry"][0]["resource"]
+            for auth in comp.get("author", []):
+                assert auth["reference"] in full_urls, f"Dangling Composition.author ref: {auth}"
+
+            # Verify verified SNOMED CT codes (371087003 DFU, 76853006 Heel) & Condition.category
+            cond = next(e["resource"] for e in bundle_dict["entry"] if e["resource"]["resourceType"] == "Condition")
+            assert cond["code"]["coding"][0]["code"] == "371087003"
+            assert cond["bodySite"][0]["coding"][0]["code"] == "76853006"
+            assert cond.get("category"), "Condition MUST include category"
+
+            # Check LOINC Wound Area, valid UCUM {pixels}/cm (never invalid px/cm), and Observation.category on EVERY Observation
             obs_codes = []
             for e in bundle_dict["entry"]:
                 res = e["resource"]
                 if res.get("resourceType") == "Observation":
+                    assert res.get("category"), f"Observation {res.get('id')} missing category"
                     codings = res.get("code", {}).get("coding", [])
                     for c in codings:
                         obs_codes.append((c.get("system"), c.get("code")))
+                    for comp_item in res.get("component", []):
+                        vq = comp_item.get("valueQuantity")
+                        if vq:
+                            assert vq.get("code") != "px/cm", "Invalid UCUM code 'px/cm' must not be emitted"
+                            if "pixels" in str(vq.get("unit", "")):
+                                assert vq.get("code") == "{pixels}/cm"
 
             assert (SYSTEM_LOINC, LOINC_WOUND_AREA["code"]) in obs_codes
             assert (SYSTEM_LOINC, LOINC_SINBAD_SCORE["code"]) in obs_codes
@@ -166,24 +187,53 @@ async def test_fhir_endpoints():
             assert patient_data["id"] == "DFU-TEST-8842"
             assert "Robert Vance" in patient_data["name"][0]["text"]
 
-            # 2. Test FHIR DiagnosticReport Resource
+            # 2. Test Standalone FHIR DiagnosticReport Resource (ZERO dangling urn:uuid pointers!)
             resp_report = await client.get("/api/v1/fhir/DiagnosticReport/DFU-TEST-8842", headers=hdrs)
             assert resp_report.status_code == 200
             report_data = resp_report.json()
             assert report_data["resourceType"] == "DiagnosticReport"
             assert report_data["code"]["coding"][0]["code"] == "39135-9"
             assert "SINBAD Score" in report_data["conclusion"]
+            assert report_data["subject"]["reference"] == "Patient/DFU-TEST-8842"
+            assert "urn:uuid:" not in str(report_data), "Standalone DiagnosticReport must not leak dangling urn:uuid refs"
+            contained_ids = {f"#{c['id']}" for c in report_data.get("contained", [])}
+            for r in report_data.get("result", []):
+                assert r["reference"] in contained_ids
+            for p in report_data.get("performer", []):
+                assert p["reference"] in contained_ids
 
-            # 3. Test Full FHIR Bundle Endpoint
+            # 3. Verify physician sign-off emits Practitioner, MedicationRequest & CarePlan inside Bundle
+            from app.crud.crud_assessment import verify_patient_assessment
+            async with AsyncSessionLocal() as db:
+                await verify_patient_assessment(
+                    db,
+                    patient_id="DFU-TEST-8842",
+                    final_score=5,
+                    doctor_notes="Sharp debridement and offloading walker prescribed.",
+                    physician_name="Dr. Ananya Sharma, MD",
+                    prescriptions=["Amoxicillin-Clavulanate 625mg PO TID x 10d", "Hydrofiber Silver Dressing q48h"],
+                    precautions=["Strict non-weight bearing on right heel"],
+                    follow_up_date="2026-10-05",
+                )
+                await db.commit()
+
+            # 4. Test Full FHIR Bundle Endpoint (post-verification)
             resp_bundle = await client.get("/api/v1/fhir/Bundle/DFU-TEST-8842", headers=hdrs)
             assert resp_bundle.status_code == 200
             assert resp_bundle.headers["content-type"].startswith("application/fhir+json")
             bundle_data = resp_bundle.json()
             assert bundle_data["resourceType"] == "Bundle"
             assert bundle_data["type"] == "document"
+            assert bundle_data.get("identifier", {}).get("value")
             assert bundle_data["entry"][0]["resource"]["resourceType"] == "Composition"
+            b_types = [e["resource"]["resourceType"] for e in bundle_data["entry"]]
+            assert "Practitioner" in b_types
+            assert b_types.count("MedicationRequest") == 2
+            assert "CarePlan" in b_types
+            # Ensure no dangling Practitioner/HEAL6-ATTENDING anywhere
+            assert "Practitioner/HEAL6-ATTENDING" not in str(bundle_data)
 
-            # 4. Test FHIR Bundle Download Endpoint
+            # 5. Test FHIR Bundle Download Endpoint
             resp_dl = await client.get("/api/v1/fhir/Bundle/DFU-TEST-8842/download", headers=hdrs)
             assert resp_dl.status_code == 200
             assert "attachment" in resp_dl.headers.get("content-disposition", "")

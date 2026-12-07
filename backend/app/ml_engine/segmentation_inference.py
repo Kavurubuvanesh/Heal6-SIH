@@ -14,7 +14,10 @@ try:
 except ImportError:
     HAS_SMP = False
 
-IMAGE_SIZE = 224
+UNETPP_IMAGE_SIZE = 256
+ATTENTION_UNET_IMAGE_SIZE = 224
+IMAGE_SIZE = UNETPP_IMAGE_SIZE
+MIN_NATIVE_WOUND_PIXELS = 16
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 _cached_model = None
 _model_type = None
@@ -203,8 +206,10 @@ def predict_wound_mask(image: Image.Image, threshold: float = 0.5) -> dict:
     orig_w, orig_h = image.size
     model = load_segmentation_model()
 
-    resized_img = image.resize((IMAGE_SIZE, IMAGE_SIZE), Image.Resampling.BILINEAR)
-    rgb_224 = np.array(resized_img.convert("RGB"), dtype=np.uint8)
+    # Run each architecture at its exact training resolution (UNet++ = 256x256, Attention U-Net = 224x224)
+    infer_size = UNETPP_IMAGE_SIZE if _model_type == "sota_unetplusplus" else ATTENTION_UNET_IMAGE_SIZE
+    resized_img = image.resize((infer_size, infer_size), Image.Resampling.BILINEAR)
+    rgb_grid = np.array(resized_img.convert("RGB"), dtype=np.uint8)
 
     input_tensor = F.to_tensor(resized_img)
     input_tensor = F.normalize(input_tensor, mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
@@ -213,38 +218,33 @@ def predict_wound_mask(image: Image.Image, threshold: float = 0.5) -> dict:
     with torch.inference_mode():
         if _model_type == "sota_unetplusplus":
             logits = model(input_tensor)
-            probs = torch.softmax(logits, dim=1).squeeze(0).cpu().numpy()  # (4, 224, 224)
+            probs = torch.softmax(logits, dim=1).squeeze(0).cpu().numpy()  # (4, 256, 256)
 
             tissue_confidence = probs[1] + probs[2] + probs[3]
-            raw_classes = np.argmax(probs, axis=0)  # 0, 1, 2, or 3
+            raw_classes = np.argmax(probs, axis=0)  # 0: BG, 1: Granulation, 2: Slough, 3: Necrotic
 
             valid_wound = (raw_classes > 0) & (tissue_confidence >= threshold)
-            pred_classes_224 = (raw_classes * valid_wound).astype(np.uint8)
-            wound_mask_224 = valid_wound.astype(np.uint8)
-
-            # If UNet++ collapsed all wound pixels into a single class, refine sub-classes with CIELAB
-            unique_active = np.unique(pred_classes_224[wound_mask_224 > 0]) if np.any(wound_mask_224) else []
-            if len(unique_active) == 1 and np.sum(wound_mask_224) > 50:
-                cielab_classes = _classify_wound_pixels_cielab(rgb_224, wound_mask_224)
-                pred_classes_224 = cielab_classes.astype(np.uint8)
+            pred_classes_grid = (raw_classes * valid_wound).astype(np.uint8)
+            wound_mask_grid = valid_wound.astype(np.uint8)
+            # Trust the trained 4-class UNet++ head directly (do NOT overwrite valid 100%-granulation wounds with CIELAB!)
         else:
             out_orig = torch.sigmoid(model(input_tensor))
             out_hf = torch.sigmoid(model(torch.flip(input_tensor, [3])))
             prob_map = ((out_orig + torch.flip(out_hf, [3])) / 2.0).squeeze().cpu().numpy()
-            wound_mask_224 = (prob_map > threshold).astype(np.uint8)
-            pred_classes_224 = _classify_wound_pixels_cielab(rgb_224, wound_mask_224)
+            wound_mask_grid = (prob_map > threshold).astype(np.uint8)
+            pred_classes_grid = _classify_wound_pixels_cielab(rgb_grid, wound_mask_grid)
 
-        gran_pixels = int(np.sum(pred_classes_224 == 1))
-        slough_pixels = int(np.sum(pred_classes_224 == 2))
-        necrotic_pixels = int(np.sum(pred_classes_224 == 3))
-        total_wound_224 = gran_pixels + slough_pixels + necrotic_pixels
+        gran_pixels = int(np.sum(pred_classes_grid == 1))
+        slough_pixels = int(np.sum(pred_classes_grid == 2))
+        necrotic_pixels = int(np.sum(pred_classes_grid == 3))
+        total_wound_grid = gran_pixels + slough_pixels + necrotic_pixels
 
-        if total_wound_224 > 0:
+        if total_wound_grid > 0:
             # Largest Remainder Method at 0.1% precision so 0-pixel classes stay exact 0.0% and sum == 100.0%
             raw_tenths = [
-                (gran_pixels / total_wound_224) * 1000.0,
-                (slough_pixels / total_wound_224) * 1000.0,
-                (necrotic_pixels / total_wound_224) * 1000.0,
+                (gran_pixels / total_wound_grid) * 1000.0,
+                (slough_pixels / total_wound_grid) * 1000.0,
+                (necrotic_pixels / total_wound_grid) * 1000.0,
             ]
             floors = [int(x) for x in raw_tenths]
             remainder = 1000 - sum(floors)
@@ -264,15 +264,17 @@ def predict_wound_mask(image: Image.Image, threshold: float = 0.5) -> dict:
             tissue_breakdown = {"granulation": 0.0, "slough": 0.0, "necrotic": 0.0}
 
         # Scale binary mask & 4-class map back to original image resolution
-        mask_pil = Image.fromarray(wound_mask_224 * 255).resize((orig_w, orig_h), Image.Resampling.NEAREST)
+        mask_pil = Image.fromarray(wound_mask_grid * 255).resize((orig_w, orig_h), Image.Resampling.NEAREST)
         full_res_mask = np.array(mask_pil) > 0
 
-        classes_pil = Image.fromarray(pred_classes_224).resize((orig_w, orig_h), Image.Resampling.NEAREST)
+        classes_pil = Image.fromarray(pred_classes_grid).resize((orig_w, orig_h), Image.Resampling.NEAREST)
         full_res_classes = np.array(classes_pil, dtype=np.uint8)
 
         total_wound_pixels = int(np.sum(full_res_mask))
         total_image_pixels = max(1, orig_w * orig_h)
         wound_coverage_percent = round((total_wound_pixels / total_image_pixels) * 100, 2)
+        # Resolution-invariant wound presence check on native model grid (prevents 1 noisy pixel at 12MP passing!)
+        is_wound = total_wound_grid >= MIN_NATIVE_WOUND_PIXELS
 
         # ---------------------------------------------------------
         # GENERATE 4-CLASS COLOR-CODED BASE64 OVERLAY FOR FRONTEND
@@ -287,7 +289,7 @@ def predict_wound_mask(image: Image.Image, threshold: float = 0.5) -> dict:
         overlay_rgba[full_res_classes == 3] = [136, 19, 55, 185]
 
         # Draw crisp neon emerald/cyan outer margin contour around the ulcer boundary
-        if total_wound_pixels > 50:
+        if is_wound:
             binary_u8 = (full_res_mask.astype(np.uint8)) * 255
             contours, _ = cv2.findContours(binary_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             cv2.drawContours(overlay_rgba, contours, -1, (16, 185, 129, 240), max(2, int(min(orig_w, orig_h) * 0.004)))
@@ -303,7 +305,7 @@ def predict_wound_mask(image: Image.Image, threshold: float = 0.5) -> dict:
         y_indices, x_indices = np.where(full_res_mask)
         cropped_image_b64 = ""
         cropped_mask_b64 = ""
-        if len(x_indices) > 20:
+        if is_wound and len(x_indices) > 0:
             min_x, max_x = int(np.min(x_indices)), int(np.max(x_indices))
             min_y, max_y = int(np.min(y_indices)), int(np.max(y_indices))
             w_box = max_x - min_x
@@ -343,7 +345,6 @@ def predict_wound_mask(image: Image.Image, threshold: float = 0.5) -> dict:
                 "has_focused_roi": False
             }
 
-        is_wound = total_wound_pixels > 50
         if not is_wound:
             tissue_breakdown = {"granulation": 0.0, "slough": 0.0, "necrotic": 0.0}
             mask_base64 = ""

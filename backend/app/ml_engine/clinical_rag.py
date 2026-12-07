@@ -208,17 +208,27 @@ def generate_autonomous_clinical_note(patient_data: Dict[str, Any]) -> Dict[str,
     location = patient_data.get("locationLabel") or patient_data.get("wound_location") or "Right Plantar Forefoot"
 
     sinbad_score = int(patient_data.get("calculatedSinbad", 3))
-    infection_risk = float(patient_data.get("infectionRiskPercent", 65.0))
-    wound_area = float(patient_data.get("woundAreaCm2", 2.2))
-    max_depth_mm = float(patient_data.get("maxDepthMm", 3.2))
-    volume_cm3 = float(patient_data.get("woundVolumeCm3", 0.22))
+    infection_risk = float(patient_data.get("infectionRiskPercent", 0.0))
+    wound_area = float(patient_data.get("woundAreaCm2", 0.0))
+    max_depth_mm = float(patient_data.get("maxDepthMm", 0.0))
+    volume_cm3 = float(patient_data.get("woundVolumeCm3", 0.0))
 
-    is_deep = bool(patient_data.get("depthScore", 0) == 1 or max_depth_mm >= 4.0)
+    # Clinical SINBAD depth point MUST come from documented bedside Probe-to-Bone / deep exam,
+    # NEVER automatically from 2D monocular shading heuristics.
+    is_deep = bool(patient_data.get("depthScore", 0) == 1)
+    depth_visual_alert = bool(max_depth_mm >= 4.0 and not is_deep)
     has_ischemia = bool(patient_data.get("ischemiaScore", 0) == 1)
-    has_neuropathy = bool(patient_data.get("neuropathyScore", 1) == 1)
+    has_neuropathy = bool(patient_data.get("neuropathyScore", 0) == 1)
     is_hindfoot = bool(patient_data.get("siteScore", 0) == 1)
 
     is_intact_skin = wound_area <= 0.0
+    raw_bacterial_score = patient_data.get("bacterialScore")
+    if is_intact_skin:
+        has_bacterial_infection = False
+    elif raw_bacterial_score is not None:
+        has_bacterial_infection = int(raw_bacterial_score) == 1
+    else:
+        has_bacterial_infection = infection_risk >= 60.0
 
     raw_tissue = patient_data.get("tissueBreakdown")
     has_tissue_breakdown = isinstance(raw_tissue, dict) and len(raw_tissue) > 0
@@ -233,9 +243,9 @@ def generate_autonomous_clinical_note(patient_data: Dict[str, Any]) -> Dict[str,
         query_context = "prevention surveillance footwear orthoses recurrence follow-up"
     else:
         query_context = (
-            f"{'deep probe bone osteomyelitis' if is_deep else 'superficial'} "
+            f"{'deep probe bone osteomyelitis' if (is_deep or depth_visual_alert) else 'superficial'} "
             f"{'ischemia pad pulse abi' if has_ischemia else ''} "
-            f"{'bacterial infection sepsis antimicrobial' if infection_risk >= 50 else 'clean'} "
+            f"{'bacterial infection sepsis antimicrobial' if has_bacterial_infection else 'clean'} "
             f"{'debridement slough necrotic' if tissue_breakdown.get('slough', 0) > 25 or tissue_breakdown.get('necrotic', 0) > 10 else ''} "
             f"{'offloading tcc total contact cast' if not has_ischemia and not is_deep else 'removable walker'}"
         )
@@ -279,16 +289,25 @@ def generate_autonomous_clinical_note(patient_data: Dict[str, Any]) -> Dict[str,
             else "Tissue segmentation not provided (clinician bedside inspection required)"
         )
     )
+    depth_note = (
+        "Deep tissue flagged — confirm Probe-to-Bone"
+        if is_deep
+        else (
+            "Superficial (0 pt) — 2D shading alert >=4mm; perform bedside Probe-to-Bone exam to confirm"
+            if depth_visual_alert
+            else "Superficial flagged (0 pt)"
+        )
+    )
     objective_text = (
         f"1. Wound Planimetry & Clinical Inputs (Screening Decision Support):\n"
         f"   - Anatomical Site: {location} (SINBAD Site: {'1 pt [Hindfoot/Midfoot]' if is_hindfoot else '0 pt [Forefoot]'}).\n"
         f"   - Surface Area: {wound_area:.2f} cm² ({aruco_note}; SINBAD Area: {'1 pt [>=1cm²]' if wound_area >= 1.0 else '0 pt'}).\n"
         f"   - Estimated Depth / Volume (2D Visual Heuristic — NOT hardware depth): ~{max_depth_mm:.1f} mm max, ~{volume_cm3:.3f} cm³.\n"
-        f"   - Bedside Exam (Clinician to confirm): Depth={'Deep tissue flagged — confirm Probe-to-Bone' if is_deep else 'Superficial flagged'}; "
+        f"   - Bedside Exam (Clinician to confirm): Depth={depth_note}; "
         f"Pulses={'Ischemia flagged — confirm Doppler/ABI' if has_ischemia else 'Not flagged — confirm pedal pulses'}; "
         f"Sensation={'Neuropathy flagged — confirm 10g monofilament' if has_neuropathy else 'Not flagged'}.\n\n"
         f"2. Image Screening Signals:\n"
-        f"   - Visual Ulcer / Infection Risk Signal: {infection_risk:.1f}% (SINBAD Bacterial: {'1 pt [>=60%]' if infection_risk >= 60 else '0 pt'} — confirm clinical infection signs per IWGDF).\n"
+        f"   - Visual Ulcer / Infection Signal: {infection_risk:.1f}% (SINBAD Bacterial: {'1 pt' if has_bacterial_infection else '0 pt'} — confirm clinical infection signs per IWGDF-2023-INF-01).\n"
         f"   - UNet++ Tissue Proportions: {tissue_line}.\n"
         f"   - Preliminary SINBAD Score: {sinbad_score} / 6 ({'Critical Priority' if sinbad_score >= 4 else 'Moderate Risk' if sinbad_score >= 2 else 'Low Risk'} — requires physician verification)."
     )
@@ -325,9 +344,9 @@ def generate_autonomous_clinical_note(patient_data: Dict[str, Any]) -> Dict[str,
     else:
         assessment_text = (
             f"Non-healing {sinbad_score}/6 SINBAD diabetic foot presentation of the {location} with "
-            f"{'severe deep fascial excavation and osteomyelitis concern' if is_deep else 'superficial dermal involvement'}, "
-            f"{'complicated by significant bacterial bioburden/erythema' if infection_risk >= 50 else 'uncomplicated by acute bacterial sepsis'}, "
-            f"and {'co-existing peripheral arterial disease (neuroischemic phenotype)' if has_ischemia else 'adequate microvascular perfusion (pure neuropathic phenotype)'}.\n\n"
+            f"{'clinically flagged deep tissue involvement and osteomyelitis concern' if is_deep else 'superficial dermal presentation (perform sterile Probe-to-Bone test if depth suspected)'}, "
+            f"{'suspected bacterial bioburden/infection requiring bedside IWGDF confirmation' if has_bacterial_infection else 'no confirmed acute bacterial infection (verify bedside clinical signs)'}, "
+            f"and {'co-existing peripheral arterial disease (neuroischemic phenotype)' if has_ischemia else 'no ischemia flagged (confirm pedal pulses/ABI)'}.\n\n"
             f"Evidence Synthesis:\n"
             f"The clinical presentation directly matches IWGDF Guideline criteria: {citation_summary}."
         )
@@ -336,13 +355,13 @@ def generate_autonomous_clinical_note(patient_data: Dict[str, Any]) -> Dict[str,
         plan_text = (
             f"1. Surgical & Wound Bed Preparation [IWGDF-2023-WBP-01]:\n"
             f"   - {'Perform urgent operative sharp debridement to resect non-viable slough margin and necrotic tissue to bleeding healthy dermis.' if tissue_breakdown.get('slough', 0) > 25 or tissue_breakdown.get('necrotic', 0) > 10 else 'Perform conservative debridement of hyperkeratotic ulcer perimeter.'}\n"
-            f"   - {'Obtain deep soft tissue and bone biopsy specimens for microbiology culture (strictly avoiding superficial swab).' if is_deep else 'Cleanse with physiological sterile wound wash.'}\n\n"
+            f"   - {'Obtain deep soft tissue and bone biopsy specimens for microbiology culture (strictly avoiding superficial swab).' if is_deep else ('Perform sterile blunt Probe-to-Bone exam given 2D visual depth alert [IWGDF-2023-PTB-01] and cleanse with sterile wound wash.' if depth_visual_alert else 'Cleanse with physiological sterile wound wash.')}\n\n"
             f"2. Advanced Topical Dressing Protocol [IWGDF-2023-WBP-02]:\n"
-            f"   - {'Apply hydrofiber silver antimicrobial dressing with secondary absorbent polyurethane foam changed every 48 hours.' if infection_risk >= 50 else 'Apply non-adherent collagen matrix sheet with moisture-retentive secondary foam dressing changed twice weekly.'}\n\n"
+            f"   - {'Apply hydrofiber silver antimicrobial dressing with secondary absorbent polyurethane foam changed every 48 hours.' if has_bacterial_infection else 'Apply non-adherent collagen matrix sheet with moisture-retentive secondary foam dressing changed twice weekly.'}\n\n"
             f"3. Biomechanical Offloading Strategy [IWGDF-2023-OFF-01 / OFF-02]:\n"
             f"   - {'Prescribe non-removable Total Contact Cast (TCC) or fiberglass walker to eliminate plantar peak shear stresses.' if not has_ischemia and not is_deep else 'Due to vascular/deep tissue concerns, prescribe a removable knee-high pneumatic offloading walker with custom molded metatarsal relief insoles.'}\n\n"
             f"4. Multidisciplinary & Antimicrobial Considerations [IWGDF-2023-INF-02 / PAD-01]:\n"
-            f"   - {'Clinical infection suspected: verify bedside IWGDF infection criteria, drug allergies, and renal function (eGFR) before selecting targeted oral or parenteral empiric antimicrobial therapy (prefer deep tissue culture prior to antibiotics).' if (infection_risk >= 60 or is_deep) else 'Do not initiate systemic antibiotics unless clinical signs of infection are confirmed on exam.'}\n"
+            f"   - {'Clinical infection suspected: verify bedside IWGDF infection criteria, drug allergies, and renal function (eGFR) before selecting targeted oral or parenteral empiric antimicrobial therapy (prefer deep tissue culture prior to antibiotics).' if (has_bacterial_infection or is_deep) else 'Do not initiate systemic antibiotics unless clinical signs of infection are confirmed on exam.'}\n"
             f"   - {'Urgent Vascular Surgery Consult recommended for lower extremity arterial Doppler / ABI within 24-48h.' if has_ischemia else 'Routine vascular surveillance per attending physician.'}\n"
             f"   - Suggested clinic follow-up in {'7 days' if sinbad_score >= 3 else '14 days'} for repeat planimetry."
         )
@@ -357,12 +376,12 @@ def generate_autonomous_clinical_note(patient_data: Dict[str, Any]) -> Dict[str,
 
         dressings_list = (
             ["Antimicrobial moist wound dressing (per physician order)", "Secondary absorbent foam pad"]
-            if infection_risk >= 60
+            if has_bacterial_infection
             else ["Non-adherent moist wound dressing (per physician order)"]
         )
         meds_list = (
             ["Clinician to confirm infection criteria, allergies & renal function (eGFR) before ordering empiric antimicrobials"]
-            if (infection_risk >= 60 or is_deep)
+            if (has_bacterial_infection or is_deep)
             else ["No systemic antibiotic indicated unless clinical infection is confirmed"]
         )
         offloading_str = (
@@ -375,7 +394,12 @@ def generate_autonomous_clinical_note(patient_data: Dict[str, Any]) -> Dict[str,
     return {
         "report_id": f"SCRIBE-{p_id}-{datetime.now().strftime('%Y%m%d%H%M')}",
         "timestamp": current_date,
-        "ai_scribe_version": "Heal6 Clinical RAG v2.4 (IWGDF 2023 Grounded)",
+        "ai_scribe_version": "Heal6 IWGDF 2023 Deterministic Template Scribe v2.5 (Lexical Retrieval — Not Generative LLM)",
+        "generation_mode": "deterministic_template_retrieval",
+        "disclaimer": (
+            "Deterministic IWGDF 2023 clinical draft populated from recorded wound metrics via lexical retrieval "
+            "(not a generative LLM). Requires attending physician review and sign-off."
+        ),
         "patient_name": p_name,
         "patient_id": p_id,
         "sinbad_score": sinbad_score,
@@ -412,11 +436,15 @@ def query_clinical_guidelines_rag(query: str, patient_context: Optional[Dict[str
     augmented_query = query
     if patient_context:
         ctx_terms = []
-        if float(patient_context.get('infectionRiskPercent') or 0) >= 50:
+        raw_bact = patient_context.get("bacterialScore")
+        if raw_bact is not None:
+            if int(raw_bact) == 1:
+                ctx_terms.append("bacterial infection")
+        elif float(patient_context.get("infectionRiskPercent") or 0) >= 60:
             ctx_terms.append("bacterial infection")
-        if float(patient_context.get('maxDepthMm') or 0) >= 4.0:
+        if int(patient_context.get("depthScore") or 0) == 1:
             ctx_terms.append("deep bone probe")
-        if int(patient_context.get('ischemiaScore') or 0) == 1:
+        if int(patient_context.get("ischemiaScore") or 0) == 1:
             ctx_terms.append("ischemia pad")
         if ctx_terms:
             augmented_query += " " + " ".join(ctx_terms)
@@ -444,6 +472,7 @@ def query_clinical_guidelines_rag(query: str, patient_context: Optional[Dict[str
 
     return {
         "query": query,
+        "generation_mode": "deterministic_template_retrieval",
         "answer": answer,
         "top_guideline_id": top_match["id"],
         "top_guideline_title": top_match["title"],

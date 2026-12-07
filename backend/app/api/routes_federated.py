@@ -15,13 +15,20 @@ from pydantic import BaseModel
 from typing import Dict, Any, List, Optional
 import json
 
-from app.core.security import get_current_doctor
+from app.core.security import get_current_doctor, require_research_simulations_enabled
 from app.ml_engine.federated_engine import (
     get_federated_coordinator,
     FEDERATED_SIGNING_SECRET
 )
 
-router = APIRouter(dependencies=[Depends(get_current_doctor)])
+router = APIRouter(
+    dependencies=[Depends(get_current_doctor), Depends(require_research_simulations_enabled)]
+)
+
+_SIMULATION_DISCLAIMER = (
+    "Research sandbox simulation only — synthetic consortium nodes and trajectories; "
+    "not a live federated hospital network."
+)
 
 
 class ClientUpdatePayload(BaseModel):
@@ -41,6 +48,8 @@ async def get_federated_status():
     latest_traj = coord.trajectory[-1]
     return {
         "status": "ONLINE",
+        "simulation_mode": True,
+        "clinical_use_warning": _SIMULATION_DISCLAIMER,
         "current_round": coord.current_round,
         "max_rounds": coord.max_rounds,
         "active_nodes_count": len([n for n in coord.nodes if n["is_online"]]),
@@ -75,6 +84,8 @@ async def get_participating_nodes():
     """
     coord = get_federated_coordinator()
     return {
+        "simulation_mode": True,
+        "clinical_use_warning": _SIMULATION_DISCLAIMER,
         "total_nodes": len(coord.nodes),
         "nodes": coord.nodes
     }
@@ -154,6 +165,8 @@ async def get_trajectory():
     """
     coord = get_federated_coordinator()
     return {
+        "simulation_mode": True,
+        "clinical_use_warning": _SIMULATION_DISCLAIMER,
         "total_rounds": len(coord.trajectory),
         "trajectory": coord.trajectory
     }

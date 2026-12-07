@@ -7,11 +7,15 @@ from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
 from pydantic import BaseModel, Field
 from typing import Optional, List, Dict, Any
 
-from app.core.security import get_current_doctor
+from app.core.security import get_current_doctor, require_research_simulations_enabled
 from app.ml_engine.voice_agent import clinical_voice_agent
 from app.core.event_bus import event_bus
 
-router = APIRouter(prefix="/api/v1/voice", tags=["Voice Telemetry"], dependencies=[Depends(get_current_doctor)])
+router = APIRouter(
+    prefix="/api/v1/voice",
+    tags=["Voice Telemetry"],
+    dependencies=[Depends(get_current_doctor), Depends(require_research_simulations_enabled)],
+)
 
 class CallSimulationRequest(BaseModel):
     patient_id: str = Field(..., json_schema_extra={"example": "PT-8841"})
@@ -76,6 +80,10 @@ async def simulate_outbound_call(request: CallSimulationRequest, background_task
         closing_reply = call_record["dialogue"][-1]["text"] if call_record.get("dialogue") else ""
         return {
             "success": True,
+            "simulation_mode": True,
+            "clinical_disclaimer": (
+                "Simulated outreach call / keyword triage sandbox only — no live PSTN phone call was placed."
+            ),
             "call_record": call_record,
             "escalation_level": escalation_level,
             "triage_status": analysis["triage_level"],

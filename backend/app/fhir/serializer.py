@@ -1,3 +1,4 @@
+import copy
 import uuid
 from datetime import datetime, timezone
 from typing import Dict, Any, List
@@ -24,6 +25,30 @@ from app.fhir.codes import (
     SNOMED_NEUROPATHY,
     SNOMED_PROBE_TO_BONE
 )
+
+_OBS_CATEGORY_EXAM = [{
+    "coding": [{
+        "system": "http://terminology.hl7.org/CodeSystem/observation-category",
+        "code": "exam",
+        "display": "Exam"
+    }]
+}]
+
+_OBS_CATEGORY_LAB = [{
+    "coding": [{
+        "system": "http://terminology.hl7.org/CodeSystem/observation-category",
+        "code": "laboratory",
+        "display": "Laboratory"
+    }]
+}]
+
+_COND_CATEGORY_DX = [{
+    "coding": [{
+        "system": "http://terminology.hl7.org/CodeSystem/condition-category",
+        "code": "encounter-diagnosis",
+        "display": "Encounter Diagnosis"
+    }]
+}]
 
 
 def _fhir_uuid_uri(resource_key: str) -> str:
@@ -130,6 +155,7 @@ def build_fhir_bundle(patient: Patient, assessment: WoundAssessment) -> Dict[str
                     "display": "Confirmed" if is_verified else "Provisional (AI Screening — Awaiting Physician Verification)"
                 }]
             },
+            "category": _COND_CATEGORY_DX,
             "code": {
                 "coding": [
                     {
@@ -187,12 +213,12 @@ def build_fhir_bundle(patient: Patient, assessment: WoundAssessment) -> Dict[str
         },
         "component": [
             {
-                "code": {"text": "ArUco Optical Scale (px/cm)" if assessment.aruco_detected else "Estimated Scale (px/cm — Uncalibrated)"},
+                "code": {"text": "ArUco Optical Scale ({pixels}/cm)" if assessment.aruco_detected else "Estimated Scale ({pixels}/cm — Uncalibrated)"},
                 "valueQuantity": {
                     "value": round(assessment.aruco_calibration, 1),
-                    "unit": "px/cm",
+                    "unit": "{pixels}/cm",
                     "system": SYSTEM_UCUM,
-                    "code": "px/cm"
+                    "code": "{pixels}/cm"
                 }
             }
         ]
@@ -206,6 +232,7 @@ def build_fhir_bundle(patient: Patient, assessment: WoundAssessment) -> Dict[str
         "resourceType": "Observation",
         "id": sinbad_obs_id,
         "status": obs_status,
+        "category": _OBS_CATEGORY_EXAM,
         "code": {
             "coding": [
                 {
@@ -236,12 +263,13 @@ def build_fhir_bundle(patient: Patient, assessment: WoundAssessment) -> Dict[str
     entries.append({"fullUrl": sinbad_obs_ref, "resource": fhir_sinbad_obs})
 
     # -------------------------------------------------------------
-    # 5. Observation: Granulation Tissue % (LOINC 72372-6)
+    # 5. Observation: Granulation Tissue % (Heal6 Tissue Metric)
     # -------------------------------------------------------------
     fhir_gran_obs = {
         "resourceType": "Observation",
         "id": tissue_gran_id,
         "status": obs_status,
+        "category": _OBS_CATEGORY_EXAM,
         "code": {
             "coding": [{
                 "system": LOINC_GRANULATION_PERCENT["system"],
@@ -267,6 +295,7 @@ def build_fhir_bundle(patient: Patient, assessment: WoundAssessment) -> Dict[str
         "resourceType": "Observation",
         "id": tissue_slough_id,
         "status": obs_status,
+        "category": _OBS_CATEGORY_EXAM,
         "code": {
             "coding": [{
                 "system": LOINC_SLOUGH_PERCENT["system"],
@@ -292,6 +321,7 @@ def build_fhir_bundle(patient: Patient, assessment: WoundAssessment) -> Dict[str
         "resourceType": "Observation",
         "id": tissue_necro_id,
         "status": obs_status,
+        "category": _OBS_CATEGORY_EXAM,
         "code": {
             "coding": [{
                 "system": LOINC_NECROTIC_PERCENT["system"],
@@ -317,6 +347,7 @@ def build_fhir_bundle(patient: Patient, assessment: WoundAssessment) -> Dict[str
         "resourceType": "Observation",
         "id": infection_obs_id,
         "status": obs_status,
+        "category": _OBS_CATEGORY_EXAM,
         "code": {
             "coding": [{
                 "system": LOINC_BACTERIAL_EVIDENCE["system"],
@@ -363,6 +394,7 @@ def build_fhir_bundle(patient: Patient, assessment: WoundAssessment) -> Dict[str
             "resourceType": "Observation",
             "id": hba1c_obs_id,
             "status": obs_status,
+            "category": _OBS_CATEGORY_LAB,
             "code": {
                 "coding": [{
                     "system": LOINC_HBA1C["system"],
@@ -383,7 +415,101 @@ def build_fhir_bundle(patient: Patient, assessment: WoundAssessment) -> Dict[str
         result_refs.append({"reference": hba1c_obs_ref, "display": "Hemoglobin A1c"})
 
     # -------------------------------------------------------------
-    # 10. FHIR DiagnosticReport Resource (LOINC 72230-6)
+    # 10. Resolvable Author / Performer Resource (Practitioner when verified, Organization otherwise)
+    # -------------------------------------------------------------
+    val_obj = assessment.__dict__.get("validation")
+    if is_verified and val_obj and getattr(val_obj, "physician_name", None):
+        author_id = f"prac-{assessment.id[:8]}"
+        author_ref = _fhir_uuid_uri(f"Practitioner/{author_id}")
+        author_display = str(val_obj.physician_name).strip()
+        author_resource = {
+            "resourceType": "Practitioner",
+            "id": author_id,
+            "active": True,
+            "name": [{"use": "official", "text": author_display}],
+        }
+        entries.append({"fullUrl": author_ref, "resource": author_resource})
+        performers = [{"reference": author_ref, "display": author_display}]
+    else:
+        author_id = "org-heal6-screening"
+        author_ref = _fhir_uuid_uri(f"Organization/{author_id}")
+        author_display = "Heal6 Automated Diabetic Foot Screening Service (Pending Physician Sign-Off)"
+        author_resource = {
+            "resourceType": "Organization",
+            "id": author_id,
+            "active": True,
+            "name": author_display,
+        }
+        entries.append({"fullUrl": author_ref, "resource": author_resource})
+        performers = [{"reference": author_ref, "display": author_display}]
+
+    # -------------------------------------------------------------
+    # 11. Physician-Verified Prescriptions (MedicationRequest) & CarePlan
+    # -------------------------------------------------------------
+    directive_refs: List[Dict[str, Any]] = []
+    if is_verified and val_obj:
+        raw_rx = getattr(val_obj, "prescriptions", None) or []
+        if isinstance(raw_rx, list):
+            for idx, item in enumerate(raw_rx, start=1):
+                if isinstance(item, dict):
+                    parts = [
+                        str(item.get("name") or item.get("drug") or item.get("medication") or "").strip(),
+                        str(item.get("dosage") or item.get("dose") or "").strip(),
+                        str(item.get("frequency") or item.get("instructions") or "").strip(),
+                    ]
+                    rx_text = " — ".join(p for p in parts if p)
+                else:
+                    rx_text = str(item or "").strip()
+                if not rx_text:
+                    continue
+                med_id = f"medrx-{assessment.id[:8]}-{idx}"
+                med_ref = _fhir_uuid_uri(f"MedicationRequest/{med_id}")
+                med_req = {
+                    "resourceType": "MedicationRequest",
+                    "id": med_id,
+                    "status": "active",
+                    "intent": "order",
+                    "medicationCodeableConcept": {"text": rx_text},
+                    "subject": {"reference": patient_ref, "display": patient.name},
+                    "authoredOn": (
+                        val_obj.verified_at.isoformat()
+                        if getattr(val_obj, "verified_at", None)
+                        else now_iso
+                    ),
+                    "requester": {"reference": author_ref, "display": author_display},
+                }
+                entries.append({"fullUrl": med_ref, "resource": med_req})
+                directive_refs.append({"reference": med_ref, "display": rx_text[:80]})
+
+        doc_notes = str(getattr(val_obj, "doctor_notes", "") or "").strip()
+        precautions = getattr(val_obj, "precautions", None) or []
+        follow_up = str(getattr(val_obj, "follow_up_date", "") or "").strip()
+        if doc_notes or precautions or follow_up:
+            careplan_id = f"careplan-{assessment.id[:8]}"
+            careplan_ref = _fhir_uuid_uri(f"CarePlan/{careplan_id}")
+            activities = []
+            for p_item in (precautions if isinstance(precautions, list) else []):
+                p_txt = str(p_item or "").strip()
+                if p_txt:
+                    activities.append({"detail": {"status": "scheduled", "description": p_txt}})
+            if follow_up:
+                activities.append({"detail": {"status": "scheduled", "description": f"Follow-up visit: {follow_up}"}})
+            careplan = {
+                "resourceType": "CarePlan",
+                "id": careplan_id,
+                "status": "active",
+                "intent": "plan",
+                "title": "Physician-Verified Diabetic Foot Care Plan",
+                "description": doc_notes or "Diabetic foot management and surveillance plan.",
+                "subject": {"reference": patient_ref, "display": patient.name},
+                "author": {"reference": author_ref, "display": author_display},
+                **({"activity": activities} if activities else {}),
+            }
+            entries.append({"fullUrl": careplan_ref, "resource": careplan})
+            directive_refs.append({"reference": careplan_ref, "display": "Physician CarePlan"})
+
+    # -------------------------------------------------------------
+    # 12. FHIR DiagnosticReport Resource (LOINC 39135-9)
     # -------------------------------------------------------------
     presented_form = []
     if assessment.mask_image:
@@ -402,18 +528,6 @@ def build_fhir_bundle(patient: Patient, assessment: WoundAssessment) -> Dict[str
         headline = assessment.action_plan.get("headline", "")
         if headline:
             conclusion_text += f" {headline}"
-
-    val_obj = assessment.__dict__.get("validation")
-    performers = []
-    if is_verified and val_obj and getattr(val_obj, "physician_name", None):
-        performers.append({
-            "reference": "Practitioner/HEAL6-ATTENDING",
-            "display": val_obj.physician_name
-        })
-    else:
-        performers.append({
-            "display": "Heal6 Automated Screening Support (Pending Physician Sign-Off)"
-        })
 
     fhir_report = {
         "resourceType": "DiagnosticReport",
@@ -445,11 +559,23 @@ def build_fhir_bundle(patient: Patient, assessment: WoundAssessment) -> Dict[str
     entries.insert(0, {"fullUrl": report_ref, "resource": fhir_report})
 
     # -------------------------------------------------------------
-    # 11. Mandatory HL7 FHIR R4 Document Composition at entry[0]
+    # 13. Mandatory HL7 FHIR R4 Document Composition at entry[0]
     # -------------------------------------------------------------
     section_entries = [{"reference": report_ref, "display": "DiagnosticReport"}] + list(result_refs)
     if has_active_ulcer:
         section_entries.append({"reference": condition_ref, "display": "Diabetic Foot Ulcer Condition"})
+
+    sections = [
+        {
+            "title": "Wound Assessment & Clinical Observations",
+            "entry": section_entries
+        }
+    ]
+    if directive_refs:
+        sections.append({
+            "title": "Physician-Verified Prescriptions & Care Plan",
+            "entry": directive_refs
+        })
 
     fhir_composition = {
         "resourceType": "Composition",
@@ -467,20 +593,71 @@ def build_fhir_bundle(patient: Patient, assessment: WoundAssessment) -> Dict[str
         "date": now_iso,
         "author": performers,
         "title": f"Heal6 DFU Assessment — {patient.id}",
-        "section": [
-            {
-                "title": "Wound Assessment & Clinical Observations",
-                "entry": section_entries
-            }
-        ]
+        "section": sections
     }
     entries.insert(0, {"fullUrl": composition_ref, "resource": fhir_composition})
 
-    # Return full HL7 FHIR R4 Document Bundle
+    # Return full HL7 FHIR R4 Document Bundle (including mandatory Bundle.identifier per invariant bdl-9)
     return {
         "resourceType": "Bundle",
         "id": bundle_id,
+        "identifier": {
+            "system": f"{SYSTEM_HEAL6}/bundles",
+            "value": f"heal6-doc-{assessment.id}"
+        },
         "type": "document",
         "timestamp": now_iso,
         "entry": entries
     }
+
+
+def build_standalone_diagnostic_report(patient: Patient, assessment: WoundAssessment) -> Dict[str, Any]:
+    """
+    Produces a standalone HL7 FHIR R4 DiagnosticReport resource with zero dangling urn:uuid
+    references: Patient is referenced relatively (`Patient/{id}`), while Observation and
+    Practitioner/Organization targets are embedded in `contained` and referenced via `#<id>`.
+    """
+    bundle = build_fhir_bundle(patient, assessment)
+    url_to_res: Dict[str, Dict[str, Any]] = {}
+    report_resource: Dict[str, Any] = {}
+
+    for entry in bundle.get("entry", []):
+        res = entry.get("resource", {})
+        full_url = entry.get("fullUrl", "")
+        if full_url:
+            url_to_res[full_url] = res
+        if res.get("resourceType") == "DiagnosticReport":
+            report_resource = copy.deepcopy(res)
+
+    if not report_resource:
+        raise ValueError("DiagnosticReport resource could not be constructed.")
+
+    patient_rel_ref = f"Patient/{patient.id}"
+    report_resource["subject"] = {"reference": patient_rel_ref, "display": patient.name}
+
+    contained: List[Dict[str, Any]] = []
+    contained_ids = set()
+
+    def _contain(ref_obj: Dict[str, Any]) -> Dict[str, Any]:
+        target_url = ref_obj.get("reference", "")
+        target_res = url_to_res.get(target_url)
+        if not target_res:
+            return ref_obj
+        res_copy = copy.deepcopy(target_res)
+        local_id = str(res_copy.get("id") or "item")
+        if "subject" in res_copy and isinstance(res_copy["subject"], dict):
+            res_copy["subject"] = {"reference": patient_rel_ref, "display": patient.name}
+        if local_id not in contained_ids:
+            contained_ids.add(local_id)
+            contained.append(res_copy)
+        out = {"reference": f"#{local_id}"}
+        if ref_obj.get("display"):
+            out["display"] = ref_obj["display"]
+        return out
+
+    report_resource["performer"] = [_contain(p) for p in report_resource.get("performer", [])]
+    report_resource["result"] = [_contain(r) for r in report_resource.get("result", [])]
+    if contained:
+        report_resource["contained"] = contained
+
+    return report_resource

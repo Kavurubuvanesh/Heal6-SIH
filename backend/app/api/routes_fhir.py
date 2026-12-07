@@ -15,7 +15,7 @@ from app.core.security import get_current_doctor
 from app.db.patient_db import record_audit_event
 from app.crud.crud_patient import get_patient_by_id
 from app.crud.crud_assessment import get_assessment_by_id, get_patient_latest_assessment
-from app.fhir.serializer import build_fhir_bundle
+from app.fhir.serializer import build_fhir_bundle, build_standalone_diagnostic_report
 from app.fhir.codes import SYSTEM_HEAL6
 
 router = APIRouter()
@@ -111,24 +111,14 @@ async def get_fhir_diagnostic_report(
     doctor: Dict[str, Any] = Depends(get_current_doctor),
 ):
     """
-    Returns an HL7 FHIR R4 DiagnosticReport resource (LOINC 72230-6: Wound note)
-    for the specified assessment or latest patient assessment.
+    Returns a standalone HL7 FHIR R4 DiagnosticReport resource (LOINC 39135-9: Wound assessment)
+    with contained Observations/author and relative Patient reference (zero dangling urn:uuid pointers).
     """
     patient, assessment = await _resolve_assessment_and_patient(identifier, db)
-    bundle = build_fhir_bundle(patient, assessment)
-
-    # Find the DiagnosticReport inside the bundle
-    for entry in bundle.get("entry", []):
-        resource = entry.get("resource", {})
-        if resource.get("resourceType") == "DiagnosticReport":
-            return JSONResponse(
-                content=resource,
-                media_type="application/fhir+json"
-            )
-
-    raise HTTPException(
-        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        detail="DiagnosticReport resource could not be extracted from the synthesized bundle."
+    report = build_standalone_diagnostic_report(patient, assessment)
+    return JSONResponse(
+        content=report,
+        media_type="application/fhir+json"
     )
 
 
@@ -141,17 +131,12 @@ async def get_fhir_bundle(
 ):
     """
     Returns a complete, authoritative HL7 FHIR R4 Document Bundle containing:
-    - DiagnosticReport (LOINC 72230-6)
-    - Patient Demographics
-    - Condition (SNOMED CT 280137004: Diabetic Foot Ulcer)
-    - Observations:
-      * Wound Surface Area (LOINC 89260-4 with UCUM cm2)
-      * IWGDF SINBAD Scoring Matrix (LOINC 98124-1)
-      * Granulation Tissue % (LOINC 72372-6)
-      * Slough Tissue % (LOINC 72371-8)
-      * Necrotic Tissue % (LOINC 72370-0)
-      * Bacterial Risk % (LOINC 89252-1)
-      * HbA1c (LOINC 4548-4)
+    - Composition (entry[0], mandatory Bundle.identifier per bdl-9)
+    - DiagnosticReport (LOINC 39135-9)
+    - Patient Demographics & Resolvable Practitioner / Organization
+    - Condition (SNOMED CT 371087003: Ulcer of foot due to diabetes mellitus, active ulcer only)
+    - Observations (LOINC 89260-4 Wound Area with UCUM cm2 & {pixels}/cm, SINBAD 0-6, Tissue %, HbA1c 4548-4)
+    - Physician-Verified MedicationRequest & CarePlan entries when signed off
     """
     patient, assessment = await _resolve_assessment_and_patient(identifier, db)
     bundle = build_fhir_bundle(patient, assessment)

@@ -66,39 +66,46 @@ HEAL6_SINBAD_METRIC = {
     "display": "IWGDF SINBAD 6-Factor Clinical Score (0-6)"
 }
 
-# SNOMED CT Diagnostic & Anatomical Concepts
+# Verified SNOMED CT International Diagnostic & Anatomical Concepts
+# (Every SCTID verified against SNOMED CT International; custom Heal6 metrics used where no exact SCTID exists)
 SNOMED_DFU = {
     "system": SYSTEM_SNOMED,
-    "code": "280137004",
-    "display": "Diabetic foot ulcer"
+    "code": "371087003",
+    "display": "Ulcer of foot due to diabetes mellitus"
+}
+
+SNOMED_FOOT = {
+    "system": SYSTEM_SNOMED,
+    "code": "56459004",
+    "display": "Foot structure"
 }
 
 SNOMED_HINDFOOT = {
     "system": SYSTEM_SNOMED,
-    "code": "76505004",
-    "display": "Structure of hindfoot"
+    "code": "76853006",
+    "display": "Heel structure"
 }
 
-SNOMED_FOREFOOT = {
-    "system": SYSTEM_SNOMED,
-    "code": "362846001",
-    "display": "Structure of forefoot"
-}
+# Forefoot anatomical region is encoded via verified parent Foot structure (56459004) + exact location text
+SNOMED_FOREFOOT = SNOMED_FOOT
 
 SNOMED_ISCHEMIA = {
     "system": SYSTEM_SNOMED,
-    "code": "18155000",
-    "display": "Peripheral arterial ischemia"
+    "code": "840580004",
+    "display": "Peripheral arterial disease"
 }
 
 SNOMED_NEUROPATHY = {
     "system": SYSTEM_SNOMED,
-    "code": "84628003",
-    "display": "Diabetic peripheral neuropathy"
+    "code": "230572002",
+    "display": "Neuropathy due to diabetes mellitus"
 }
 
-SNOMED_PROBE_TO_BONE = {
-    "system": SYSTEM_SNOMED,
-    "code": "426177001",
-    "display": "Ulcer probing to bone"
+HEAL6_PROBE_TO_BONE = {
+    "system": SYSTEM_HEAL6_METRICS,
+    "code": "PROBE-TO-BONE-POSITIVE",
+    "display": "Ulcer probing to deep tissue / bone (IWGDF SINBAD Depth=1)"
 }
+
+# Backwards-compatible alias (replaces misassigned SNOMED 426177001 which meant Sinus bradycardia)
+SNOMED_PROBE_TO_BONE = HEAL6_PROBE_TO_BONE

@@ -41,9 +41,12 @@ import {
 } from "./services/offlineStorage"
 
 export default function App() {
+  // Hydrate previously active report synchronously on mount (zero flash & satisfies React hook lint rules)
+  const [initialSavedReport] = useState(() => loadActiveWebReportState())
+
   // --- CORE ROUTING STATE ---
-  const [appState, setAppState] = useState('intake')
-  const [aiReport, setAiReport] = useState(null)
+  const [appState, setAppState] = useState(() => (initialSavedReport?.aiReport ? 'report' : 'intake'))
+  const [aiReport, setAiReport] = useState(() => initialSavedReport?.aiReport || null)
 
   // --- NETWORK & OFFLINE SYNC STATE (automatic fallback; zero developer toggles exposed to patients) ---
   const [isOnline, setIsOnline] = useState(navigator.onLine)
@@ -52,7 +55,7 @@ export default function App() {
   const [analyzingStatus, setAnalyzingStatus] = useState("Running Deep Inference...")
 
   // --- UNIFIED FORM DATA ---
-  const [formData, setFormData] = useState({
+  const [formData, setFormData] = useState(() => ({
     name: "",
     age: "",
     gender: "Male",
@@ -60,14 +63,17 @@ export default function App() {
     isHindfoot: false,
     hasIschemia: false,
     hasNeuropathy: false,
-    isDeep: false
-  })
+    isDeep: false,
+    ...(initialSavedReport?.formData || {})
+  }))
 
   const [imageFile, setImageFile] = useState(null)
-  const [imagePreview, setImagePreview] = useState(null)
+  const [originalImageSrc, setOriginalImageSrc] = useState(null)
+  const [cropData, setCropData] = useState(null)
+  const [imagePreview, setImagePreview] = useState(() => initialSavedReport?.imagePreview || null)
   const [isDragOver, setIsDragOver] = useState(false)
   const [consentAccepted, setConsentAccepted] = useState(false)
-  const [reportMetadata, setReportMetadata] = useState({ id: '', date: '' })
+  const [reportMetadata, setReportMetadata] = useState(() => initialSavedReport?.reportMetadata || { id: '', date: '' })
 
   // --- MODAL & RECOVERY STATES ---
   const [isScannerOpen, setIsScannerOpen] = useState(false)
@@ -103,25 +109,20 @@ export default function App() {
     setTimeout(() => setInlineNotice(null), 5000)
   }
 
-  // Hydrate previously active report on page reload / mobile tab switch so walk-in patients NEVER lose reports
+  // Refresh signed full-resolution image URL when resuming a saved cloud report
   useEffect(() => {
-    const saved = loadActiveWebReportState()
-    if (!saved || !saved.aiReport) return
-    setAiReport(saved.aiReport)
-    if (saved.formData) setFormData((prev) => ({ ...prev, ...saved.formData }))
-    if (saved.reportMetadata) setReportMetadata(saved.reportMetadata)
-    if (saved.imagePreview) setImagePreview(saved.imagePreview)
-    setAppState('report')
-
-    const repNum = saved.aiReport.reportNumber || saved.aiReport.report_number
-    if (repNum && !saved.aiReport.isOfflineEdge) {
-      fetchFreshImageLink(repNum)
-        .then((freshImgUrl) => {
-          if (freshImgUrl) setImagePreview(freshImgUrl)
-        })
-        .catch(() => {})
+    const repNum = initialSavedReport?.aiReport?.reportNumber || initialSavedReport?.aiReport?.report_number
+    if (!repNum || initialSavedReport?.aiReport?.isOfflineEdge) return
+    let active = true
+    fetchFreshImageLink(repNum)
+      .then((freshImgUrl) => {
+        if (active && freshImgUrl) setImagePreview(freshImgUrl)
+      })
+      .catch(() => {})
+    return () => {
+      active = false
     }
-  }, [])
+  }, [initialSavedReport])
 
   // Persist active report whenever report state updates
   useEffect(() => {
@@ -381,8 +382,10 @@ export default function App() {
   const loadSelectedImageFile = (file) => {
     if (!file || !file.type?.startsWith('image/')) return
     setImageFile(file)
+    setCropData(null)
     const reader = new FileReader()
     reader.onload = (ev) => {
+      setOriginalImageSrc(ev.target.result)
       setImagePreview(ev.target.result)
     }
     reader.readAsDataURL(file)
@@ -419,6 +422,8 @@ export default function App() {
 
   const handleRemovePhoto = () => {
     setImageFile(null)
+    setOriginalImageSrc(null)
+    setCropData(null)
     setImagePreview(null)
   }
 
@@ -429,10 +434,52 @@ export default function App() {
     const currentId = reportMetadata.id || `DFU-${Math.floor(1000 + Math.random() * 9000)}`
     const isVerified = Boolean(aiReport?.verifiedByDoctor)
     const fhirStatus = isVerified ? "final" : "preliminary"
-    const patientRef = `Patient/${currentId}`
+    const nowIso = new Date().toISOString()
+    const makeUrn = () => `urn:uuid:${typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `${Date.now().toString(16)}-4000-8000-000000000000`}`
+    const compUrn = makeUrn()
+    const patientUrn = makeUrn()
+    const authorUrn = makeUrn()
+    const areaUrn = makeUrn()
+    const sinbadUrn = makeUrn()
+    const reportUrn = makeUrn()
+    const condUrn = makeUrn()
+
+    const authorDisplay = isVerified
+      ? (aiReport?.reviewingPhysician || "Attending Physician")
+      : "Heal6 Automated Diabetic Foot Screening Service (Pending Physician Sign-Off)"
+
+    const authorEntry = isVerified
+      ? {
+          fullUrl: authorUrn,
+          resource: {
+            resourceType: "Practitioner",
+            id: `prac-${currentId}`,
+            active: true,
+            name: [{ use: "official", text: authorDisplay }]
+          }
+        }
+      : {
+          fullUrl: authorUrn,
+          resource: {
+            resourceType: "Organization",
+            id: "org-heal6-screening",
+            active: true,
+            name: authorDisplay
+          }
+        }
+
+    const sectionRefs = [
+      { reference: reportUrn, display: "DiagnosticReport" },
+      { reference: areaUrn, display: "Wound Area" },
+      { reference: sinbadUrn, display: "SINBAD Total Score" }
+    ]
+    if (currentArea > 0) {
+      sectionRefs.push({ reference: condUrn, display: "Diabetic Foot Ulcer Condition" })
+    }
 
     const entries = [
       {
+        fullUrl: compUrn,
         resource: {
           resourceType: "Composition",
           id: `comp-${currentId}`,
@@ -440,18 +487,21 @@ export default function App() {
           type: {
             coding: [{ system: "http://loinc.org", code: "39135-9", display: "Wound assessment" }]
           },
-          subject: { reference: patientRef },
-          date: new Date().toISOString(),
+          subject: { reference: patientUrn },
+          date: nowIso,
+          author: [{ reference: authorUrn, display: authorDisplay }],
           title: "Heal6 Diabetic Foot Screening Summary",
           section: [
             {
               title: "Wound Measurements & Clinical Summary",
-              text: { status: "generated", div: `<div>${triageLabel}</div>` }
+              text: { status: "generated", div: `<div>${triageLabel}</div>` },
+              entry: sectionRefs
             }
           ]
         }
       },
       {
+        fullUrl: patientUrn,
         resource: {
           resourceType: "Patient",
           id: currentId,
@@ -459,36 +509,50 @@ export default function App() {
           gender: (formData.gender || "unknown").toLowerCase(),
           extension: [{ url: "https://heal6.health/fhir/StructureDefinition/diabetes-type", valueString: formData.diabetesType }]
         }
-      }
+      },
+      authorEntry
     ]
 
     if (currentArea > 0) {
       entries.push({
+        fullUrl: condUrn,
         resource: {
           resourceType: "Condition",
+          id: `cond-${currentId}`,
           clinicalStatus: {
             coding: [{ system: "http://terminology.hl7.org/CodeSystem/condition-clinical", code: "active" }]
           },
           verificationStatus: {
             coding: [{ system: "http://terminology.hl7.org/CodeSystem/condition-ver-status", code: isVerified ? "confirmed" : "provisional" }]
           },
+          category: [{
+            coding: [{ system: "http://terminology.hl7.org/CodeSystem/condition-category", code: "encounter-diagnosis", display: "Encounter Diagnosis" }]
+          }],
           code: {
-            coding: [{ system: "http://snomed.info/sct", code: "280137004", display: "Diabetic foot ulceration" }]
+            coding: [{ system: "http://snomed.info/sct", code: "371087003", display: "Ulcer of foot due to diabetes mellitus" }]
           },
-          subject: { reference: patientRef }
+          subject: { reference: patientUrn }
         }
       })
     }
 
+    const examCategory = [{
+      coding: [{ system: "http://terminology.hl7.org/CodeSystem/observation-category", code: "exam", display: "Exam" }]
+    }]
+
     entries.push(
       {
+        fullUrl: areaUrn,
         resource: {
           resourceType: "Observation",
+          id: `obs-area-${currentId}`,
           status: fhirStatus,
+          category: examCategory,
           code: {
             coding: [{ system: "http://loinc.org", code: "89260-4", display: "Area of wound" }]
           },
-          subject: { reference: patientRef },
+          subject: { reference: patientUrn },
+          effectiveDateTime: nowIso,
           valueQuantity: {
             value: currentArea,
             unit: "cm2",
@@ -501,24 +565,37 @@ export default function App() {
         }
       },
       {
+        fullUrl: sinbadUrn,
         resource: {
           resourceType: "Observation",
+          id: `obs-sinbad-${currentId}`,
           status: fhirStatus,
+          category: examCategory,
           code: {
-            coding: [{ system: "https://heal6.health/fhir/CodeSystem/wound-metrics", code: "sinbad-total-score", display: "SINBAD Total Score" }]
+            coding: [
+              { system: "http://loinc.org", code: "39135-9", display: "Wound assessment (IWGDF SINBAD composite score)" },
+              { system: "https://heal6.health/fhir/CodeSystem/wound-metrics", code: "IWGDF-SINBAD-TOTAL", display: "IWGDF SINBAD 6-Factor Clinical Score (0-6)" }
+            ]
           },
-          subject: { reference: patientRef },
+          subject: { reference: patientUrn },
+          effectiveDateTime: nowIso,
           valueInteger: sinbadScore
         }
       },
       {
+        fullUrl: reportUrn,
         resource: {
           resourceType: "DiagnosticReport",
+          id: `report-${currentId}`,
           status: fhirStatus,
           code: {
             coding: [{ system: "http://loinc.org", code: "39135-9", display: "Wound assessment" }]
           },
-          subject: { reference: patientRef },
+          subject: { reference: patientUrn },
+          effectiveDateTime: nowIso,
+          issued: nowIso,
+          performer: [{ reference: authorUrn, display: authorDisplay }],
+          result: [{ reference: areaUrn }, { reference: sinbadUrn }],
           conclusion: `${triageLabel}${isVerified ? '' : ' (Preliminary AI Screening — Pending Physician Sign-Off; Not a Standalone Medical Diagnosis)'}`
         }
       }
@@ -527,8 +604,12 @@ export default function App() {
     const fhirBundle = {
       resourceType: "Bundle",
       id: `heal6-bundle-${currentId}`,
+      identifier: {
+        system: "https://heal6.health/identifiers/bundles",
+        value: `heal6-doc-${currentId}`
+      },
       type: "document",
-      timestamp: new Date().toISOString(),
+      timestamp: nowIso,
       entry: entries
     }
 
@@ -570,7 +651,7 @@ export default function App() {
         diabetesType: formData.diabetesType,
         patientId: generatedPatientId
       })
-      await saveOfflineAssessment(edgeResult, imageFile)
+      await saveOfflineAssessment(edgeResult, imageFile, cropData)
       const updatedCount = await getPendingSyncCount()
       setPendingSyncCount(updatedCount)
       setAiReport(edgeResult)
@@ -580,9 +661,57 @@ export default function App() {
       })
       setAppState('report')
     } catch (edgeError) {
-      console.error("Edge Inference Error:", edgeError)
-      showNotice('error', `Offline screening failed: ${edgeError.message}`)
-      setAppState('intake')
+      // Never lose the patient's photo when ONNX models aren't cached offline — queue it safely in IndexedDB for automatic cloud sync!
+      console.warn("Edge Inference unavailable offline — queueing photo for cloud sync:", edgeError)
+      try {
+        const queuedChecklistScore =
+          (formData.isHindfoot ? 1 : 0) +
+          (formData.hasIschemia ? 1 : 0) +
+          (formData.hasNeuropathy ? 1 : 0) +
+          (formData.isDeep ? 1 : 0)
+        const queuedRecord = {
+          isOfflineEdge: true,
+          queuedWithoutEdgeAi: true,
+          id: generatedPatientId,
+          patient_id: generatedPatientId,
+          patientName: formData.name,
+          patientAge: Number(formData.age) || 58,
+          patientGender: formData.gender,
+          diabetesType: formData.diabetesType,
+          locationLabel: formData.isHindfoot ? 'Right Plantar Hindfoot / Heel' : 'Forefoot / Plantar',
+          siteScore: formData.isHindfoot ? 1 : 0,
+          ischemiaScore: formData.hasIschemia ? 1 : 0,
+          neuropathyScore: formData.hasNeuropathy ? 1 : 0,
+          depthScore: formData.isDeep ? 1 : 0,
+          calculatedSinbad: queuedChecklistScore,
+          woundAreaCm2: 0.0,
+          areaIsUncalibrated: true,
+          triageLevel: queuedChecklistScore >= 3 ? 'ATTENTION RECOMMENDED (QUEUED)' : 'QUEUED FOR CLOUD AI',
+          triageColor: queuedChecklistScore >= 3 ? '#f59e0b' : '#0d9488',
+          triageBg: '#f0fdfa',
+          healingEstimateWeeks: 'Pending Cloud AI & Physician Review',
+          cropData,
+          clinicalProtocol: {
+            recommendation: 'Photo saved securely offline. Full AI wound planimetry and physician review will run automatically as soon as internet reconnects.',
+            actionDeadline: 'Auto-syncs on reconnect',
+            doctorFeedback: edgeError?.message || 'Offline photo queued safely on your device for cloud screening.',
+            medications: []
+          }
+        }
+        await saveOfflineAssessment(queuedRecord, imageFile, cropData)
+        const updatedCount = await getPendingSyncCount()
+        setPendingSyncCount(updatedCount)
+        setAiReport(queuedRecord)
+        setReportMetadata({
+          id: generatedPatientId,
+          date: new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' })
+        })
+        showNotice('info', 'Offline photo saved safely on this device. It will upload automatically once internet returns.')
+        setAppState('report')
+      } catch (queueErr) {
+        showNotice('error', `Could not queue offline screening: ${queueErr?.message || edgeError?.message}`)
+        setAppState('intake')
+      }
     }
   }
 
@@ -634,7 +763,8 @@ export default function App() {
         isHindfoot: formData.isHindfoot,
         hasIschemia: formData.hasIschemia,
         hasNeuropathy: formData.hasNeuropathy,
-        isDeep: formData.isDeep
+        isDeep: formData.isDeep,
+        cropData
       }
 
       const response = await submitPatientDiagnostic(imageFile, clinicalDataPayload)
@@ -1245,13 +1375,15 @@ export default function App() {
         {/* Live WebRTC Camera & Auto-Centering Wound Cropper Modal */}
         {isScannerOpen && (
           <ScannerCropperModal
-            key={imagePreview ? 'crop-mode' : 'camera-mode'}
+            key={originalImageSrc || imagePreview ? 'crop-mode' : 'camera-mode'}
             isOpen={isScannerOpen}
             onClose={() => setIsScannerOpen(false)}
-            initialImageSrc={imagePreview}
-            onConfirmCrop={({ file, dataUrl }) => {
+            initialImageSrc={originalImageSrc || imagePreview}
+            initialFile={imageFile}
+            onConfirmCrop={({ file, dataUrl, previewDataUrl, cropData: nextCropData }) => {
               setImageFile(file)
-              setImagePreview(dataUrl)
+              setCropData(nextCropData || null)
+              setImagePreview(previewDataUrl || dataUrl)
             }}
           />
         )}
@@ -1673,6 +1805,8 @@ export default function App() {
                   setConfirmedAppointment(null)
                   setAppState('intake')
                   setImageFile(null)
+                  setOriginalImageSrc(null)
+                  setCropData(null)
                   setImagePreview(null)
                 }}
                 className="px-4 py-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold cursor-pointer"

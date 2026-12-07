@@ -403,3 +403,19 @@ async def authorize_doctor_or_patient_access(
         detail="Could not validate credentials.",
         headers={"WWW-Authenticate": "Bearer"},
     )
+
+
+def require_research_simulations_enabled() -> None:
+    """
+    Gates non-clinical research/prototype simulation routers (Federated Learning sandbox,
+    RGB optical thermal proxy, simulated outbound voice calls) so they are disabled by default
+    in production unless explicitly opted in via ENABLE_RESEARCH_SIMULATION_ENDPOINTS=true.
+    """
+    if not settings.ENABLE_RESEARCH_SIMULATION_ENDPOINTS:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "This research simulation module is disabled in production. "
+                "Set ENABLE_RESEARCH_SIMULATION_ENDPOINTS=true to enable non-clinical sandbox endpoints."
+            ),
+        )

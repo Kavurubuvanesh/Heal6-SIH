@@ -76,7 +76,7 @@ def test_depth_metrology_deep_subcutaneous_ulcer():
 
 
 def test_depth_metrology_photometric_deep_shadow_without_flag():
-    """Verify deep shadowed + necrotic craters can exceed 4.0mm even before clinician deep override."""
+    """Verify deep shadowed + necrotic craters emit a visual depth alert >=4.0mm WITHOUT auto-awarding SINBAD Probe-to-Bone +1."""
     arr = np.full((300, 300, 3), 210, dtype=np.uint8)
     arr[100:200, 100:200] = 35  # Deep dark crater interior surrounded by bright skin
     img = Image.fromarray(arr, mode="RGB")
@@ -92,8 +92,9 @@ def test_depth_metrology_photometric_deep_shadow_without_flag():
     )
 
     assert result["max_depth_mm"] >= 4.0
-    assert result["depth_classification"].startswith("Probe-to-Bone / Deep Fascia")
-    assert result["sinbad_depth_points"] == 1
+    assert result["depth_visual_alert"] is True
+    assert "Confirm Probe-to-Bone" in result["depth_classification"]
+    assert result["sinbad_depth_points"] == 0
     assert result["depth_is_heuristic"] is True
 
 

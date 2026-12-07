@@ -27,6 +27,56 @@ async function loadOrtRuntime() {
   return ort
 }
 
+const EDGE_MODEL_URLS = [
+  '/models/wound_detect_convnext.onnx',
+  '/models/wound_segment_edge_unet.onnx'
+]
+
+export async function checkEdgeModelsAvailable() {
+  if (typeof window === 'undefined') return { available: false, reason: 'No browser environment' }
+  if (typeof navigator !== 'undefined' && navigator.deviceMemory && navigator.deviceMemory <= 2) {
+    return {
+      available: false,
+      reason: 'Low-memory device detected (<=2 GB RAM); photo will be queued safely for cloud AI instead of loading large WASM models.'
+    }
+  }
+  try {
+    // Check Service Worker cache first when offline
+    if (typeof caches !== 'undefined') {
+      let allCached = true
+      for (const url of EDGE_MODEL_URLS) {
+        const match = await caches.match(url)
+        const ctype = (match?.headers?.get('content-type') || '').toLowerCase()
+        if (!match || !match.ok || ctype.includes('text/html')) {
+          allCached = false
+          break
+        }
+      }
+      if (allCached) return { available: true, source: 'cache' }
+    }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return {
+        available: false,
+        reason: 'On-device AI models are not cached offline yet. Your photo will be queued safely and analyzed automatically when signal returns.'
+      }
+    }
+    const res = await fetch(EDGE_MODEL_URLS[0], { method: 'HEAD' })
+    const ctype = (res.headers.get('content-type') || '').toLowerCase()
+    if (!res.ok || ctype.includes('text/html')) {
+      return {
+        available: false,
+        reason: 'Offline ONNX weights are not hosted on this deployment. Your photo will be queued safely for cloud clinic AI sync.'
+      }
+    }
+    return { available: true, source: 'network' }
+  } catch {
+    return {
+      available: false,
+      reason: 'Offline ONNX models are currently unreachable. Your photo will be queued safely for cloud sync.'
+    }
+  }
+}
+
 export async function initializeEdgeModels(onProgress = null) {
   if (convnextSession && unetSession && ortModule) {
     return { ort: ortModule, convnextSession, unetSession }
@@ -37,6 +87,10 @@ export async function initializeEdgeModels(onProgress = null) {
   }
 
   loadingPromise = (async () => {
+    const precheck = await checkEdgeModelsAvailable()
+    if (!precheck.available) {
+      throw new Error(precheck.reason || 'On-device AI models unavailable.')
+    }
     const ort = await loadOrtRuntime()
     const options = {
       executionProviders: ['wasm'],
@@ -44,10 +98,10 @@ export async function initializeEdgeModels(onProgress = null) {
     }
     try {
       if (onProgress) onProgress({ status: 'loading_classifier', progress: 20 })
-      convnextSession = await ort.InferenceSession.create('/models/wound_detect_convnext.onnx', options)
+      convnextSession = await ort.InferenceSession.create(EDGE_MODEL_URLS[0], options)
 
       if (onProgress) onProgress({ status: 'loading_segmenter', progress: 60 })
-      unetSession = await ort.InferenceSession.create('/models/wound_segment_edge_unet.onnx', options)
+      unetSession = await ort.InferenceSession.create(EDGE_MODEL_URLS[1], options)
 
       if (onProgress) onProgress({ status: 'ready', progress: 100 })
       return { ort, convnextSession, unetSession }
@@ -240,17 +294,23 @@ export async function runEdgeInference({
       ? Math.min(150.0, Math.max(0.01, Math.round(rawEdgeArea * 100) / 100))
       : 0.0
 
-    const infectionRiskPercent = Math.round(probUlcer * 1000) / 10
-
     const tissueBreakdown = isAuthenticWound
       ? segTissue
       : { intact_epithelium: 100.0, granulation: 0.0, slough: 0.0, necrotic: 0.0 }
 
-    // 4. Deterministic IWGDF SINBAD Scoring (0 to 6) — unified >=60% bacterial & >=4 critical
+    // Separate binary ulcer presence probability from visual biofilm/devitalized tissue signal (matching backend)
+    const ulcerProbabilityPercent = Math.round(probUlcer * 1000) / 10
+    const necroticPct = Number(tissueBreakdown.necrotic || 0)
+    const sloughPct = Number(tissueBreakdown.slough || 0)
+    const infectionRiskPercent = isAuthenticWound
+      ? Math.min(92.0, Math.round((necroticPct * 0.85 + sloughPct * 0.55) * 10) / 10)
+      : 0.0
+
+    // 4. Deterministic IWGDF SINBAD Scoring (0 to 6)
     const site = isAuthenticWound && isHindfoot ? 1 : 0
     const ischemia = hasIschemia ? 1 : 0
     const neuropathy = hasNeuropathy ? 1 : 0
-    const bacterial = isAuthenticWound && infectionRiskPercent >= 60.0 ? 1 : 0
+    const bacterial = isAuthenticWound && (necroticPct >= 30.0 || infectionRiskPercent >= 60.0) ? 1 : 0
     const area = isAuthenticWound && woundAreaCm2 >= 1.0 ? 1 : 0
     const depth = isAuthenticWound && isDeep ? 1 : 0
     const calculatedSinbad = site + ischemia + neuropathy + bacterial + area + depth
@@ -293,6 +353,7 @@ export async function runEdgeInference({
       arucoCalibration: calibrationFactor,
       arucoDetected: false,
       areaIsUncalibrated: true,
+      ulcerProbabilityPercent,
       infectionRiskPercent,
       convnextConfidence,
       tissueBreakdown,

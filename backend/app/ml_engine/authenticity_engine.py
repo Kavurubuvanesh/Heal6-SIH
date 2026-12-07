@@ -67,11 +67,19 @@ def _fragmentation_gate(mask_array=None) -> Tuple[bool, str]:
                 f"Wound mask fragmented into {n_blobs} disconnected clusters (>{MAX_FRAGMENTATION}) -- "
                 "typical of rough/dry skin texture."
             )
-        largest_frac = float(np.max(significant_areas)) / max(1.0, float(np.sum(significant_areas)))
+        sorted_areas = np.sort(significant_areas)[::-1]
+        total_sig_area = max(1.0, float(np.sum(sorted_areas)))
+        largest_frac = float(sorted_areas[0]) / total_sig_area
         if largest_frac < MIN_COHERENT_BLOB_FRAC:
-            return False, (
-                f"Largest blob only {largest_frac:.1%} of mask area -- scattered texture, not a coherent wound."
-            )
+            # Allow multi-ulcer diabetic feet (2-4 distinct substantial ulcers covering >=75% of mask area)
+            coherent_lesions = sorted_areas[sorted_areas >= 180]
+            top3_frac = float(np.sum(sorted_areas[:3])) / total_sig_area
+            is_valid_multi_ulcer = (2 <= len(coherent_lesions) <= 4) and (top3_frac >= 0.75)
+            if not is_valid_multi_ulcer:
+                return False, (
+                    f"Largest blob only {largest_frac:.1%} of mask area across {n_blobs} fragments -- "
+                    "scattered texture, not a coherent single or multi-lesion ulcer."
+                )
     except Exception as e:
         logger.debug(f"Fragmentation gate skipped: {e}")
     return True, "ok"

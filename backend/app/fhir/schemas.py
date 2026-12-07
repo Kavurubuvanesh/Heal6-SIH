@@ -49,6 +49,7 @@ class FHIRCondition(BaseModel):
     id: str
     clinicalStatus: FHIRCodeableConcept
     verificationStatus: FHIRCodeableConcept
+    category: Optional[List[FHIRCodeableConcept]] = None
     code: FHIRCodeableConcept
     bodySite: Optional[List[FHIRCodeableConcept]] = None
     subject: FHIRReference
@@ -84,6 +85,7 @@ class FHIRBundleEntry(BaseModel):
 class FHIRBundle(BaseModel):
     resourceType: str = "Bundle"
     id: str
+    identifier: Optional[Dict[str, Any]] = None
     type: str = "document"
     timestamp: str
     entry: List[FHIRBundleEntry]
