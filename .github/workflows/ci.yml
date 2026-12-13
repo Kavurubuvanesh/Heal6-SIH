@@ -147,6 +147,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Validate docker-compose.yml schema
         env:
-          JWT_SECRET_KEY: ci-dummy-secret-key-at-least-24-characters-long
+          JWT_SECRET_KEY: ci-dummy-secret-key-at-least-32-characters-long
           POSTGRES_PASSWORD: ci-dummy-pg-password
+          HEAL6_DOCTOR_INVITE_CODE: ci-dummy-invite-code
         run: docker compose config -q

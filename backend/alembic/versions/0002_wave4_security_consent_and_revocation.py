@@ -1,6 +1,6 @@
 """Wave 4 security & compliance schema: JWT revocation denylist, password-reset invalidation, walk-in consent
 
-Revision ID: 0002_wave4_security_consent_and_revocation
+Revision ID: 0002_wave4_sec_consent
 Revises: 0001_unified_clinical_schema
 Create Date: 2026-12-07
 """
@@ -8,7 +8,7 @@ from typing import Sequence, Union
 from alembic import op
 import sqlalchemy as sa
 
-revision: str = "0002_wave4_security_consent_and_revocation"
+revision: str = "0002_wave4_sec_consent"
 down_revision: Union[str, None] = "0001_unified_clinical_schema"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
