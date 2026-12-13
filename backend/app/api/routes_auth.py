@@ -728,7 +728,7 @@ async def confirm_password_reset(body: PasswordResetConfirmBody, request: Reques
         raise HTTPException(status_code=400, detail="Clinician password must be at least 8 characters long.")
 
     new_hash = await run_in_threadpool(hash_password, body.new_password)
-    invalidated_iso = now_dt.isoformat()
+    invalidated_iso = datetime.now(timezone.utc).isoformat()
     await run_in_threadpool(
         execute,
         "UPDATE users SET password_hash = ?, tokens_invalidated_before = ? WHERE id = ?",

@@ -110,8 +110,8 @@ def test_patient_logout_and_password_reset_invalidate_old_tokens():
         tok2 = r_login.json()["accessToken"]
         assert client.get("/api/v1/profile/me", headers={"Authorization": f"Bearer {tok2}"}).status_code == 200
 
-        # Sleep >1s so reset timestamp is strictly after tok2's integer JWT `iat`
-        time.sleep(1.1)
+        # Brief sub-second pause to verify iat_ms precision within the same wall-clock second
+        time.sleep(0.05)
         r_req = client.post("/api/v1/auth/password-reset-request", json={"email": email})
         assert r_req.status_code == 200
         dev_code = r_req.json().get("devResetCode")

@@ -52,6 +52,7 @@ def create_access_token(data: Dict[str, Any], expires_delta: Optional[timedelta]
         "jti": to_encode.get("jti") or uuid.uuid4().hex,
         "exp": expire,
         "iat": now_utc,
+        "iat_ms": int(now_utc.timestamp() * 1000),
         "iss": "Heal6 Clinical Telemetry Security Engine"
     })
     return jwt.encode(to_encode, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
@@ -125,12 +126,17 @@ def is_issued_before_cutoff(payload: Dict[str, Any], invalidated_before_iso: Opt
     cutoff_ts = _parse_iso_ts(invalidated_before_iso)
     if cutoff_ts is None:
         return False
+    if payload.get("iat_ms") is not None:
+        try:
+            return int(payload["iat_ms"]) < int(cutoff_ts * 1000)
+        except Exception:
+            return True
     iat_raw = payload.get("iat")
     if iat_raw is None:
         return True
     try:
-        # Tokens minted strictly before the password-reset / invalidation moment are rejected
-        return float(iat_raw) < cutoff_ts
+        # Fallback for legacy tokens without iat_ms (second-granularity JWT iat)
+        return int(float(iat_raw)) < int(cutoff_ts)
     except Exception:
         return True
 
