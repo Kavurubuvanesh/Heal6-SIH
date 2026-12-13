@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useState, useEffect } from 'react'
 import {
   X,
   Printer,
@@ -69,6 +69,15 @@ export default function ReportModal({
   const [viewPov, setViewPov] = useState('doctor') // 'doctor' | 'patient'
   const [downloadingPdf, setDownloadingPdf] = useState(false)
   const [pdfError, setPdfError] = useState('')
+
+  useEffect(() => {
+    if (!isOpen) return
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') onClose?.()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [isOpen, onClose])
 
   if (!isOpen || !patient) return null
 
@@ -170,8 +179,17 @@ export default function ReportModal({
   })
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-900/65 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto animate-fadeIn print:static print:inset-auto print:bg-white print:p-0 print:block print:overflow-visible">
-      <div className="bg-white dark:bg-[#0e1511] rounded-3xl max-w-3xl w-full border border-[#12464e]/15 dark:border-[#223229] shadow-2xl overflow-hidden flex flex-col my-6 max-h-[92vh] print:max-h-none print:my-0 print:rounded-none print:border-0 print:shadow-none print:overflow-visible print:max-w-none">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Clinical Assessment Report"
+      onClick={onClose}
+      className="fixed inset-0 z-50 bg-slate-900/65 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto animate-fadeIn print:static print:inset-auto print:bg-white print:p-0 print:block print:overflow-visible"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="bg-white dark:bg-[#0e1511] rounded-3xl max-w-3xl w-full border border-[#12464e]/15 dark:border-[#223229] shadow-2xl overflow-hidden flex flex-col my-6 max-h-[92vh] print:max-h-none print:my-0 print:rounded-none print:border-0 print:shadow-none print:overflow-visible print:max-w-none"
+      >
         {/* Modal Toolbar with Doctor / Patient POV Switcher */}
         <div className="bg-[#12464e] dark:bg-[#0b130f] text-white px-5 sm:px-6 py-3.5 flex flex-wrap items-center justify-between gap-3 border-b border-white/10 shrink-0 print:hidden">
           <div className="flex items-center gap-2.5">

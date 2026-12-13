@@ -172,6 +172,15 @@ ${citationsMd}`
     URL.revokeObjectURL(url)
   }
 
+  useEffect(() => {
+    if (!isOpen) return
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') onClose?.()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [isOpen, onClose])
+
   if (!isOpen) return null
 
   const p = activePatient || {}
@@ -201,10 +210,19 @@ ${citationsMd}`
     : '--'
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 bg-black/75 backdrop-blur-md animate-fadeIn">
-      <div className="relative w-full max-w-5xl max-h-[92vh] flex flex-col bg-[#0b1120] border border-cyan-500/30 rounded-2xl shadow-[0_0_50px_rgba(6,182,212,0.15)] overflow-hidden text-slate-100">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Clinical SOAP and Discharge Note"
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 bg-slate-950/75 backdrop-blur-md animate-fadeIn"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="relative w-full max-w-5xl max-h-[92vh] flex flex-col bg-[#0b1120] border border-[#12464e]/60 dark:border-cyan-500/30 rounded-2xl shadow-[0_0_50px_rgba(6,182,212,0.15)] overflow-hidden text-slate-100"
+      >
         {/* Header Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-b border-slate-800/80 bg-slate-900/70">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-b border-white/10 dark:border-slate-800/80 bg-gradient-to-r from-[#0f3d44] via-[#12464e] to-[#17555f] dark:from-slate-900/90 dark:to-slate-900/70">
           <div className="flex items-center gap-3">
             <div className="p-2.5 rounded-xl bg-gradient-to-tr from-[#12464e] to-cyan-600 shadow-md shadow-cyan-500/20 text-white">
               <FileText className="w-5 h-5" />

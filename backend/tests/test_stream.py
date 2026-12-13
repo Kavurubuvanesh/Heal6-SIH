@@ -16,11 +16,12 @@ if backend_dir not in sys.path:
     sys.path.insert(0, backend_dir)
 
 from app.main import app
+from app.core.config import settings
 from app.core.security import create_access_token
 
 
 def test_websocket_pipeline():
-    """In-process authenticated WebSocket handshake + PING/PONG heartbeat verification."""
+    """In-process authenticated WebSocket handshake via single-use stream ticket + PING/PONG heartbeat."""
     client = TestClient(app)
     token = create_access_token(
         data={
@@ -30,7 +31,14 @@ def test_websocket_pipeline():
             "department": "Endocrinology & DFU Specialist",
         }
     )
-    with client.websocket_connect(f"/api/v1/stream/ws/triage?token={token}") as ws:
+    ticket_resp = client.post(
+        "/api/v1/stream/ticket",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert ticket_resp.status_code == 200
+    ticket = ticket_resp.json()["ticket"]
+
+    with client.websocket_connect(f"/api/v1/stream/ws/triage?ticket={ticket}") as ws:
         handshake = ws.receive_json()
         assert handshake.get("type") == "CONNECTION_ESTABLISHED"
         assert handshake.get("status") == "STREAMING_ACTIVE"
@@ -41,6 +49,15 @@ def test_websocket_pipeline():
         assert pong.get("type") == "PONG"
         assert pong.get("clientTimestamp") == ts
         assert isinstance(pong.get("serverTimestamp"), (int, float))
+
+    # Verify query-string raw JWT is rejected when ALLOW_QUERY_JWT_STREAM is False (production policy)
+    prev = settings.ALLOW_QUERY_JWT_STREAM
+    try:
+        settings.ALLOW_QUERY_JWT_STREAM = False
+        r_sse = client.get(f"/api/v1/stream/events/triage?token={token}")
+        assert r_sse.status_code == 401
+    finally:
+        settings.ALLOW_QUERY_JWT_STREAM = prev
 
 
 if __name__ == "__main__":

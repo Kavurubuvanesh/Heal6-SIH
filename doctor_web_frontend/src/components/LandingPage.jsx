@@ -40,7 +40,7 @@ const NAV_ITEMS = [
   { id: 'evidence', label: 'Clinical Evidence' }
 ]
 
-export default function LandingPage({ onEnterWorkstation }) {
+export default function LandingPage({ onEnterWorkstation, onOpenLegal }) {
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false)
   const [activeNav, setActiveNav] = useState('hero')
   const [hoveredNav, setHoveredNav] = useState(null)
@@ -1287,8 +1287,35 @@ export default function LandingPage({ onEnterWorkstation }) {
             <span className="font-bold text-slate-800 dark:text-slate-200">Heal6 Medical Systems</span>
           </div>
 
-          <div className="flex items-center gap-2 text-slate-600 dark:text-slate-400">
-            <span>Contact & Inquiries:</span>
+          <div className="flex flex-wrap items-center justify-center gap-4 text-slate-600 dark:text-slate-400">
+            <a
+              href="/privacy"
+              onClick={(e) => { if (onOpenLegal) { e.preventDefault(); onOpenLegal('/privacy') } }}
+              className="hover:text-[#0d9488] dark:hover:text-teal-400 font-semibold transition-colors"
+            >
+              Privacy Policy
+            </a>
+            <a
+              href="/terms"
+              onClick={(e) => { if (onOpenLegal) { e.preventDefault(); onOpenLegal('/terms') } }}
+              className="hover:text-[#0d9488] dark:hover:text-teal-400 font-semibold transition-colors"
+            >
+              Terms of Use
+            </a>
+            <a
+              href="/disclaimer"
+              onClick={(e) => { if (onOpenLegal) { e.preventDefault(); onOpenLegal('/disclaimer') } }}
+              className="hover:text-[#0d9488] dark:hover:text-teal-400 font-semibold transition-colors"
+            >
+              Medical Disclaimer
+            </a>
+            <a
+              href="/account-deletion"
+              onClick={(e) => { if (onOpenLegal) { e.preventDefault(); onOpenLegal('/account-deletion') } }}
+              className="hover:text-[#0d9488] dark:hover:text-teal-400 font-semibold transition-colors"
+            >
+              Data Deletion
+            </a>
             <a
               href="mailto:heal6.health@gmail.com"
               className="text-[#0d9488] dark:text-teal-400 font-bold hover:underline transition-all flex items-center gap-1"

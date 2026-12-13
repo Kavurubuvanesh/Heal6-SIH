@@ -270,7 +270,7 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
                 color={isLocal ? '#B45309' : '#15803D'}
               />
               <Text style={[styles.syncBadgeText, isLocal ? styles.syncBadgeTextLocal : styles.syncBadgeTextSynced]}>
-                {isLocal ? (t.offlineBaseline || 'Offline Local Baseline') : (t.liveAiEngine || '⚡ Live AI Engine (ConvNeXt + UNet++)')}
+                {isLocal ? (t.offlineBaseline || 'Offline Local Baseline') : (t.liveAiEngine || 'Cloud Screening Verified')}
               </Text>
             </View>
           </View>
@@ -404,7 +404,7 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
                 <Image
                   source={{ uri: activeMainUri }}
                   style={styles.image}
-                  resizeMode={viewMode === 'roi' ? 'contain' : 'cover'}
+                  resizeMode="contain"
                   onError={() => setImgLoadFailed(true)}
                 />
               ) : (
@@ -420,7 +420,7 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
                 <Image
                   source={{ uri: activeMaskUri }}
                   style={[StyleSheet.absoluteFill, { opacity: 0.72 }]}
-                  resizeMode={viewMode === 'roi' ? 'contain' : 'cover'}
+                  resizeMode="contain"
                 />
               )}
 
@@ -428,7 +428,7 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
                 <View style={styles.maskLegendPill}>
                   <View style={styles.coralDot} />
                   <Text style={styles.maskLegendText}>
-                    {viewMode === 'roi' ? 'UNet++ Focused Wound ROI' : 'UNet++ Deep Segmentation Bed'}
+                    {viewMode === 'roi' ? 'Focused Wound Region' : 'AI Wound Boundary Overlay'}
                   </Text>
                 </View>
               ) : null}
@@ -619,11 +619,11 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
         </View>
       )}
 
-      {/* Healing Tracker & Multi-Tissue Breakdown (Matching Patient Portal) */}
+      {/* Healing Timeline & Area Summary (tissue breakdown is shown cleanly in the dedicated card above) */}
       <View style={styles.card}>
         <View style={styles.actionHeader}>
           <Ionicons name="analytics-outline" size={20} color={Colors.primaryTeal} />
-          <Text style={[styles.sectionTitle, { marginBottom: 0, marginLeft: 8 }]}>Healing Tracker & Tissue Analysis</Text>
+          <Text style={[styles.sectionTitle, { marginBottom: 0, marginLeft: 8 }]}>Healing Timeline & Area Summary</Text>
         </View>
 
         <View style={styles.healingRow}>
@@ -642,34 +642,6 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
             <Text style={styles.healingStatLabel}>
               {d?.arucoDetected ? 'Calibrated Area' : 'Uncalibrated Area Est.'}
             </Text>
-          </View>
-        </View>
-
-        {/* Multi-Tissue Bar (only render active proportions; intact skin shows 100% healthy bar) */}
-        <Text style={[styles.subText, { marginTop: 10, marginBottom: 6 }]}>Sub-Tissue Segmentation Breakdown:</Text>
-        {isZeroWound ? (
-          <View style={styles.tissueBarContainer}>
-            <View style={[styles.tissueBarSegment, { flex: 1, backgroundColor: '#10B981' }]} />
-          </View>
-        ) : (
-          <View style={styles.tissueBarContainer}>
-            {gran > 0 && <View style={[styles.tissueBarSegment, { flex: gran, backgroundColor: '#F472B6' }]} />}
-            {slough > 0 && <View style={[styles.tissueBarSegment, { flex: slough, backgroundColor: '#FACC15' }]} />}
-            {necrotic > 0 && <View style={[styles.tissueBarSegment, { flex: necrotic, backgroundColor: '#374151' }]} />}
-          </View>
-        )}
-        <View style={styles.tissueLegendRow}>
-          <View style={styles.tissueLegendItem}>
-            <View style={[styles.legendDot, { backgroundColor: '#F472B6' }]} />
-            <Text style={styles.legendText}>Granulation: {gran}%</Text>
-          </View>
-          <View style={styles.tissueLegendItem}>
-            <View style={[styles.legendDot, { backgroundColor: '#FACC15' }]} />
-            <Text style={styles.legendText}>Slough: {slough}%</Text>
-          </View>
-          <View style={styles.tissueLegendItem}>
-            <View style={[styles.legendDot, { backgroundColor: '#374151' }]} />
-            <Text style={styles.legendText}>Necrotic: {necrotic}%</Text>
           </View>
         </View>
       </View>

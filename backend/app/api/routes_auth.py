@@ -7,7 +7,7 @@ Heal6 Authentication, Access Management, Consent & Audit Routes
 """
 
 import hmac
-from fastapi import APIRouter, HTTPException, Depends, Request, status
+from fastapi import APIRouter, HTTPException, Depends, Header, Request, status
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 from typing import Optional, Dict, Any
@@ -17,6 +17,9 @@ from app.core.security import (
     hash_password,
     verify_password,
     create_access_token,
+    decode_access_token,
+    extract_bearer_token,
+    revoke_token_sync,
     get_current_doctor,
     VERIFIED_STAFF_REGISTRY,
 )
@@ -725,13 +728,15 @@ async def confirm_password_reset(body: PasswordResetConfirmBody, request: Reques
         raise HTTPException(status_code=400, detail="Clinician password must be at least 8 characters long.")
 
     new_hash = await run_in_threadpool(hash_password, body.new_password)
+    invalidated_iso = now_dt.isoformat()
     await run_in_threadpool(
         execute,
-        "UPDATE users SET password_hash = ? WHERE id = ?",
-        (new_hash, rec["user_id"]),
+        "UPDATE users SET password_hash = ?, tokens_invalidated_before = ? WHERE id = ?",
+        (new_hash, invalidated_iso, rec["user_id"]),
     )
     if is_doctor_acct and email_clean in VERIFIED_STAFF_REGISTRY:
         VERIFIED_STAFF_REGISTRY[email_clean]["password_hash"] = new_hash
+        VERIFIED_STAFF_REGISTRY[email_clean]["tokens_invalidated_before"] = invalidated_iso
     await run_in_threadpool(
         execute,
         "UPDATE password_reset_codes SET used = 1 WHERE user_id = ? AND used = 0",
@@ -743,12 +748,40 @@ async def confirm_password_reset(body: PasswordResetConfirmBody, request: Reques
         email_clean if is_doctor_acct else str(rec["user_id"]),
         user_row["name"] if user_row else "",
         "PASSWORD_RESET_COMPLETED", "account", str(rec["user_id"]),
-        {}, _req_ip(request),
+        {"sessionsInvalidatedBefore": invalidated_iso}, _req_ip(request),
     )
     return {
         "success": True,
-        "message": "Your password has been updated. Please sign in with your new password.",
+        "message": "Your password has been updated and prior sessions have been signed out. Please sign in with your new password.",
     }
+
+
+@router.post('/logout', summary="Sign Out & Cryptographically Revoke Current Session Token")
+async def logout_session(
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+):
+    """
+    Revokes the caller's current Bearer JWT (doctor, mobile patient, or walk-in web_patient)
+    via the shared `revoked_tokens` denylist so it is immediately rejected across all workers.
+    """
+    token = extract_bearer_token(authorization)
+    if not token:
+        return {"success": True, "revoked": False}
+    payload = decode_access_token(token)
+    if not payload:
+        return {"success": True, "revoked": False}
+    actor_role = str(payload.get("role") or ("doctor" if "@" in str(payload.get("sub") or "") else "patient"))
+    actor_id = str(payload.get("sub") or "")
+    revoked = await run_in_threadpool(revoke_token_sync, token, actor_role, actor_id)
+    if revoked:
+        await run_in_threadpool(
+            record_audit_event,
+            actor_role, actor_id, str(payload.get("name") or ""),
+            "SESSION_LOGGED_OUT", "session", str(payload.get("jti") or ""),
+            {}, _req_ip(request),
+        )
+    return {"success": True, "revoked": revoked}
 
 
 @router.post('/consent', summary="Record Patient Privacy & Screening Consent")
@@ -778,12 +811,16 @@ async def accept_patient_consent(
 @router.delete('/account', summary="Permanently Delete Authenticated Patient Account & Personal Data")
 async def delete_patient_account(
     request: Request,
+    authorization: Optional[str] = Header(default=None),
     user_id: int = Depends(get_current_patient_id),
 ):
     from sqlalchemy import select
     from app.core.database import AsyncSessionLocal
     from app.db.models.patient import Patient
 
+    token = extract_bearer_token(authorization)
+    if token:
+        await run_in_threadpool(revoke_token_sync, token, "patient", str(user_id))
     summary = await run_in_threadpool(delete_patient_account_data, user_id)
 
     # Also cascade-delete SQLAlchemy clinical chart rows (patients -> wound_assessments -> physician_validations -> reverification_requests)

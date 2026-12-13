@@ -16,6 +16,13 @@ export default class ClinicalErrorBoundary extends React.Component {
 
   componentDidCatch(error, info) {
     console.error('[Heal6 Workstation ErrorBoundary]', error, info)
+    try {
+      if (typeof window !== 'undefined' && typeof window.__HEAL6_REPORT_ERROR__ === 'function') {
+        window.__HEAL6_REPORT_ERROR__(error, { componentStack: info?.componentStack, surface: 'doctor_portal' })
+      }
+    } catch {
+      // Never throw inside error boundary
+    }
   }
 
   handleReset = () => {

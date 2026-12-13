@@ -71,7 +71,8 @@ from app.api.routes_appointments import router as appointments_router
 from app.api.routes_voice import router as voice_router
 from app.api.routes_thermal import router as thermal_router
 from app.api.routes_telemetry import router as telemetry_router
-from app.core.telemetry import clinical_telemetry
+from app.core.telemetry import clinical_telemetry, capture_server_exception
+from app.core.event_bus import event_bus
 from app.db.patient_db import init_patient_db
 
 # Container-aware PyTorch thread budget (avoids oversubscription on 1-2 vCPU cloud hosts)
@@ -102,6 +103,17 @@ async def lifespan(app: FastAPI):
         logger.error(f"Database initialization failed: {db_err}")
 
     try:
+        workers_env = int(os.getenv("WEB_CONCURRENCY", "1") or "1")
+    except ValueError:
+        workers_env = 1
+    if workers_env > 1 and not settings.REDIS_URL:
+        logger.warning(
+            f"WEB_CONCURRENCY={workers_env} without REDIS_URL: real-time WS/SSE fanout, "
+            "stream tickets, and rate limits will be worker-local. Configure REDIS_URL for multi-worker deployments."
+        )
+    await event_bus.start_redis_subscriber()
+
+    try:
         provision = await run_in_threadpool(ensure_models_present)
         if provision["downloaded"]:
             logger.info(f"Provisioned remote ML weights: {provision['downloaded']}")
@@ -113,6 +125,7 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.error(f"Model pre-warming failed (health/ready will report DEGRADED): {e}")
     yield
+    await event_bus.stop_redis_subscriber()
     logger.info("Shutting down Heal6 diagnostic pipeline...")
 
 
@@ -158,12 +171,7 @@ async def global_unhandled_exception_handler(request: Request, exc: Exception):
     error_id = f"ERR-{uuid.uuid4().hex[:8].upper()}"
     tb = traceback.format_exc()
     logger.error(f"[CRITICAL SERVER ERROR {error_id}] {request.method} {request.url.path}: {exc}\n{tb}")
-    if settings.SENTRY_DSN:
-        try:
-            import sentry_sdk
-            sentry_sdk.capture_exception(exc)
-        except Exception:
-            pass
+    capture_server_exception(exc, {"error_id": error_id, "path": request.url.path, "method": request.method})
     try:
         log_dir = os.path.join(backend_dir, "storage")
         os.makedirs(log_dir, exist_ok=True)

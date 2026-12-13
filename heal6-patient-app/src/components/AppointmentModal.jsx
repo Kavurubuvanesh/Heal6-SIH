@@ -1,9 +1,10 @@
-import React, { useState } from 'react'
+import React, { useState, useEffect } from 'react'
 import {
   CalendarCheck,
   X,
   Clock,
   CheckCircle,
+  WarningCircle,
   CalendarPlus,
   Info
 } from '@phosphor-icons/react'
@@ -48,6 +49,15 @@ export default function AppointmentModal({ isOpen, onClose, data, appointment, a
   const [toast, setToast] = useState(null) // { type: 'success' | 'error', text: string }
   const [cancellingId, setCancellingId] = useState(null)
   const [confirmCancelId, setConfirmCancelId] = useState(null)
+
+  useEffect(() => {
+    if (!isOpen) return
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') onClose?.()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [isOpen, onClose])
 
   if (!isOpen) return null
 
@@ -109,8 +119,17 @@ export default function AppointmentModal({ isOpen, onClose, data, appointment, a
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 no-print animate-fade-in">
-      <div className="bg-white rounded-3xl shadow-2xl w-full max-w-lg overflow-hidden border border-teal-500/20 max-h-[90vh] flex flex-col">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Clinic Appointment Status"
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 no-print animate-fade-in"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="bg-white rounded-3xl shadow-2xl w-full max-w-lg overflow-hidden border border-teal-500/20 max-h-[90vh] flex flex-col"
+      >
 
         {/* Modal Header */}
         <div className="bg-[#0F594E] px-6 py-4 flex items-center justify-between text-white shrink-0">
@@ -139,7 +158,11 @@ export default function AppointmentModal({ isOpen, onClose, data, appointment, a
                 ? 'bg-rose-50 text-rose-800 border-rose-300'
                 : 'bg-emerald-100 text-emerald-800 border-emerald-300'
             }`}>
-              <CheckCircle weight="fill" className={`text-lg shrink-0 ${toast.type === 'error' ? 'text-rose-600' : 'text-emerald-600'}`} />
+              {toast.type === 'error' ? (
+                <WarningCircle weight="fill" className="text-lg shrink-0 text-rose-600" />
+              ) : (
+                <CheckCircle weight="fill" className="text-lg shrink-0 text-emerald-600" />
+              )}
               <span>{toast.text}</span>
             </div>
           )}

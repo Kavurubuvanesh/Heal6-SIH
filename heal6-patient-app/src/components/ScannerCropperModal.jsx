@@ -31,6 +31,17 @@ export default function ScannerCropperModal({
   const containerRef = useRef(null)
   const fileInputRef = useRef(null)
   const cameraStreamRef = useRef(null)
+  const pinchStartRef = useRef(null)
+
+  // Close modal cleanly on Escape
+  useEffect(() => {
+    if (!isOpen) return
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') onClose?.()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [isOpen, onClose])
 
   const stopCamera = useCallback(() => {
     if (cameraStreamRef.current) {
@@ -136,25 +147,50 @@ export default function ScannerCropperModal({
     }
   }
 
-  // Pan interaction handlers (touch + mouse)
+  // Pan & 2-finger pinch-to-zoom interaction handlers (touch + mouse)
+  const getTouchDistance = (touches) => {
+    const dx = touches[0].clientX - touches[1].clientX
+    const dy = touches[0].clientY - touches[1].clientY
+    return Math.hypot(dx, dy)
+  }
+
   const handlePointerDown = (e) => {
+    if (e.touches && e.touches.length === 2) {
+      setIsDragging(false)
+      pinchStartRef.current = {
+        dist: getTouchDistance(e.touches),
+        startZoom: zoom
+      }
+      return
+    }
+    pinchStartRef.current = null
     setIsDragging(true)
-    const clientX = e.clientX || e.touches?.[0]?.clientX || 0
-    const clientY = e.clientY || e.touches?.[0]?.clientY || 0
+    const clientX = e.clientX ?? e.touches?.[0]?.clientX ?? 0
+    const clientY = e.clientY ?? e.touches?.[0]?.clientY ?? 0
     setDragStart({ x: clientX - pan.x, y: clientY - pan.y })
   }
 
   const handlePointerMove = (e) => {
+    if (e.touches && e.touches.length === 2 && pinchStartRef.current) {
+      const dist = getTouchDistance(e.touches)
+      const ratio = dist / Math.max(pinchStartRef.current.dist, 1)
+      const nextZoom = Math.min(3.0, Math.max(1.0, pinchStartRef.current.startZoom * ratio))
+      setZoom(Number(nextZoom.toFixed(2)))
+      return
+    }
     if (!isDragging) return
-    const clientX = e.clientX || e.touches?.[0]?.clientX || 0
-    const clientY = e.clientY || e.touches?.[0]?.clientY || 0
+    const clientX = e.clientX ?? e.touches?.[0]?.clientX ?? 0
+    const clientY = e.clientY ?? e.touches?.[0]?.clientY ?? 0
     setPan({
       x: clientX - dragStart.x,
       y: clientY - dragStart.y
     })
   }
 
-  const handlePointerUp = () => {
+  const handlePointerUp = (e) => {
+    if (!e?.touches || e.touches.length < 2) {
+      pinchStartRef.current = null
+    }
     setIsDragging(false)
   }
 
@@ -312,8 +348,17 @@ export default function ScannerCropperModal({
   }
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4 animate-fade-in">
-      <div className="bg-slate-900 border border-teal-500/40 rounded-3xl w-full max-w-lg overflow-hidden shadow-2xl flex flex-col max-h-[92vh]">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Clinical Wound Scanner"
+      onClick={onClose}
+      className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 animate-fade-in"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="bg-slate-900 border border-teal-500/40 rounded-3xl w-full max-w-lg overflow-hidden shadow-2xl flex flex-col max-h-[92vh]"
+      >
 
         {/* Modal Header */}
         <div className="px-6 py-4 bg-slate-950 border-b border-slate-800 flex items-center justify-between">

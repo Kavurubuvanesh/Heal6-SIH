@@ -24,6 +24,20 @@ class SlidingWindowRateLimiter:
         self._buckets = defaultdict(deque)
         self._lock = threading.Lock()
         self._last_evict = time.monotonic()
+        self._redis = None
+        self._redis_checked = False
+
+    def _get_redis(self):
+        if not settings.REDIS_URL:
+            return None
+        if not self._redis_checked:
+            self._redis_checked = True
+            try:
+                import redis
+                self._redis = redis.from_url(settings.REDIS_URL, decode_responses=True, socket_timeout=1.5)
+            except Exception:
+                self._redis = None
+        return self._redis
 
     def _evict_stale_locked(self, now: float, max_age: float = 120.0):
         if len(self._buckets) < 500 and (now - self._last_evict) < 60.0:
@@ -42,6 +56,23 @@ class SlidingWindowRateLimiter:
                 self._buckets.pop(k, None)
 
     def check(self, key: str, limit: int, window_seconds: int) -> Tuple[bool, int]:
+        # Shared multi-worker Redis atomic counter when REDIS_URL is configured
+        r_client = self._get_redis()
+        if r_client is not None:
+            try:
+                win_bucket = int(time.time() // max(1, window_seconds))
+                r_key = f"heal6:rl:{key}:{win_bucket}"
+                pipe = r_client.pipeline()
+                pipe.incr(r_key)
+                pipe.expire(r_key, window_seconds + 2)
+                count = int(pipe.execute()[0])
+                if count > limit:
+                    ttl = int(r_client.ttl(r_key) or window_seconds)
+                    return False, max(1, ttl)
+                return True, 0
+            except Exception:
+                pass
+
         now = time.monotonic()
         cutoff = now - window_seconds
         with self._lock:

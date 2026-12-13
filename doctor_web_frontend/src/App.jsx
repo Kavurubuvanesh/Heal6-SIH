@@ -18,6 +18,7 @@ import WoundRegistryView from './components/WoundRegistryView'
 import DoctorAuthModal from './components/DoctorAuthModal'
 import ClinicalRAGScribeModal from './components/ClinicalRAGScribeModal'
 import ClinicalErrorBoundary from './components/ClinicalErrorBoundary'
+import LegalPagesView, { isLegalRoute } from './components/LegalPagesView'
 import Heal6Logo from './components/Heal6Logo'
 import {
   analyzeWoundWithBackend,
@@ -38,6 +39,33 @@ import { triageStream } from './services/websocket'
 import CriticalAlertBanner from './components/CriticalAlertBanner'
 
 export default function App() {
+  // Public legal routes (/privacy, /terms, /disclaimer, /account-deletion) accessible without login
+  const [legalPath, setLegalPath] = useState(() =>
+    typeof window !== 'undefined' && isLegalRoute(window.location.pathname) ? window.location.pathname : null
+  )
+
+  useEffect(() => {
+    const onPop = () => {
+      setLegalPath(isLegalRoute(window.location.pathname) ? window.location.pathname : null)
+    }
+    window.addEventListener('popstate', onPop)
+    return () => window.removeEventListener('popstate', onPop)
+  }, [])
+
+  const openLegalPage = (path) => {
+    if (typeof window !== 'undefined') {
+      window.history.pushState({}, '', path)
+    }
+    setLegalPath(path)
+  }
+
+  const closeLegalPage = () => {
+    if (typeof window !== 'undefined') {
+      window.history.pushState({}, '', '/')
+    }
+    setLegalPath(null)
+  }
+
   // Top-level View Mode: 'landing' | 'workstation' (null doctor until authenticated)
   const [viewMode, setViewMode] = useState('landing')
   const [loggedInDoctor, setLoggedInDoctor] = useState(null)
@@ -842,6 +870,16 @@ export default function App() {
   const modalTriageLabel = activeTab === 'assessment' && hasAnalyzed ? triageLabel : (patient?.triageLevel || 'ASSESSED')
   const modalHealingTime = activeTab === 'assessment' && hasAnalyzed ? healingTime : (patient?.healingEstimateWeeks || 'Pending Assessment')
 
+  if (legalPath) {
+    return (
+      <LegalPagesView
+        pathname={legalPath}
+        onNavigate={openLegalPage}
+        onBack={closeLegalPage}
+      />
+    )
+  }
+
   return (
     <>
       {/* Smooth Fluid Medical Custom Cursor */}
@@ -874,6 +912,7 @@ export default function App() {
                 if (doctorProfile) setLoggedInDoctor(doctorProfile)
                 setViewMode('workstation')
               }}
+              onOpenLegal={openLegalPage}
             />
           </motion.div>
         ) : (

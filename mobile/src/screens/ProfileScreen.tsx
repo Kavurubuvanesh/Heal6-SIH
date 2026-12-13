@@ -73,10 +73,40 @@ export const ProfileScreen = ({ navigation }: Props) => {
       Alert.alert('Missing Name', 'Please enter your full name before saving.');
       return;
     }
+    let parsedAge: number | null = null;
     if (draft.age && draft.age.trim()) {
-      const parsedAge = Number(draft.age.trim());
+      parsedAge = Number(draft.age.trim());
       if (!Number.isFinite(parsedAge) || parsedAge < 1 || parsedAge > 120) {
         Alert.alert('Invalid Age', 'Please enter a valid age between 1 and 120.');
+        return;
+      }
+    }
+    if (draft.heightCm && draft.heightCm.trim()) {
+      const h = Number(draft.heightCm.trim());
+      if (!Number.isFinite(h) || h < 50 || h > 250) {
+        Alert.alert('Invalid Height', 'Please enter height in cm between 50 and 250.');
+        return;
+      }
+    }
+    if (draft.weightKg && draft.weightKg.trim()) {
+      const w = Number(draft.weightKg.trim());
+      if (!Number.isFinite(w) || w < 15 || w > 300) {
+        Alert.alert('Invalid Weight', 'Please enter weight in kg between 15 and 300.');
+        return;
+      }
+    }
+    if (draft.diabetesDurationYears && draft.diabetesDurationYears.trim()) {
+      const dur = Number(draft.diabetesDurationYears.trim());
+      const maxDur = parsedAge !== null ? Math.min(100, parsedAge) : 100;
+      if (!Number.isFinite(dur) || dur < 0 || dur > maxDur) {
+        Alert.alert('Invalid Duration', `Diabetes duration must be between 0 and ${maxDur} years.`);
+        return;
+      }
+    }
+    if (draft.phone && draft.phone.trim()) {
+      const digits = draft.phone.replace(/\D/g, '');
+      if (digits.length < 7 || digits.length > 15) {
+        Alert.alert('Invalid Phone', 'Please enter a valid phone number (7–15 digits).');
         return;
       }
     }
@@ -91,6 +121,7 @@ export const ProfileScreen = ({ navigation }: Props) => {
   };
 
   const logout = async () => {
+    await AuthService.logout();
     await signOut();
     const root = navigation.getParent<NativeStackNavigationProp<RootStackParamList>>();
     root?.replace(ROUTES.AUTH);

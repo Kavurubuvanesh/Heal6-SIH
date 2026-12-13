@@ -88,6 +88,34 @@ export const ProfileSetupScreen = ({ navigation }: Props) => {
     if (!profile.name.trim() || !profile.age.trim()) {
       return Alert.alert('Missing details', 'Please enter your full name and age to personalize your screening reports.');
     }
+    const parsedAge = Number(profile.age.trim());
+    if (!Number.isFinite(parsedAge) || parsedAge < 1 || parsedAge > 120) {
+      return Alert.alert('Invalid Age', 'Please enter a valid age between 1 and 120.');
+    }
+    if (profile.heightCm?.trim()) {
+      const h = Number(profile.heightCm.trim());
+      if (!Number.isFinite(h) || h < 50 || h > 250) {
+        return Alert.alert('Invalid Height', 'Please enter height in cm between 50 and 250.');
+      }
+    }
+    if (profile.weightKg?.trim()) {
+      const w = Number(profile.weightKg.trim());
+      if (!Number.isFinite(w) || w < 15 || w > 300) {
+        return Alert.alert('Invalid Weight', 'Please enter weight in kg between 15 and 300.');
+      }
+    }
+    if (profile.diabetesDurationYears?.trim()) {
+      const dur = Number(profile.diabetesDurationYears.trim());
+      if (!Number.isFinite(dur) || dur < 0 || dur > Math.min(100, parsedAge)) {
+        return Alert.alert('Invalid Duration', 'Diabetes duration cannot exceed your age or 100 years.');
+      }
+    }
+    if (profile.phone?.trim()) {
+      const digits = profile.phone.replace(/\D/g, '');
+      if (digits.length < 7 || digits.length > 15) {
+        return Alert.alert('Invalid Phone', 'Please enter a valid phone number (7–15 digits).');
+      }
+    }
     try {
       const saved = await AuthService.saveProfile(profile);
       await AppStorage.setProfile(saved);

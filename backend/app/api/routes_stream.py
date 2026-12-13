@@ -1,19 +1,38 @@
 import asyncio
 import json
+import logging
 import secrets
 import time
 from typing import Dict, Any, Optional
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, Request, HTTPException, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
+from app.core.config import settings
 from app.core.event_bus import event_bus
 from app.core.security import get_current_doctor, resolve_doctor_from_token, extract_bearer_token
 
+logger = logging.getLogger("heal6.stream")
 router = APIRouter()
 
 # Short-lived (60s) single-use opaque stream tickets so 24h clinician JWTs never appear in WS/SSE URLs
 _STREAM_TICKETS: Dict[str, tuple[Dict[str, Any], float]] = {}
 _TICKET_TTL_SECONDS = 60.0
+_REDIS_SYNC_CLIENT = None
+
+
+def _get_redis_ticket_client():
+    global _REDIS_SYNC_CLIENT
+    if not settings.REDIS_URL:
+        return None
+    if _REDIS_SYNC_CLIENT is not None:
+        return _REDIS_SYNC_CLIENT
+    try:
+        import redis
+        _REDIS_SYNC_CLIENT = redis.from_url(settings.REDIS_URL, decode_responses=True, socket_timeout=2.0)
+        return _REDIS_SYNC_CLIENT
+    except Exception as err:
+        logger.warning(f"Redis stream ticket client unavailable, falling back to local memory: {err}")
+        return None
 
 
 def _purge_expired_tickets(now: float) -> None:
@@ -22,12 +41,46 @@ def _purge_expired_tickets(now: float) -> None:
         _STREAM_TICKETS.pop(k, None)
 
 
-@router.post("/ticket", summary="Mint short-lived single-use stream ticket for WebSocket/SSE")
-async def create_stream_ticket(doctor: Dict[str, Any] = Depends(get_current_doctor)):
+def _store_stream_ticket_sync(ticket: str, doctor: Dict[str, Any]) -> None:
+    client = _get_redis_ticket_client()
+    if client is not None:
+        try:
+            client.setex(f"heal6:stream_ticket:{ticket}", int(_TICKET_TTL_SECONDS), json.dumps(doctor))
+            return
+        except Exception as err:
+            logger.warning(f"Redis ticket store failed, using local memory fallback: {err}")
     now = time.monotonic()
     _purge_expired_tickets(now)
-    ticket = secrets.token_urlsafe(32)
     _STREAM_TICKETS[ticket] = (doctor, now + _TICKET_TTL_SECONDS)
+
+
+def _consume_stream_ticket_sync(ticket: str) -> Optional[Dict[str, Any]]:
+    client = _get_redis_ticket_client()
+    if client is not None:
+        try:
+            key = f"heal6:stream_ticket:{ticket}"
+            raw = client.getdel(key) if hasattr(client, "getdel") else None
+            if raw is None and not hasattr(client, "getdel"):
+                pipe = client.pipeline()
+                pipe.get(key)
+                pipe.delete(key)
+                raw = pipe.execute()[0]
+            if raw:
+                return json.loads(raw)
+        except Exception as err:
+            logger.warning(f"Redis ticket consume failed, checking local fallback: {err}")
+    now = time.monotonic()
+    _purge_expired_tickets(now)
+    entry = _STREAM_TICKETS.pop(ticket, None)
+    if entry and entry[1] >= now:
+        return entry[0]
+    return None
+
+
+@router.post("/ticket", summary="Mint short-lived single-use stream ticket for WebSocket/SSE")
+async def create_stream_ticket(doctor: Dict[str, Any] = Depends(get_current_doctor)):
+    ticket = secrets.token_urlsafe(32)
+    await run_in_threadpool(_store_stream_ticket_sync, ticket, doctor)
     return {"ticket": ticket, "expiresInSeconds": int(_TICKET_TTL_SECONDS)}
 
 
@@ -38,16 +91,15 @@ async def _authenticate_stream_token(
 ):
     raw_ticket = (ticket_param or "").strip()
     if raw_ticket:
-        now = time.monotonic()
-        _purge_expired_tickets(now)
-        entry = _STREAM_TICKETS.pop(raw_ticket, None)
-        if entry and entry[1] >= now:
-            return entry[0]
-        return None
-    raw_token = (token_param or "").strip() or extract_bearer_token(auth_header)
-    if not raw_token:
-        return None
-    return await run_in_threadpool(resolve_doctor_from_token, raw_token)
+        return await run_in_threadpool(_consume_stream_ticket_sync, raw_ticket)
+    # Prefer Authorization Bearer header; reject long-lived JWTs in URL query strings in production
+    header_token = extract_bearer_token(auth_header)
+    if header_token:
+        return await run_in_threadpool(resolve_doctor_from_token, header_token)
+    raw_query_token = (token_param or "").strip()
+    if raw_query_token and settings.ALLOW_QUERY_JWT_STREAM:
+        return await run_in_threadpool(resolve_doctor_from_token, raw_query_token)
+    return None
 
 
 # ------------------------------------------------------------------

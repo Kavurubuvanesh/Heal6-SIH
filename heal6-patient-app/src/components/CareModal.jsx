@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useState, useEffect } from 'react'
 import {
   FirstAid,
   X,
@@ -16,6 +16,15 @@ export default function CareModal({ isOpen, onClose }) {
     3: false
   })
 
+  useEffect(() => {
+    if (!isOpen) return
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') onClose?.()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [isOpen, onClose])
+
   if (!isOpen) return null
 
   const toggleStep = (num) => {
@@ -23,8 +32,17 @@ export default function CareModal({ isOpen, onClose }) {
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fade-in printable-modal-root">
-      <div className="bg-white rounded-3xl shadow-2xl w-full max-w-lg overflow-hidden border border-teal-500/20 max-h-[90vh] flex flex-col printable-modal-card">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Home Foot Care and Warning Signs Guide"
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fade-in printable-modal-root"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="bg-white rounded-3xl shadow-2xl w-full max-w-lg overflow-hidden border border-teal-500/20 max-h-[90vh] flex flex-col printable-modal-card"
+      >
 
         {/* Modal Header */}
         <div className="bg-teal-600 px-6 py-4 flex items-center justify-between text-white shrink-0">

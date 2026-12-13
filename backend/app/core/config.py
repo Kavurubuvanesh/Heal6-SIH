@@ -165,8 +165,11 @@ class Settings(BaseModel):
     RESEND_API_KEY: str = (os.getenv("RESEND_API_KEY") or "").strip()
     EXPO_PUSH_ACCESS_TOKEN: str = (os.getenv("EXPO_PUSH_ACCESS_TOKEN") or "").strip()
 
-    # AI Model Provisioning & Observability
+    # AI Model Provisioning, Multi-Worker Coordination & Observability
     HEAL6_MODELS_BASE_URL: str = (os.getenv("HEAL6_MODELS_BASE_URL") or "").strip().rstrip("/")
+    REDIS_URL: str = (os.getenv("REDIS_URL") or "").strip()
+    ALLOW_QUERY_JWT_STREAM: bool = _resolve_bool_env("ALLOW_QUERY_JWT_STREAM", default=not _is_production())
+    METRICS_SCRAPE_TOKEN: str = (os.getenv("METRICS_SCRAPE_TOKEN") or "").strip()
     SENTRY_DSN: str = (os.getenv("SENTRY_DSN") or "").strip()
     SENTRY_TRACES_SAMPLE_RATE: float = float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0.1"))
 

@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS users (
   auth_provider TEXT NOT NULL DEFAULT 'email',
   google_sub TEXT UNIQUE,
   consent_accepted_at TEXT DEFAULT '',
+  tokens_invalidated_before TEXT DEFAULT '',
   role TEXT DEFAULT '',
   department TEXT DEFAULT '',
   license TEXT DEFAULT '',
@@ -79,6 +80,8 @@ CREATE TABLE IF NOT EXISTS mobile_reports (
   latitude REAL,
   longitude REAL,
   access_code_hash TEXT,
+  consent_accepted_at TEXT DEFAULT '',
+  consent_version TEXT DEFAULT '',
   payload_json TEXT NOT NULL,
   FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
 );
@@ -169,6 +172,14 @@ CREATE TABLE IF NOT EXISTS device_push_tokens (
   FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS revoked_tokens (
+  jti TEXT PRIMARY KEY,
+  actor_type TEXT NOT NULL DEFAULT 'unknown',
+  actor_id TEXT NOT NULL DEFAULT '',
+  expires_at TEXT NOT NULL,
+  revoked_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_mobile_reports_user_id ON mobile_reports(user_id);
 CREATE INDEX IF NOT EXISTS idx_mobile_reports_patient_id ON mobile_reports(patient_identifier);
 CREATE INDEX IF NOT EXISTS idx_appointments_user_id ON appointments(user_id);
@@ -181,6 +192,7 @@ CREATE INDEX IF NOT EXISTS idx_password_reset_email ON password_reset_codes(emai
 CREATE INDEX IF NOT EXISTS idx_pdf_tokens_report_num ON pdf_tokens(report_number);
 CREATE INDEX IF NOT EXISTS idx_audit_log_created_at ON clinical_audit_log(created_at);
 CREATE INDEX IF NOT EXISTS idx_device_push_tokens_user_id ON device_push_tokens(user_id);
+CREATE INDEX IF NOT EXISTS idx_revoked_tokens_expires ON revoked_tokens(expires_at);
 """
 
 POSTGRES_STATEMENTS = [
@@ -192,6 +204,7 @@ POSTGRES_STATEMENTS = [
       auth_provider TEXT NOT NULL DEFAULT 'email',
       google_sub TEXT UNIQUE,
       consent_accepted_at TEXT DEFAULT '',
+      tokens_invalidated_before TEXT DEFAULT '',
       role TEXT DEFAULT '',
       department TEXT DEFAULT '',
       license TEXT DEFAULT '',
@@ -227,6 +240,8 @@ POSTGRES_STATEMENTS = [
       latitude DOUBLE PRECISION,
       longitude DOUBLE PRECISION,
       access_code_hash TEXT,
+      consent_accepted_at TEXT DEFAULT '',
+      consent_version TEXT DEFAULT '',
       payload_json TEXT NOT NULL
     )""",
     """CREATE TABLE IF NOT EXISTS appointments (
@@ -305,6 +320,13 @@ POSTGRES_STATEMENTS = [
       platform TEXT NOT NULL DEFAULT 'unknown',
       updated_at TEXT NOT NULL
     )""",
+    """CREATE TABLE IF NOT EXISTS revoked_tokens (
+      jti TEXT PRIMARY KEY,
+      actor_type TEXT NOT NULL DEFAULT 'unknown',
+      actor_id TEXT NOT NULL DEFAULT '',
+      expires_at TEXT NOT NULL,
+      revoked_at TEXT NOT NULL
+    )""",
     "CREATE INDEX IF NOT EXISTS idx_mobile_reports_user_id ON mobile_reports(user_id)",
     "CREATE INDEX IF NOT EXISTS idx_mobile_reports_patient_id ON mobile_reports(patient_identifier)",
     "CREATE INDEX IF NOT EXISTS idx_appointments_user_id ON appointments(user_id)",
@@ -317,6 +339,7 @@ POSTGRES_STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS idx_pdf_tokens_report_num ON pdf_tokens(report_number)",
     "CREATE INDEX IF NOT EXISTS idx_audit_log_created_at ON clinical_audit_log(created_at)",
     "CREATE INDEX IF NOT EXISTS idx_device_push_tokens_user_id ON device_push_tokens(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_revoked_tokens_expires ON revoked_tokens(expires_at)",
 ]
 
 # Tables that have an auto-generated numeric `id` column (for Postgres INSERT ... RETURNING id)
@@ -443,11 +466,14 @@ def init_patient_db(force: bool = False):
                 "ALTER TABLE appointments ADD COLUMN IF NOT EXISTS preferred_time TEXT DEFAULT ''",
                 "ALTER TABLE appointments ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'REQUESTED'",
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS consent_accepted_at TEXT DEFAULT ''",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS tokens_invalidated_before TEXT DEFAULT ''",
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT DEFAULT ''",
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS department TEXT DEFAULT ''",
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS license TEXT DEFAULT ''",
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS facility TEXT DEFAULT ''",
                 "ALTER TABLE mobile_reports ADD COLUMN IF NOT EXISTS access_code_hash TEXT",
+                "ALTER TABLE mobile_reports ADD COLUMN IF NOT EXISTS consent_accepted_at TEXT DEFAULT ''",
+                "ALTER TABLE mobile_reports ADD COLUMN IF NOT EXISTS consent_version TEXT DEFAULT ''",
             ]:
                 try:
                     conn.execute(sa_text(col_sql))
@@ -466,11 +492,14 @@ def init_patient_db(force: bool = False):
                     "ALTER TABLE appointments ADD COLUMN preferred_time TEXT DEFAULT ''",
                     "ALTER TABLE appointments ADD COLUMN status TEXT NOT NULL DEFAULT 'REQUESTED'",
                     "ALTER TABLE users ADD COLUMN consent_accepted_at TEXT DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN tokens_invalidated_before TEXT DEFAULT ''",
                     "ALTER TABLE users ADD COLUMN role TEXT DEFAULT ''",
                     "ALTER TABLE users ADD COLUMN department TEXT DEFAULT ''",
                     "ALTER TABLE users ADD COLUMN license TEXT DEFAULT ''",
                     "ALTER TABLE users ADD COLUMN facility TEXT DEFAULT ''",
                     "ALTER TABLE mobile_reports ADD COLUMN access_code_hash TEXT",
+                    "ALTER TABLE mobile_reports ADD COLUMN consent_accepted_at TEXT DEFAULT ''",
+                    "ALTER TABLE mobile_reports ADD COLUMN consent_version TEXT DEFAULT ''",
                 ]:
                     try:
                         conn.execute(col_sql)
@@ -864,4 +893,61 @@ def delete_patient_account_data(user_id: int) -> Dict[str, Any]:
         "deletedAppointments": deleted_appointments,
         "deletedFiles": deleted_files,
         "patientIdentifiers": patient_ids,
+    }
+
+
+def delete_walkin_report_data(report_number: str) -> Dict[str, Any]:
+    """
+    Permanently deletes a walk-in (unregistered web) patient's screening report,
+    associated wound photo/PDF objects, reviews, tokens, and (if no other reports remain
+    for that walk-in patient_identifier) appointments and referrals.
+    """
+    from app.services.object_storage import object_storage
+
+    rep_clean = (report_number or "").strip().upper()
+    row = fetchone(
+        "SELECT report_number, user_id, patient_identifier, image_path FROM mobile_reports WHERE UPPER(report_number) = ? LIMIT 1",
+        (rep_clean,),
+    )
+    if not row:
+        return {"found": False}
+    if row["user_id"] is not None:
+        return {"found": True, "isRegisteredUserReport": True}
+
+    actual_rep = str(row["report_number"])
+    pid = str(row["patient_identifier"] or "").strip()
+    deleted_files = 0
+    if object_storage.delete_object(f"reports/{actual_rep}.pdf"):
+        deleted_files += 1
+    if row["image_path"] and object_storage.delete_object(str(row["image_path"])):
+        deleted_files += 1
+
+    execute("DELETE FROM pdf_tokens WHERE report_number = ?", (actual_rep,))
+    execute("DELETE FROM doctor_reviews WHERE report_number = ?", (actual_rep,))
+    execute("DELETE FROM mobile_reports WHERE report_number = ?", (actual_rep,))
+
+    remaining = fetchone(
+        "SELECT COUNT(*) AS cnt FROM mobile_reports WHERE patient_identifier = ?",
+        (pid,),
+    )
+    remaining_count = int(remaining["cnt"]) if remaining else 0
+    deleted_appointments = 0
+    if remaining_count == 0 and pid:
+        appts = fetchall(
+            "SELECT id FROM appointments WHERE patient_identifier = ? AND user_id IS NULL",
+            (pid,),
+        )
+        deleted_appointments = len(appts)
+        execute("DELETE FROM appointments WHERE patient_identifier = ? AND user_id IS NULL", (pid,))
+        execute("DELETE FROM doctor_reviews WHERE patient_identifier = ?", (pid,))
+        execute("DELETE FROM vascular_referrals WHERE patient_id = ?", (pid,))
+
+    return {
+        "found": True,
+        "isRegisteredUserReport": False,
+        "reportNumber": actual_rep,
+        "patientIdentifier": pid,
+        "deletedFiles": deleted_files,
+        "deletedAppointments": deleted_appointments,
+        "deleteClinicalChart": remaining_count == 0 and bool(pid),
     }

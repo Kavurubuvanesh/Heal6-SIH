@@ -66,8 +66,13 @@ const english: Dictionary = {
   checkFocus: 'Camera lens clean and in clear focus',
   continueToCamera: 'Continue to Camera',
   confirmAllAndScan: 'Confirm All & Start Scan',
-  skipManualChecklist: 'Skip manual checklist for repeat scans & clinical trials',
+  skipManualChecklist: 'Quick-start camera for repeat home screenings',
   verifyAllItems: 'Verify All 4 Checklist Items',
+  gallery: 'Gallery',
+  chooseFromGallery: 'Choose Photo from Gallery',
+  chooseFromGallerySub: 'Select an existing clear foot photo from your phone',
+  galleryPermissionTitle: 'Photo Library Access Required',
+  galleryPermissionMsg: 'Please allow photo library access in Settings to choose an existing foot photograph.',
 
   // Image Review
   reviewFootPhoto: 'Review Foot Photograph',
@@ -156,7 +161,7 @@ const english: Dictionary = {
   dailyPrevention: 'Daily prevention',
   clinicalGuidelines: 'Clinical guidelines',
   swipeForShortcuts: 'Swipe for shortcuts →',
-  activeSymptomsSuffix: 'active • Injects pts into background SINBAD triage',
+  activeSymptomsSuffix: 'active • Included in your screening check',
 
   // Clinical Intake Screen (Plain-English patient-friendly labels)
   stepPhoto: '✓ Photo',
@@ -191,7 +196,7 @@ const english: Dictionary = {
   completed: 'Completed',
   reportIdentifier: 'REPORT IDENTIFIER',
   offlineBaseline: 'Offline Local Baseline',
-  liveAiEngine: '⚡ Live AI Engine (ConvNeXt + UNet++)',
+  liveAiEngine: 'Cloud Screening Verified',
   serverUnavailable: 'Server unavailable. Stored securely on this device and queued for cloud sync.',
   capturedPhotograph: 'Captured Photograph',
   aiMaskOn: 'AI Mask: ON',
@@ -219,7 +224,7 @@ const english: Dictionary = {
   reasonFollowUp: 'Screening follow-up',
   reasonNewConcern: 'New concern / Ulcer',
   reasonRoutineCare: 'Routine foot care',
-  preferredDateLabel: 'Preferred Date (ISO-8601 YYYY-MM-DD)',
+  preferredDateLabel: 'Preferred Date',
   presetTomorrow: 'Tomorrow',
   presetIn3Days: 'In 3 Days',
   presetNextWeek: 'Next Week',
@@ -240,7 +245,7 @@ const english: Dictionary = {
   dayLabel: 'Day',
   confirmDateAction: 'Confirm Date',
   yearsOldLabel: 'years old',
-  fhirBadgeLabel: 'FHIR ISO-8601',
+  fhirBadgeLabel: 'YYYY-MM-DD',
 
   // Dynamic Alerts / Notifications
   notificationsAlerts: 'Notifications & Alerts',
@@ -331,8 +336,13 @@ const hindi: Dictionary = {
   checkFocus: 'कैमरा लेंस साफ और स्पष्ट फोकस में है',
   continueToCamera: 'कैमरे पर जाएं',
   confirmAllAndScan: 'सभी की पुष्टि कर स्कैन शुरू करें',
-  skipManualChecklist: 'दोबारा स्कैन और ट्रायल के लिए चेकलिस्ट छोड़ें',
+  skipManualChecklist: 'नियमित घरेलू स्कैन के लिए तुरंत कैमरा खोलें',
   verifyAllItems: 'सभी 4 चेकलिस्ट आइटम सत्यापित करें',
+  gallery: 'गैलरी',
+  chooseFromGallery: 'गैलरी से फोटो चुनें',
+  chooseFromGallerySub: 'अपने फोन से पहले से ली गई स्पष्ट पैर की फोटो चुनें',
+  galleryPermissionTitle: 'फोटो लाइब्रेरी अनुमति आवश्यक है',
+  galleryPermissionMsg: 'मौजूदा पैर की फोटो चुनने के लिए कृपया सेटिंग्स में फोटो लाइब्रेरी एक्सेस की अनुमति दें।',
 
   // Image Review
   reviewFootPhoto: 'पैर की तस्वीर की समीक्षा करें',
@@ -421,7 +431,7 @@ const hindi: Dictionary = {
   dailyPrevention: 'दैनिक रोकथाम',
   clinicalGuidelines: 'क्लिनिकल दिशानिर्देश',
   swipeForShortcuts: 'शॉर्टकट के लिए स्वाइप करें →',
-  activeSymptomsSuffix: 'सक्रिय • बैकग्राउंड SINBAD ट्राइएज में अंक जोड़े गए',
+  activeSymptomsSuffix: 'सक्रिय • आपकी स्क्रीनिंग जांच में शामिल',
 
   // Clinical Intake Screen
   stepPhoto: '✓ फोटो',
@@ -456,7 +466,7 @@ const hindi: Dictionary = {
   completed: 'सम्पन्न',
   reportIdentifier: 'रिपोर्ट पहचानकर्ता',
   offlineBaseline: 'ऑफ़लाइन स्थानीय बेसलाइन',
-  liveAiEngine: '⚡ लाइव AI इंजन (ConvNeXt + UNet++)',
+  liveAiEngine: 'क्लाउड स्क्रीनिंग सत्यापित',
   serverUnavailable: 'सर्वर अनुपलब्ध। इस डिवाइस पर सुरक्षित सहेजा गया और क्लाउड सिंक के लिए कतारबद्ध।',
   capturedPhotograph: 'कैप्चर की गई फोटो',
   aiMaskOn: 'AI मास्क: चालू',
@@ -505,7 +515,7 @@ const hindi: Dictionary = {
   dayLabel: 'दिन',
   confirmDateAction: 'तारीख की पुष्टि करें',
   yearsOldLabel: 'वर्ष की उम्र',
-  fhirBadgeLabel: 'FHIR ISO-8601',
+  fhirBadgeLabel: 'YYYY-MM-DD',
 
   // Dynamic Alerts / Notifications
   notificationsAlerts: 'सूचनाएं और अलर्ट',
@@ -591,8 +601,13 @@ const odia: Dictionary = {
   checkFocus: 'କ୍ୟାମେରା ଲେନ୍ସ ସଫା ଏବଂ ସ୍ପଷ୍ଟ ଅଛି',
   continueToCamera: 'କ୍ୟାମେରାକୁ ଯାଆନ୍ତୁ',
   confirmAllAndScan: 'ସବୁ ନିଶ୍ଚିତ କରି ସ୍କାନ୍ ଆରମ୍ଭ କରନ୍ତୁ',
-  skipManualChecklist: 'ଟ୍ରାଏଲ୍ ପାଇଁ ଚେକଲିଷ୍ଟ ଛାଡ଼ନ୍ତୁ',
+  skipManualChecklist: 'ନିୟମିତ ଘରୋଇ ସ୍କାନ୍ ପାଇଁ ତୁରନ୍ତ କ୍ୟାମେରା ଖୋଲନ୍ତୁ',
   verifyAllItems: 'ସମସ୍ତ 4 ଟି ଚେକଲିଷ୍ଟ ଯାଞ୍ଚ କରନ୍ତୁ',
+  gallery: 'ଗ୍ୟାଲେରୀ',
+  chooseFromGallery: 'ଗ୍ୟାଲେରୀରୁ ଫଟୋ ବାଛନ୍ତୁ',
+  chooseFromGallerySub: 'ଆପଣଙ୍କ ଫୋନରୁ ପୂର୍ବରୁ ଥିବା ସ୍ପଷ୍ଟ ପାଦ ଫଟୋ ଚୟନ କରନ୍ତୁ',
+  galleryPermissionTitle: 'ଫଟୋ ଲାଇବ୍ରେରୀ ଅନୁମତି ଆବଶ୍ୟକ',
+  galleryPermissionMsg: 'ପୂର୍ବରୁ ଥିବା ପାଦ ଫଟୋ ବାଛିବା ପାଇଁ ଦୟାକରି ସେଟିଂସରେ ଫଟୋ ଅନୁମତି ଦିଅନ୍ତୁ।',
 
   // Image Review
   reviewFootPhoto: 'ପାଦ ଫଟୋ ସମୀକ୍ଷା କରନ୍ତୁ',
@@ -681,7 +696,7 @@ const odia: Dictionary = {
   dailyPrevention: 'ଦୈନିକ ନିବାରଣ',
   clinicalGuidelines: 'କ୍ଲିନିକାଲ୍ ନିୟମାବଳୀ',
   swipeForShortcuts: 'ସର୍ଟକଟ୍ ପାଇଁ ସ୍ୱାଇପ୍ କରନ୍ତୁ →',
-  activeSymptomsSuffix: 'ସକ୍ରିୟ • SINBAD ଟ୍ରାଏଜ୍ରେ ପଏଣ୍ଟ ଯୋଗ ହେଲା',
+  activeSymptomsSuffix: 'ସକ୍ରିୟ • ଆପଣଙ୍କ ସ୍କ୍ରିନିଂ ଯାଞ୍ଚରେ ଅନ୍ତର୍ଭୁକ୍ତ',
 
   // Clinical Intake Screen
   stepPhoto: '✓ ଫଟୋ',
@@ -716,7 +731,7 @@ const odia: Dictionary = {
   completed: 'ସମ୍ପୂର୍ଣ୍ଣ',
   reportIdentifier: 'ରିପୋର୍ଟ ପରିଚୟ',
   offlineBaseline: 'ଅଫଲାଇନ୍ ସ୍ଥାନୀୟ ବେସଲାଇନ୍',
-  liveAiEngine: '⚡ ଲାଇଭ୍ AI ଇଞ୍ଜିନ୍ (ConvNeXt + UNet++)',
+  liveAiEngine: 'କ୍ଲାଉଡ୍ ସ୍କ୍ରିନିଂ ଯାଞ୍ଚ ହୋଇଛି',
   serverUnavailable: 'ସର୍ଭର ଉପଲବ୍ଧ ନାହିଁ। ଏହି ଡିଭାଇସରେ ସୁରକ୍ଷିତ ସଞ୍ଚିତ ଏବଂ କ୍ଲାଉଡ୍ ସିଙ୍କ୍ ପାଇଁ ଧାଡ଼ିରେ ଅଛି।',
   capturedPhotograph: 'ଉତ୍ତୋଳିତ ଫଟୋ',
   aiMaskOn: 'AI ମାସ୍କ: ଚାଲୁ',
@@ -765,7 +780,7 @@ const odia: Dictionary = {
   dayLabel: 'ଦିନ',
   confirmDateAction: 'ତାରିଖ ନିଶ୍ଚିତ କରନ୍ତୁ',
   yearsOldLabel: 'ବର୍ଷ ବୟସ',
-  fhirBadgeLabel: 'FHIR ISO-8601',
+  fhirBadgeLabel: 'YYYY-MM-DD',
 
   // Dynamic Alerts / Notifications
   notificationsAlerts: 'ବିଜ୍ଞପ୍ତି ଏବଂ ଆଲର୍ଟ',

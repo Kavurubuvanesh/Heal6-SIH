@@ -12,6 +12,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { CameraView, useCameraPermissions, FlashMode } from 'expo-camera';
+import * as ImagePicker from 'expo-image-picker';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
@@ -83,6 +84,34 @@ export const CameraScanScreen = ({ navigation }: Props) => {
   }
 
   const toggleFlash = () => setFlash((c) => (c === 'off' ? 'on' : 'off'));
+
+  const pickFromGallery = async () => {
+    if (capturing) return;
+    try {
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        Alert.alert(
+          t.galleryPermissionTitle || 'Photo Library Access Required',
+          t.galleryPermissionMsg || 'Please allow photo library access in Settings to choose an existing foot photograph.'
+        );
+        return;
+      }
+      const res = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        allowsEditing: false,
+        quality: 0.92,
+      });
+      if (res.canceled || !res.assets?.length || !res.assets[0].uri) return;
+      const uri = res.assets[0].uri;
+      try { await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success); } catch {}
+      navigation.navigate(ROUTES.IMAGE_REVIEW, {
+        imageUri: uri,
+        originalUri: uri,
+      });
+    } catch {
+      Alert.alert('Gallery Error', 'Could not open your photo library. Please try again.');
+    }
+  };
 
   const handleReticleLayout = (layout: ReticleLayout) => {
     if (layout.width > 20 && layout.height > 20) {
@@ -172,13 +201,12 @@ export const CameraScanScreen = ({ navigation }: Props) => {
         <FlashControl flash={flash} onToggle={toggleFlash} />
       </View>
 
-      {/* Honest Capture Guidance Panel */}
-      <View style={styles.tipsPanel}>
-        <Text style={styles.tipsHeader}>CAPTURE GUIDE</Text>
+      {/* Compact Horizontal Capture Guide Strip positioned below topBar — never overlaps ArUco box */}
+      <View style={[styles.tipsStrip, { top: Math.max(insets.top + 68, 78) }]} pointerEvents="none">
         {CAPTURE_TIPS.map((tip) => (
-          <View key={tip.text} style={styles.tipRow}>
-            <Ionicons name={tip.icon} size={13} color="#5EEAD4" />
-            <Text style={styles.tipLabel}>{tip.text}</Text>
+          <View key={tip.text} style={styles.tipChip}>
+            <Ionicons name={tip.icon} size={11} color="#5EEAD4" />
+            <Text style={styles.tipLabel} numberOfLines={1}>{tip.text}</Text>
           </View>
         ))}
       </View>
@@ -191,7 +219,7 @@ export const CameraScanScreen = ({ navigation }: Props) => {
         </View>
       )}
 
-      {/* Bottom Shutter Section */}
+      {/* Bottom Shutter & Gallery Section */}
       <View style={[styles.bottomBar, { bottom: Math.max(insets.bottom + 20, 36) }]}>
         <View style={styles.guidancePill}>
           <Ionicons name="information-circle-outline" size={14} color="#CBD5E1" />
@@ -200,20 +228,36 @@ export const CameraScanScreen = ({ navigation }: Props) => {
           </Text>
         </View>
 
-        <TouchableOpacity
-          style={[styles.shutterButton, capturing && styles.shutterButtonCapturing]}
-          onPress={takePicture}
-          disabled={capturing}
-          activeOpacity={0.8}
-        >
-          <View style={styles.shutterInner}>
-            {capturing ? (
-              <ActivityIndicator size="small" color={Colors.white} />
-            ) : (
-              <Ionicons name="camera" size={24} color={Colors.white} />
-            )}
-          </View>
-        </TouchableOpacity>
+        <View style={styles.shutterRow}>
+          <TouchableOpacity
+            style={styles.gallerySideBtn}
+            onPress={pickFromGallery}
+            disabled={capturing}
+            activeOpacity={0.8}
+            accessibilityLabel={t.chooseFromGallery || 'Choose photo from gallery'}
+          >
+            <Ionicons name="images-outline" size={22} color={Colors.white} />
+            <Text style={styles.gallerySideText}>{t.gallery || 'Gallery'}</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[styles.shutterButton, capturing && styles.shutterButtonCapturing]}
+            onPress={takePicture}
+            disabled={capturing}
+            activeOpacity={0.8}
+            accessibilityLabel="Capture foot photograph"
+          >
+            <View style={styles.shutterInner}>
+              {capturing ? (
+                <ActivityIndicator size="small" color={Colors.white} />
+              ) : (
+                <Ionicons name="camera" size={24} color={Colors.white} />
+              )}
+            </View>
+          </TouchableOpacity>
+
+          <View style={styles.gallerySideSpacer} />
+        </View>
       </View>
     </View>
   );
@@ -292,31 +336,53 @@ const styles = StyleSheet.create({
   topCenter: { flex: 1, alignItems: 'center', paddingHorizontal: 8 },
   topTitle: { color: Colors.white, fontSize: 14, fontWeight: '800' },
   topSubtitle: { color: 'rgba(255,255,255,0.75)', fontSize: 10, fontWeight: '600', marginTop: 2, textAlign: 'center' },
-  tipsPanel: {
+  tipsStrip: {
     position: 'absolute',
-    top: 124,
-    right: 14,
-    backgroundColor: 'rgba(2, 6, 23, 0.78)',
-    borderRadius: 12,
-    padding: 10,
+    left: 12,
+    right: 12,
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'center',
     gap: 6,
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.12)',
     zIndex: 10,
-    maxWidth: 175,
   },
-  tipsHeader: {
-    color: '#94A3B8',
-    fontSize: 9,
-    fontWeight: '900',
-    letterSpacing: 0.8,
-  },
-  tipRow: {
+  tipChip: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 4,
+    backgroundColor: 'rgba(2, 6, 23, 0.72)',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.14)',
   },
-  tipLabel: { color: '#E2E8F0', fontSize: 10, fontWeight: '700', flexShrink: 1 },
+  tipLabel: { color: '#E2E8F0', fontSize: 9.5, fontWeight: '700' },
+  shutterRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 24,
+  },
+  gallerySideBtn: {
+    width: 60,
+    height: 54,
+    borderRadius: 16,
+    backgroundColor: 'rgba(15, 23, 42, 0.78)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.22)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 2,
+  },
+  gallerySideText: {
+    color: Colors.white,
+    fontSize: 9.5,
+    fontWeight: '700',
+  },
+  gallerySideSpacer: {
+    width: 60,
+  },
   bottomBar: {
     position: 'absolute',
     left: 0,

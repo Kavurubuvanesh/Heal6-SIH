@@ -219,6 +219,8 @@ export const submitPatientDiagnostic = async (imageFileOrPayload, clinicalDataAr
     depth: clinicalData.isDeep ? 'deep_ulcer_or_bone' : 'superficial',
     has_infection: false,
     has_neuropathy: clinicalData.hasNeuropathy ?? false,
+    consentAccepted: Boolean(clinicalData.consentAccepted ?? true),
+    consentVersion: clinicalData.consentVersion || '2026-12-v1',
     area: 'unknown',
     symptomFlags: {
       swelling: false,
@@ -471,6 +473,61 @@ export const bookPatientAppointment = async ({
   }
 
   return await response.json();
+};
+
+export const logoutPatientWebSession = async () => {
+  const token = getPatientSessionToken();
+  if (token) {
+    try {
+      await fetchWithTimeout(`${API_BASE_URL}/api/v1/auth/logout`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      }, 6000);
+    } catch {
+      // Best-effort server revocation
+    }
+  }
+  setPatientSessionToken(null);
+  setSavedWebPatientUser(null);
+  clearActiveWebReportState();
+};
+
+export const deleteWalkinReport = async (reportNumber, accessCode = '') => {
+  const token = getPatientSessionToken();
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  const cleanRep = String(reportNumber || '').trim().toUpperCase();
+  const cleanCode = String(accessCode || '').trim().toUpperCase();
+
+  const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/screenings/walkin/${encodeURIComponent(cleanRep)}`, {
+    method: 'DELETE',
+    headers,
+    body: JSON.stringify(cleanCode ? { accessCode: cleanCode } : {}),
+  }, 20000);
+  if (!response.ok) {
+    throw new Error(await extractJsonError(response, 'Could not delete walk-in screening report.'));
+  }
+  const data = await response.json();
+  clearActiveWebReportState();
+  setPatientSessionToken(null);
+  return data;
+};
+
+export const deleteAuthenticatedAccount = async () => {
+  const token = getPatientSessionToken();
+  if (!token) throw new Error('Please sign in to delete your account.');
+  const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/auth/account`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${token}` },
+  }, 20000);
+  if (!response.ok) {
+    throw new Error(await extractJsonError(response, 'Could not delete account.'));
+  }
+  const data = await response.json();
+  setPatientSessionToken(null);
+  setSavedWebPatientUser(null);
+  clearActiveWebReportState();
+  return data;
 };
 
 export const checkBackendHealth = async () => {

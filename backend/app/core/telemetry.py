@@ -134,3 +134,19 @@ class ClinicalObservabilityRegistry:
 
 
 clinical_telemetry = ClinicalObservabilityRegistry()
+
+
+def capture_server_exception(exc: BaseException, context: Dict[str, Any] | None = None) -> None:
+    """Forwards caught 500/unhandled server exceptions to Sentry when SENTRY_DSN is configured."""
+    try:
+        from app.core.config import settings
+        if not settings.SENTRY_DSN:
+            return
+        import sentry_sdk
+        with sentry_sdk.push_scope() as scope:
+            if context:
+                for k, v in context.items():
+                    scope.set_tag(str(k), str(v))
+            sentry_sdk.capture_exception(exc)
+    except Exception:
+        pass

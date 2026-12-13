@@ -10,7 +10,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Optional, Tuple, Dict, Any
 
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile, Request
+from fastapi import APIRouter, Body, Depends, File, Form, Header, HTTPException, Query, UploadFile, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
 from pydantic import BaseModel
@@ -20,6 +20,7 @@ import numpy as np
 
 from app.core.config import settings
 from app.db.patient_db import (
+    delete_walkin_report_data,
     execute,
     fetchall,
     fetchone,
@@ -45,6 +46,7 @@ from app.core.security import (
     resolve_doctor_from_token,
     extract_bearer_token,
     decode_access_token,
+    revoke_token_sync,
 )
 from app.ml_engine.inference import predict_wound
 from app.ml_engine.segmentation_inference import predict_wound_mask
@@ -589,23 +591,39 @@ async def create_screening(
     else:
         access_code_hash = None
 
-    # 7. Store compact report record in unified DB (portable relative image key + no duplicate giant base64 copies)
+    # 7. Store compact report record in unified DB (portable relative image key + persisted consent timestamp)
+    consent_accepted_flag = bool(clinical.get('consentAccepted') or clinical.get('consent_accepted'))
+    consent_version = str(clinical.get('consentVersion') or clinical.get('consent_version') or ('2026-12-v1' if consent_accepted_flag else '')).strip()[:64]
+    consent_accepted_at = now.isoformat() if consent_accepted_flag else ''
+
     db_payload = json.loads(json.dumps(payload))
     db_payload.pop('sessionToken', None)
     db_payload.pop('lookupCode', None)
+    if consent_accepted_at:
+        db_payload['consentAcceptedAt'] = consent_accepted_at
+        db_payload['consentVersion'] = consent_version
     try:
         await run_in_threadpool(
             execute,
             '''INSERT INTO mobile_reports(user_id, report_number, assessment_id, patient_identifier,
-                                         generated_at, image_path, latitude, longitude, access_code_hash, payload_json)
-               VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                                         generated_at, image_path, latitude, longitude, access_code_hash,
+                                         consent_accepted_at, consent_version, payload_json)
+               VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
             (effective_user_id, report_number, assessment_id, patient_identifier, now.isoformat(),
-             rel_image_key, latitude, longitude, access_code_hash, json.dumps(db_payload))
+             rel_image_key, latitude, longitude, access_code_hash,
+             consent_accepted_at, consent_version, json.dumps(db_payload))
         )
     except Exception:
         raise HTTPException(
             status_code=500,
             detail="Failed to persist clinical screening report."
+        )
+    if consent_accepted_at and effective_user_id is None:
+        await run_in_threadpool(
+            record_audit_event,
+            "web_patient", patient_identifier, str(clinical.get("name") or ""),
+            "WALKIN_CONSENT_ACCEPTED", "consent", report_number,
+            {"version": consent_version}, request.client.host if request.client else "",
         )
 
     # 8. Real-time Hospital Doctor Queue Ingestion & Event Bus Broadcast
@@ -787,6 +805,103 @@ async def lookup_walkin_screening(body: ScreeningLookupRequest, request: Request
         request.client.host if request.client else "",
     )
     return item
+
+
+class WalkinDeleteRequest(BaseModel):
+    accessCode: Optional[str] = None
+    access_code: Optional[str] = None
+
+
+@router.delete('/screenings/walkin/{report_number}', summary="Permanently Delete Walk-In Patient Screening PHI")
+async def delete_walkin_screening(
+    report_number: str,
+    request: Request,
+    access_code: Optional[str] = Query(default=None),
+    body: Optional[WalkinDeleteRequest] = Body(default=None),
+    authorization: Optional[str] = Header(default=None),
+    web_scope: Optional[Dict[str, Any]] = Depends(get_optional_web_patient_scope),
+):
+    """
+    Allows walk-in Patient Web users to permanently erase their screening report, wound photo,
+    generated PDF, clinician review records, and unlinked walk-in clinical chart.
+    Authorized via EITHER:
+      - scoped `web_patient` Bearer token for that patient_identifier, OR
+      - the 6-character walk-in `accessCode` issued when the scan was submitted.
+    """
+    rep_clean = (report_number or "").strip().upper()
+    if not _REPORT_NUMBER_RE.match(rep_clean):
+        raise HTTPException(status_code=400, detail="Invalid report number format.")
+
+    row = await run_in_threadpool(
+        fetchone,
+        "SELECT report_number, user_id, patient_identifier, access_code_hash FROM mobile_reports WHERE UPPER(report_number) = ? LIMIT 1",
+        (rep_clean,),
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Screening report not found.")
+    if row["user_id"] is not None:
+        raise HTTPException(
+            status_code=403,
+            detail="This report belongs to a registered mobile account. Please sign in and use Delete Account.",
+        )
+
+    pid = str(row["patient_identifier"] or "").strip()
+    authorized = False
+    if web_scope and str(web_scope.get("patient_id") or "").strip().lower() == pid.lower():
+        authorized = True
+
+    supplied_code = (
+        access_code
+        or (body.accessCode if body else None)
+        or (body.access_code if body else None)
+        or ""
+    ).strip()
+    if not authorized and supplied_code and row["access_code_hash"]:
+        expected_hash = _hash_lookup_code(row["report_number"], supplied_code)
+        if hmac.compare_digest(expected_hash, str(row["access_code_hash"])):
+            authorized = True
+
+    if not authorized:
+        raise HTTPException(
+            status_code=403,
+            detail="Provide either your active walk-in session or the valid 6-character Access Code to delete this report.",
+        )
+
+    summary = await run_in_threadpool(delete_walkin_report_data, row["report_number"])
+    deleted_charts = 0
+    if summary.get("deleteClinicalChart") and pid:
+        from sqlalchemy import select as sa_select
+        from app.db.models.patient import Patient as OrmPatient
+        try:
+            async with AsyncSessionLocal() as session:
+                res = await session.execute(sa_select(OrmPatient).where(OrmPatient.id == pid))
+                pat_obj = res.scalar_one_or_none()
+                if pat_obj is not None:
+                    await session.delete(pat_obj)
+                    deleted_charts = 1
+                await session.commit()
+        except Exception as sa_err:
+            print(f"⚠️ [WALKIN DELETE] Clinical chart cleanup notice: {sa_err}")
+
+    token = extract_bearer_token(authorization)
+    if token and web_scope:
+        await run_in_threadpool(revoke_token_sync, token, "web_patient", pid)
+
+    await run_in_threadpool(
+        record_audit_event,
+        "web_patient", pid, "",
+        "WALKIN_PHI_DELETED", "report", row["report_number"],
+        {"deletedFiles": summary.get("deletedFiles", 0), "deletedClinicalCharts": deleted_charts},
+        request.client.host if request.client else "",
+    )
+    return {
+        "success": True,
+        "deleted": True,
+        "reportNumber": row["report_number"],
+        "deletedFiles": summary.get("deletedFiles", 0),
+        "deletedAppointments": summary.get("deletedAppointments", 0),
+        "deletedClinicalCharts": deleted_charts,
+    }
 
 
 @router.get('/reports', summary="List Screening Reports for Current Patient")

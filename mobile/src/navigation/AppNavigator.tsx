@@ -1,5 +1,6 @@
 import React from 'react';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { getFocusedRouteNameFromRoute } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { Ionicons } from '@expo/vector-icons';
@@ -43,30 +44,38 @@ function MainTabNavigator() {
   const { language } = useApp();
   const t = getDictionary(language);
 
-  return <Tab.Navigator screenOptions={({ route }) => ({
-    headerShown: false,
-    tabBarActiveTintColor: Colors.primaryTeal,
-    tabBarInactiveTintColor: Colors.textMuted,
-    tabBarLabelStyle: { fontSize: 11, fontWeight: '700', marginBottom: insets.bottom > 0 ? 0 : 3 },
-    tabBarStyle: {
-      height: 58 + bottomPadding,
-      paddingTop: 6,
-      paddingBottom: bottomPadding,
-      borderTopColor: Colors.border,
-      backgroundColor: Colors.white,
-      elevation: 8,
-      shadowColor: '#000',
-      shadowOffset: { width: 0, height: -2 },
-      shadowOpacity: 0.06,
-      shadowRadius: 4,
-    },
-    tabBarIcon: ({ color, size }) => {
-      const icon: keyof typeof Ionicons.glyphMap = route.name === ROUTES.HOME ? 'home-outline' : route.name === ROUTES.SCAN ? 'camera-outline' : route.name === ROUTES.HISTORY ? 'document-text-outline' : route.name === ROUTES.GUIDE ? 'book-outline' : 'person-outline';
-      return <Ionicons name={icon} size={size} color={color}/>;
-    },
-  })}>
+  const baseTabBarStyle = {
+    height: 58 + bottomPadding,
+    paddingTop: 6,
+    paddingBottom: bottomPadding,
+    borderTopColor: Colors.border,
+    backgroundColor: Colors.white,
+    elevation: 8,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: -2 },
+    shadowOpacity: 0.06,
+    shadowRadius: 4,
+  };
+
+  return <Tab.Navigator screenOptions={({ route }) => {
+    const focusedChild = route.name === ROUTES.SCAN ? getFocusedRouteNameFromRoute(route) : undefined;
+    const hideTabBar =
+      focusedChild === ROUTES.CAMERA_SCAN || focusedChild === ROUTES.ANALYSIS_LOADING;
+
+    return {
+      headerShown: false,
+      tabBarActiveTintColor: Colors.primaryTeal,
+      tabBarInactiveTintColor: Colors.textMuted,
+      tabBarLabelStyle: { fontSize: 11, fontWeight: '700', marginBottom: insets.bottom > 0 ? 0 : 3 },
+      tabBarStyle: hideTabBar ? { display: 'none' } : baseTabBarStyle,
+      tabBarIcon: ({ color, size }) => {
+        const icon: keyof typeof Ionicons.glyphMap = route.name === ROUTES.HOME ? 'home-outline' : route.name === ROUTES.SCAN ? 'camera-outline' : route.name === ROUTES.HISTORY ? 'document-text-outline' : route.name === ROUTES.GUIDE ? 'book-outline' : 'person-outline';
+        return <Ionicons name={icon} size={size} color={color}/>;
+      },
+    };
+  }}>
     <Tab.Screen name={ROUTES.HOME} component={HomeScreen} options={{ tabBarLabel: t.home || 'Home' }}/>
-    <Tab.Screen name={ROUTES.SCAN} component={ScanStackNavigator} options={{ unmountOnBlur: true, tabBarLabel: t.scan || 'Scan' }}/>
+    <Tab.Screen name={ROUTES.SCAN} component={ScanStackNavigator} options={{ tabBarLabel: t.scan || 'Scan' }}/>
     <Tab.Screen name={ROUTES.HISTORY} component={PatientHistoryScreen} options={{ tabBarLabel: t.reports || 'Reports' }}/>
     <Tab.Screen name={ROUTES.GUIDE} component={GuideScreen} options={{ tabBarLabel: t.guide || 'Guide' }}/>
     <Tab.Screen name={ROUTES.PROFILE} component={ProfileScreen} options={{ tabBarLabel: t.profile || 'Profile' }}/>

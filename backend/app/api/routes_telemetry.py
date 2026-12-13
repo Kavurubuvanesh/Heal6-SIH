@@ -3,14 +3,16 @@ Routes for Zero-Trust Clinical Observability & Prometheus Metrics
 Phase 14: Enterprise APM
 """
 
+import hmac
 import time
-from typing import Dict, Any
-from fastapi import APIRouter, Depends, Response
+from typing import Dict, Any, Optional
+from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from fastapi.concurrency import run_in_threadpool
 from PIL import Image
 import numpy as np
 
-from app.core.security import get_current_doctor
+from app.core.config import settings
+from app.core.security import get_current_doctor, extract_bearer_token, resolve_doctor_from_token
 from app.core.telemetry import clinical_telemetry
 from app.ml_engine.inference import predict_wound
 from app.ml_engine.segmentation_inference import predict_wound_mask
@@ -21,8 +23,33 @@ from app.db.patient_db import fetchone
 router = APIRouter(tags=["Enterprise Observability"])
 
 
+async def _authorize_metrics_scraper(authorization: Optional[str] = Header(default=None)) -> str:
+    """
+    Allows Prometheus/Grafana monitoring scrapers to authenticate with a dedicated
+    `METRICS_SCRAPE_TOKEN` Bearer token without needing clinician credentials,
+    while still allowing authenticated clinicians to inspect `/metrics`.
+    """
+    token = extract_bearer_token(authorization)
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Metrics authentication required (Bearer METRICS_SCRAPE_TOKEN or clinician JWT).",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if settings.METRICS_SCRAPE_TOKEN and hmac.compare_digest(token, settings.METRICS_SCRAPE_TOKEN):
+        return "metrics_scraper"
+    doctor = await run_in_threadpool(resolve_doctor_from_token, token)
+    if doctor is not None:
+        return f"doctor:{doctor['email']}"
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid metrics scraper token or clinician session.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
 @router.get("/metrics")
-async def prometheus_metrics(doctor: Dict[str, Any] = Depends(get_current_doctor)):
+async def prometheus_metrics(_actor: str = Depends(_authorize_metrics_scraper)):
     """
     Authenticated Prometheus scraper endpoint providing OpenMetrics text format.
     """

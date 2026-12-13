@@ -2,23 +2,83 @@ import asyncio
 import json
 import logging
 import time
-from typing import List, Dict, Any, Set
+from typing import List, Dict, Any, Optional, Set
 from fastapi import WebSocket, WebSocketDisconnect
 
+from app.core.config import settings
+
 logger = logging.getLogger("heal6.event_bus")
+_REDIS_CHANNEL = "heal6:triage_events"
+
 
 class EventBus:
     """
-    Enterprise In-Memory Event Bus & Connection Manager.
-    Coordinates bidirectional WebSockets and Server-Sent Events (SSE)
-    for sub-50ms clinical telemetry streaming.
+    Enterprise Real-Time Event Bus & Connection Manager.
+    Coordinates bidirectional WebSockets and Server-Sent Events (SSE) for sub-50ms clinical
+    telemetry streaming. Automatically fans out across multiple Uvicorn workers via Redis
+    Pub/Sub when `REDIS_URL` is configured, with seamless in-memory fallback locally.
     """
     def __init__(self):
-        # Active WebSocket connections
         self.active_websockets: Set[WebSocket] = set()
-        # Active SSE Subscriber Queues
         self.sse_queues: Set[asyncio.Queue] = set()
         self._lock = asyncio.Lock()
+        self._redis_pub = None
+        self._redis_sub_task: Optional[asyncio.Task] = None
+        self._redis_enabled = False
+
+    async def start_redis_subscriber(self) -> None:
+        """Starts background Redis Pub/Sub fanout listener if REDIS_URL is configured."""
+        if not settings.REDIS_URL or self._redis_sub_task is not None:
+            return
+        try:
+            import redis.asyncio as aioredis
+            self._redis_pub = aioredis.from_url(settings.REDIS_URL, decode_responses=True)
+            await self._redis_pub.ping()
+            self._redis_enabled = True
+
+            async def _listen_loop():
+                sub_client = aioredis.from_url(settings.REDIS_URL, decode_responses=True)
+                pubsub = sub_client.pubsub()
+                await pubsub.subscribe(_REDIS_CHANNEL)
+                try:
+                    async for raw_msg in pubsub.listen():
+                        if raw_msg and raw_msg.get("type") == "message":
+                            data_str = raw_msg.get("data")
+                            if isinstance(data_str, str):
+                                await self._dispatch_local_json(data_str)
+                except asyncio.CancelledError:
+                    pass
+                except Exception as err:
+                    logger.warning(f"Redis Pub/Sub listener stopped: {err}")
+                finally:
+                    try:
+                        await pubsub.unsubscribe(_REDIS_CHANNEL)
+                        await sub_client.aclose()
+                    except Exception:
+                        pass
+
+            self._redis_sub_task = asyncio.create_task(_listen_loop())
+            logger.info("EventBus Redis Pub/Sub multi-worker fanout enabled.")
+        except Exception as err:
+            logger.warning(f"EventBus Redis Pub/Sub unavailable, using local single-worker mode: {err}")
+            self._redis_enabled = False
+            self._redis_pub = None
+
+    async def stop_redis_subscriber(self) -> None:
+        if self._redis_sub_task is not None:
+            self._redis_sub_task.cancel()
+            try:
+                await self._redis_sub_task
+            except Exception:
+                pass
+            self._redis_sub_task = None
+        if self._redis_pub is not None:
+            try:
+                await self._redis_pub.aclose()
+            except Exception:
+                pass
+            self._redis_pub = None
+        self._redis_enabled = False
 
     async def connect_ws(self, websocket: WebSocket):
         """Accepts and registers a new clinician WebSocket connection."""
@@ -55,18 +115,8 @@ class EventBus:
             self.sse_queues.discard(queue)
         logger.info(f"📡 [SSE UNREGISTER] SSE stream client disconnected. Total: {len(self.sse_queues)}")
 
-    async def broadcast(self, event_type: str, payload: Dict[str, Any]):
-        """
-        Broadcasts a structured event payload across all active WebSockets
-        and SSE subscriber queues simultaneously without holding locks across I/O.
-        """
-        message = {
-            "type": event_type,
-            "data": payload,
-            "timestamp": time.time()
-        }
-        json_str = json.dumps(message)
-
+    async def _dispatch_local_json(self, json_str: str):
+        """Dispatches a serialized JSON frame to all local WebSocket and SSE subscribers."""
         # 1. Dispatch to WebSockets outside lock
         async with self._lock:
             ws_targets = list(self.active_websockets)
@@ -102,6 +152,25 @@ class EventBus:
 
             for dead_queue in disconnected_sse:
                 self.sse_queues.discard(dead_queue)
+
+    async def broadcast(self, event_type: str, payload: Dict[str, Any]):
+        """
+        Broadcasts a structured event payload across all active WebSockets
+        and SSE subscriber queues simultaneously (across workers when Redis is enabled).
+        """
+        message = {
+            "type": event_type,
+            "data": payload,
+            "timestamp": time.time()
+        }
+        json_str = json.dumps(message)
+        if self._redis_enabled and self._redis_pub is not None:
+            try:
+                await self._redis_pub.publish(_REDIS_CHANNEL, json_str)
+                return
+            except Exception as err:
+                logger.warning(f"Redis publish failed, falling back to local broadcast: {err}")
+        await self._dispatch_local_json(json_str)
 
     @staticmethod
     def _compact_patient_for_stream(patient_record: dict) -> dict:

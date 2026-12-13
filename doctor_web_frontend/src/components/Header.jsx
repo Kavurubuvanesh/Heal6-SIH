@@ -103,7 +103,7 @@ export default function Header({
   const formattedLocation = formatMetaValue(patient.locationLabel)
 
   return (
-    <header className="px-4 sm:px-6 py-3.5 sticky top-0 z-20 transition-all duration-300 bg-[#f4f8f5]/90 dark:bg-[#0e120f]/90 backdrop-blur-xl border-b border-[#12464e]/10 dark:border-[#223229]">
+    <header className="px-4 sm:px-6 py-3.5 md:sticky md:top-0 z-20 transition-all duration-300 bg-[#f4f8f5]/90 dark:bg-[#0e120f]/90 backdrop-blur-xl border-b border-[#12464e]/10 dark:border-[#223229]">
       {/* Patient Header Card */}
       <div className="w-full rounded-2xl bg-white/90 dark:bg-[#141c17]/95 border border-slate-200/90 dark:border-[#223229] p-3.5 sm:p-4 shadow-sm flex flex-col gap-3">
 
@@ -172,15 +172,16 @@ export default function Header({
               </div>
             </div>
 
-            {/* Reset button */}
+            {/* Refresh live patient data without resetting active selection */}
             <button
               onClick={onReset}
               disabled={isAnalyzing}
               className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white bg-slate-100/90 dark:bg-[#0e120f]/80 border border-slate-200 dark:border-white/10 hover:border-slate-400 dark:hover:border-white/20 rounded-xl transition-all shadow-2xs disabled:opacity-50 cursor-pointer"
-              title="Reset Form to Defaults"
+              title="Refresh live chart and queue data"
+              aria-label="Refresh chart data"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isAnalyzing ? 'animate-spin' : ''}`} />
-              <span>Reset</span>
+              <span>Refresh</span>
             </button>
 
             {/* Primary CTA: Clinical Report */}

@@ -229,6 +229,19 @@ ${ref?.clinicalNotes || clinicalNotes}`
     onClose()
   }
 
+  useEffect(() => {
+    if (!isOpen) return
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        setDispatchedReferral(null)
+        setErrorMsg('')
+        onClose?.()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [isOpen, onClose])
+
   const priorityMeta = {
     stat: {
       label: 'Immediate STAT (< 24h)',
@@ -251,8 +264,17 @@ ${ref?.clinicalNotes || clinicalNotes}`
   }
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-900/65 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto animate-fadeIn">
-      <div className="bg-white dark:bg-[#0e1511] rounded-3xl max-w-2xl w-full border border-[#12464e]/15 dark:border-[#223229] shadow-2xl overflow-hidden flex flex-col my-6 max-h-[92vh]">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Vascular Specialist Referral"
+      onClick={handleClose}
+      className="fixed inset-0 z-50 bg-slate-900/65 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto animate-fadeIn"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="bg-white dark:bg-[#0e1511] rounded-3xl max-w-2xl w-full border border-[#12464e]/15 dark:border-[#223229] shadow-2xl overflow-hidden flex flex-col my-6 max-h-[92vh]"
+      >
         {/* Luxury Portal-Matched Header */}
         <div className="bg-gradient-to-r from-[#0f3d44] via-[#12464e] to-[#17555f] dark:from-[#0b130f] dark:to-[#13221a] text-white px-6 py-4 flex flex-wrap items-center justify-between gap-3 border-b border-white/10">
           <div className="flex items-center gap-3">

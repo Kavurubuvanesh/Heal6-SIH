@@ -4,7 +4,6 @@ import {
   ChartDonut,
   Translate,
   HourglassHigh,
-  CaretRight,
   FilePdf,
   DownloadSimple
 } from '@phosphor-icons/react'
@@ -73,13 +72,13 @@ export default function DiagnosticVisuals({ data, onOpenToolkit }) {
             : 'The image on the right shows our AI segmentation map overlaid on your original scan, highlighting active tissue boundaries.'}
         </p>
 
-        <div className="grid grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div className="space-y-2">
             <div className="text-xs font-semibold text-center text-gray-500 uppercase">Original Scan</div>
-            <div className="relative w-full aspect-square bg-gray-100 rounded-lg flex items-center justify-center border-2 border-gray-200 overflow-hidden shadow-inner">
+            <div className="relative w-full aspect-square bg-slate-950 rounded-lg flex items-center justify-center border-2 border-gray-200 overflow-hidden shadow-inner">
               <img
                 src={data.originalImage || fallbackImg}
-                className="w-full h-full object-cover"
+                className="w-full h-full object-contain"
                 alt="Original Patient Foot Scan"
               />
             </div>
@@ -89,17 +88,17 @@ export default function DiagnosticVisuals({ data, onOpenToolkit }) {
             <div className="text-xs font-semibold text-center text-heal6-coral uppercase">
               {isIntact ? 'Intact Epithelium Verified' : 'AI Label Overlap'}
             </div>
-            <div className="relative w-full aspect-square bg-gray-100 rounded-lg flex items-center justify-center border-2 border-heal6-coral overflow-hidden shadow-inner">
+            <div className="relative w-full aspect-square bg-slate-950 rounded-lg flex items-center justify-center border-2 border-heal6-coral overflow-hidden shadow-inner">
               <img
                 src={data.originalImage || fallbackImg}
-                className="absolute inset-0 w-full h-full object-cover"
+                className="absolute inset-0 w-full h-full object-contain"
                 alt="Scan Base"
               />
 
               {!isIntact && data.aiMaskImage && (
                 <img
                   src={data.aiMaskImage}
-                  className="absolute inset-0 w-full h-full object-cover mix-blend-screen opacity-90 transition-opacity duration-300"
+                  className="absolute inset-0 w-full h-full object-contain mix-blend-screen opacity-90 transition-opacity duration-300"
                   alt="AI Infection Heatmap"
                   onError={(e) => {
                     e.target.style.display = 'none'
@@ -167,19 +166,17 @@ export default function DiagnosticVisuals({ data, onOpenToolkit }) {
             <p className="text-xs text-gray-600">Based on AI area mapping & IWGDF protocols</p>
           </div>
         </div>
-        <div className="mt-4 flex items-center justify-between border-t border-heal6-teal/20 pt-4">
-          <div className="text-center">
-            <p className="text-xs text-gray-500">Current Assessment</p>
-            <p className="font-bold text-gray-900 text-sm truncate max-w-[120px]">{data.currentPhase}</p>
+        <div className="mt-4 grid grid-cols-1 sm:grid-cols-3 gap-3 border-t border-heal6-teal/20 pt-4">
+          <div className="text-center bg-white/70 rounded-lg p-2.5 border border-heal6-teal/15">
+            <p className="text-[11px] text-gray-500">Current Assessment</p>
+            <p className="font-bold text-gray-900 text-sm truncate">{data.currentPhase}</p>
           </div>
-          <CaretRight weight="bold" className="text-heal6-teal" />
-          <div className="text-center">
-            <p className="text-xs text-gray-500">Estimated Duration</p>
-            <p className="font-bold text-heal6-dark text-base">{data.healingEstimate}</p>
+          <div className="text-center bg-white/70 rounded-lg p-2.5 border border-heal6-teal/15">
+            <p className="text-[11px] text-gray-500">Estimated Duration</p>
+            <p className="font-bold text-heal6-dark text-sm sm:text-base">{data.healingEstimate}</p>
           </div>
-          <CaretRight weight="bold" className="text-heal6-teal hidden sm:block" />
-          <div className="text-center hidden sm:block">
-            <p className="text-xs text-gray-500">Next Review</p>
+          <div className="text-center bg-white/70 rounded-lg p-2.5 border border-heal6-teal/15">
+            <p className="text-[11px] text-gray-500">Next Review</p>
             <p className="font-bold text-gray-900 text-sm">{data.followUpDate || defaultFollowUpCadence}</p>
           </div>
         </div>

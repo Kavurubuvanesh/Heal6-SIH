@@ -710,8 +710,10 @@ async def analyze_wound(
         raise
     except Exception as e:
         import traceback
+        from app.core.telemetry import capture_server_exception
         traceback.print_exc()
         print(f"❌ [SINBAD ERROR] {e}", flush=True)
+        capture_server_exception(e, {"route": "/api/v1/sinbad/analyze-wound"})
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Clinical wound analysis pipeline encountered an internal error. Please retry."

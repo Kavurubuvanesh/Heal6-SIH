@@ -3,6 +3,7 @@ import React, { useState } from 'react';
 export default function IntakeScreen({ onSubmit, isAnalyzing }) {
   const [imageFile, setImageFile] = useState(null);
   const [imagePreview, setImagePreview] = useState(null);
+  const [formError, setFormError] = useState('');
   const [clinicalData, setClinicalData] = useState({
     name: '',
     age: '55',
@@ -20,6 +21,7 @@ export default function IntakeScreen({ onSubmit, isAnalyzing }) {
       const file = e.target.files[0];
       setImageFile(file);
       setImagePreview(URL.createObjectURL(file));
+      setFormError('');
     }
   };
 
@@ -35,9 +37,10 @@ export default function IntakeScreen({ onSubmit, isAnalyzing }) {
   const handleSubmit = (e) => {
     e.preventDefault();
     if (!imageFile) {
-      alert("A clinical image capture is required.");
+      setFormError('Please upload or capture a clear foot photograph before submitting.');
       return;
     }
+    setFormError('');
     onSubmit(imageFile, clinicalData);
   };
 
@@ -57,6 +60,11 @@ export default function IntakeScreen({ onSubmit, isAnalyzing }) {
         <h2 className="text-2xl font-bold text-slate-800 mb-6 text-center">Clinical Intake Portal</h2>
 
         <form onSubmit={handleSubmit} className="space-y-6">
+          {formError && (
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-bold">
+              {formError}
+            </div>
+          )}
           {/* Patient Demographics */}
           <div className="grid grid-cols-2 gap-3 bg-slate-50 p-4 rounded-xl border border-slate-100">
             <div className="col-span-2">

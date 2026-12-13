@@ -56,6 +56,12 @@
         }
       ],
       [
+        "expo-image-picker",
+        {
+          "photosPermission": "Heal6 accesses your photo library only when you select an existing foot photograph for screening."
+        }
+      ],
+      [
         "expo-location",
         {
           "locationWhenInUsePermission": "Heal6 uses location only when available to associate a screening with its capture context."

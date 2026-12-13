@@ -27,8 +27,11 @@ export default function EmergencyAlert({ onOpenSchedule, onOpenRx, onOpenCare, o
         </div>
 
         <h2 className="text-sm font-bold text-gray-500 uppercase tracking-widest mb-1">Emergency Level</h2>
-        <div className="text-3xl font-extrabold tracking-tight" style={{ color: data?.triageColor }}>
+        <div className="text-2xl sm:text-3xl font-extrabold tracking-tight" style={{ color: data?.triageColor }}>
           {data?.triageLabel || "ANALYZING..."}
+        </div>
+        <div className="mt-2 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-100 text-slate-800 text-xs font-mono font-bold">
+          <span>SINBAD Score: {Number(data?.sinbadScore ?? 0)} / 6</span>
         </div>
         <p className="text-xs text-gray-600 mt-2 mb-4">{recommendation}</p>
 

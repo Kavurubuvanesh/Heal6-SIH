@@ -1,11 +1,11 @@
 import React from 'react'
 
-export default function ReportFooter({ data }) {
+export default function ReportFooter({ data, onOpenLegal }) {
   // Use today's dynamic date for the signature line
   const today = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
 
   return (
-    <div className="px-10 pb-10 mt-10 border-t border-gray-200 pt-8 flex flex-col md:flex-row justify-between items-end gap-6 no-print-break">
+    <div className="px-4 sm:px-8 md:px-10 pb-8 sm:pb-10 mt-8 sm:mt-10 border-t border-gray-200 pt-6 sm:pt-8 flex flex-col md:flex-row justify-between items-start md:items-end gap-6 no-print-break">
 
       {/* Dynamic Model Architecture Details */}
       <div className="w-full md:w-1/2">
@@ -18,6 +18,14 @@ export default function ReportFooter({ data }) {
             : 'Preliminary AI screening report — NOT YET REVIEWED BY A PHYSICIAN and NOT a medical diagnosis. Automated visual scores, tissue estimates, and uncalibrated area measurements cannot replace an in-person clinical exam.'}{' '}
           If you experience sudden severe pain, fever, chills, or red streaks spreading from the foot, seek emergency medical care immediately.
         </p>
+        {onOpenLegal && (
+          <div className="mt-3 flex flex-wrap items-center gap-3 text-[11px] font-semibold text-slate-500 no-print">
+            <button type="button" onClick={() => onOpenLegal('/privacy')} className="hover:text-teal-700 underline cursor-pointer">Privacy</button>
+            <button type="button" onClick={() => onOpenLegal('/terms')} className="hover:text-teal-700 underline cursor-pointer">Terms</button>
+            <button type="button" onClick={() => onOpenLegal('/disclaimer')} className="hover:text-teal-700 underline cursor-pointer">Disclaimer</button>
+            <button type="button" onClick={() => onOpenLegal('/account-deletion')} className="text-rose-600 hover:text-rose-700 underline cursor-pointer">Delete My Data</button>
+          </div>
+        )}
       </div>
 
       {/* Dynamic Doctor Signature Block */}

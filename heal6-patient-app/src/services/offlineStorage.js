@@ -85,27 +85,41 @@ export async function getPendingSyncCount() {
 }
 
 /**
- * Marks a record as successfully synchronized with cloud database.
+ * Permanently purges a synced assessment (including its unencrypted local wound photo Blob)
+ * from IndexedDB immediately after cloud upload succeeds so PHI never lingers on disk.
  */
-export async function markAssessmentSynced(id, cloudResponse = null) {
+export async function markAssessmentSynced(id) {
   const db = await openDB()
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, 'readwrite')
     const store = tx.objectStore(STORE_NAME)
-    const getReq = store.get(id)
-
-    getReq.onsuccess = () => {
-      const record = getReq.result
-      if (record) {
-        record.sync_status = 'SYNCED'
-        record.synced_at = new Date().toISOString()
-        record.cloudResponse = cloudResponse
-        store.put(record)
-      }
-      resolve(true)
-    }
-    getReq.onerror = (e) => reject(e.target.error)
+    const delReq = store.delete(id)
+    delReq.onsuccess = () => resolve(true)
+    delReq.onerror = (e) => reject(e.target.error)
   })
+}
+
+/**
+ * Startup hygiene: removes any legacy SYNCED records containing unencrypted photo Blobs.
+ */
+export async function purgeSyncedOfflineRecords() {
+  try {
+    const db = await openDB()
+    return await new Promise((resolve) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite')
+      const store = tx.objectStore(STORE_NAME)
+      const idx = store.index('sync_status')
+      const req = idx.getAllKeys('SYNCED')
+      req.onsuccess = () => {
+        const keys = req.result || []
+        keys.forEach((k) => store.delete(k))
+        resolve(keys.length)
+      }
+      req.onerror = () => resolve(0)
+    })
+  } catch {
+    return 0
+  }
 }
 
 /**

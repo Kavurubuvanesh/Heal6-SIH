@@ -79,9 +79,9 @@ export const AnalysisLoadingScreen = ({ route, navigation }: Props) => {
   };
 
   const STEPS = [
-    { label: 'Preparing photograph & GPS coordinates', icon: 'image-outline' as const },
-    { label: 'Running ConvNeXt + UNet++ AI pipeline', icon: 'hardware-chip-outline' as const },
-    { label: 'Finalizing SINBAD score & clinical report', icon: 'document-text-outline' as const },
+    { label: 'Preparing photograph & visit context', icon: 'image-outline' as const },
+    { label: 'Analyzing foot scan & tissue health', icon: 'hardware-chip-outline' as const },
+    { label: 'Finalizing screening summary & PDF report', icon: 'document-text-outline' as const },
   ];
 
   const subtitles = [

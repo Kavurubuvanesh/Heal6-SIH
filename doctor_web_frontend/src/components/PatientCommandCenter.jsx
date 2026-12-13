@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, Suspense } from 'react'
 import {
   Activity,
   CheckCircle2,
@@ -32,7 +32,6 @@ import {
   Stethoscope,
   Clock
 } from 'lucide-react'
-import WoundDepthVisualizer3D from './WoundDepthVisualizer3D'
 import CraterCrossSectionProfile from './CraterCrossSectionProfile'
 import ClinicalSelect from './ClinicalSelect'
 import {
@@ -40,6 +39,9 @@ import {
   fetchFullReportImageLink,
   fetchReverifyPhotoBlobUrl
 } from '../services/api'
+
+// Lazy-load Three.js 3D viewer so it splits out of the main Doctor Portal bundle
+const WoundDepthVisualizer3D = React.lazy(() => import('./WoundDepthVisualizer3D'))
 
 export default function PatientCommandCenter({
   patient,
@@ -194,6 +196,21 @@ export default function PatientCommandCenter({
     }
   }, [patient?.id, patient?.assessmentId])
 
+  // Close full-resolution image zoom lightbox on Escape
+  useEffect(() => {
+    if (!zoomedPhoto) return
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        if (zoomedPhoto?.isBlob && zoomedPhoto?.src) {
+          URL.revokeObjectURL(zoomedPhoto.src)
+        }
+        setZoomedPhoto(null)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [zoomedPhoto])
+
   if (!patient) {
     return (
       <div className="p-8 max-w-4xl mx-auto text-center">
@@ -335,26 +352,30 @@ export default function PatientCommandCenter({
   const rawImageSrc = patient.originalImage || patient.raw_image_base64 || patient.imageSrc || ''
   const maskImageSrc = isIntactSkin ? '' : (patient.maskImage || patient.aiMaskImage || patient.mask_image_base64 || '')
   const gradcamSrc = patient.gradcamOverlay || patient.gradcamHeatmap || ''
-  const gradcamHotspot = patient.gradcamHotspot || {
-    x: 210,
-    y: 150,
-    normalized_x: 0.525,
-    normalized_y: 0.500
-  }
-  const gradcamPeak = patient.gradcamPeakIntensity
+  const hasRealHotspot = Boolean(
+    gradcamSrc &&
+    patient.gradcamHotspot &&
+    typeof patient.gradcamHotspot.normalized_x === 'number' &&
+    typeof patient.gradcamHotspot.normalized_y === 'number'
+  )
+  const gradcamHotspot = hasRealHotspot ? patient.gradcamHotspot : null
+  const gradcamPeak = patient.gradcamPeakIntensity != null
     ? Math.round(patient.gradcamPeakIntensity * 100)
-    : Math.round(patient.infectionRiskPercent ?? 4.5)
+    : Math.round(patient.infectionRiskPercent ?? 0)
 
-  const tissueBreakdown = patient.tissueBreakdown || (isIntactSkin ? {
+  const hasTissueData = Boolean(
+    patient.tissueBreakdown &&
+    (Number(patient.tissueBreakdown.granulation || 0) > 0 ||
+      Number(patient.tissueBreakdown.slough || 0) > 0 ||
+      Number(patient.tissueBreakdown.necrotic || 0) > 0 ||
+      Number(patient.tissueBreakdown.intact || 0) > 0)
+  )
+  const tissueBreakdown = patient.tissueBreakdown || {
     granulation: 0.0,
     slough: 0.0,
     necrotic: 0.0,
-    intact: 100.0
-  } : {
-    granulation: 45.0,
-    slough: 35.0,
-    necrotic: 20.0
-  })
+    intact: isIntactSkin ? 100.0 : 0.0
+  }
 
   // Resolve 3D Volumetric Depth Metrology parameters dynamically
   const areaVal = Number(patient.woundAreaCm2 ?? 0)
@@ -545,6 +566,9 @@ export default function PatientCommandCenter({
       {/* Universal Full-Resolution Clinical Image Zoom Lightbox */}
       {zoomedPhoto && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={zoomedPhoto.title}
           className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-4"
           onClick={closeZoomLightbox}
         >
@@ -554,9 +578,10 @@ export default function PatientCommandCenter({
               <button
                 type="button"
                 onClick={closeZoomLightbox}
+                aria-label="Close full-resolution photo"
                 className="px-3 py-1 rounded-lg bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 cursor-pointer"
               >
-                Close
+                Close (Esc)
               </button>
             </div>
             {zoomedPhoto.src ? (
@@ -587,6 +612,11 @@ export default function PatientCommandCenter({
               </h3>
             </div>
             <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono font-bold">
+              {scanHistory.length >= 2 && !selectedHistoryVisit && (
+                <span className="px-2.5 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 font-sans text-[10.5px]">
+                  Click a prior visit to compare side-by-side
+                </span>
+              )}
               {areaDeltaFromBaseline !== null && (
                 <span className={`px-2.5 py-0.5 rounded-full border ${
                   areaDeltaFromBaseline <= 0
@@ -635,10 +665,10 @@ export default function PatientCommandCenter({
                       </span>
                       <span className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded ${
                         vScore >= 4
-                          ? 'bg-rose-500/20 text-rose-300'
+                          ? isSelected ? 'bg-rose-500/25 text-rose-200' : 'bg-rose-100 dark:bg-rose-500/20 text-rose-700 dark:text-rose-300'
                           : vScore >= 2
-                          ? 'bg-amber-500/20 text-amber-300'
-                          : 'bg-emerald-500/20 text-emerald-300'
+                          ? isSelected ? 'bg-amber-500/25 text-amber-200' : 'bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300'
+                          : isSelected ? 'bg-emerald-500/25 text-emerald-200' : 'bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
                       }`}>
                         {vScore}/6
                       </span>
@@ -753,13 +783,454 @@ export default function PatientCommandCenter({
       )}
 
       {/* ========================================================= */}
-      {/* PANEL 1: CLINICAL OVERRIDE & HUMAN VALIDATION MANDATE     */}
+      {/* PANEL 1: WOUND VISUALS & UNet++ SEGMENTATION INSPECTOR     */}
       {/* ========================================================= */}
       <div className="w-full spotlight-card glass-panel-luxury rounded-3xl p-5 md:p-6 shadow-xs flex flex-col gap-4">
-        <div className="flex items-center justify-between border-b border-[#12464e]/10 dark:border-[#223229] pb-3">
+        {/* Header with Mode Switcher (Single Line) */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#12464e]/10 dark:border-[#223229] pb-3">
           <div className="flex items-center gap-3">
             <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#12464e] dark:text-[#aceba7] bg-[#aceba7]/15 px-3 py-1 rounded-full border border-[#aceba7]/40">
               Panel 1
+            </span>
+            <h3 className="font-serif-luxury text-base md:text-lg font-normal text-[#12464e] dark:text-white">
+              Wound Visuals, UNet++ Margins & ConvNeXt Grad-CAM
+            </h3>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* 2-Way Diagnostic Layer Selector */}
+            <div className="flex items-center bg-[#12464e]/5 dark:bg-[#15221b] p-1 rounded-2xl border border-[#12464e]/10 dark:border-[#223229]">
+              <button
+                onClick={() => setDiagnosticMode('gradcam')}
+                className={`px-3 py-1 text-xs font-bold rounded-xl flex items-center gap-1.5 transition-all cursor-pointer ${
+                  diagnosticMode === 'gradcam'
+                    ? 'bg-gradient-to-r from-rose-600 to-amber-600 text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-800 dark:hover:text-white'
+                }`}
+              >
+                <Flame className="w-3.5 h-3.5 text-amber-300" />
+                <span>Grad-CAM</span>
+              </button>
+              <button
+                onClick={() => setDiagnosticMode('unet')}
+                className={`px-3 py-1 text-xs font-bold rounded-xl flex items-center gap-1.5 transition-all cursor-pointer ${
+                  diagnosticMode === 'unet'
+                    ? 'bg-[#12464e] dark:bg-[#aceba7] text-white dark:text-[#0e120f] shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-800 dark:hover:text-white'
+                }`}
+              >
+                <Scan className="w-3.5 h-3.5" />
+                <span>UNet++ Mask</span>
+              </button>
+            </div>
+
+            {/* View Mode (Split vs Overlay) */}
+            <div className="flex items-center bg-[#12464e]/5 dark:bg-[#15221b] p-1 rounded-2xl border border-[#12464e]/10 dark:border-[#223229]">
+              <button
+                onClick={() => setViewMode('split')}
+                className={`px-2.5 py-1 text-[11px] font-bold rounded-xl transition-all cursor-pointer ${
+                  viewMode === 'split'
+                    ? 'bg-slate-700 text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                Split
+              </button>
+              <button
+                onClick={() => setViewMode('overlay')}
+                className={`px-2.5 py-1 text-[11px] font-bold rounded-xl transition-all cursor-pointer ${
+                  viewMode === 'overlay'
+                    ? 'bg-slate-700 text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                Overlay
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Main Visuals + Controls Area */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+          {/* Left Column: Real Scanned Images & Overlay Visualizer */}
+          <div className="lg:col-span-7 flex flex-col gap-3">
+            {!rawImageSrc ? (
+              <div className="w-full h-[260px] rounded-2xl bg-slate-100 dark:bg-[#111914] border border-dashed border-slate-300 dark:border-[#223229] flex flex-col items-center justify-center text-center p-6 gap-2">
+                <Scan className="w-8 h-8 text-slate-400" />
+                <p className="text-sm font-bold text-slate-700 dark:text-slate-200">No Clinical Photograph Attached</p>
+                <p className="text-xs text-slate-500 dark:text-slate-400 max-w-sm">
+                  This patient record does not contain a stored wound photograph. Upload a real clinical photo via Intake Assessment to run AI segmentation and Grad-CAM visualization.
+                </p>
+              </div>
+            ) : diagnosticMode === 'gradcam' ? (
+              /* GRAD-CAM SINGLE / SPLIT VIEW */
+              viewMode === 'split' ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  {/* Clean Scan */}
+                  <div className="space-y-1.5">
+                    <span className="text-[10.5px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 block text-center">
+                      Original Macroscopic Scan
+                    </span>
+                    <div
+                      onClick={() => openFullScanLightbox('Original Patient Wound Scan', rawImageSrc)}
+                      title="Click to zoom full resolution"
+                      className="relative w-full aspect-square rounded-2xl bg-slate-950 overflow-hidden border border-slate-200 dark:border-[#223229] shadow-inner flex items-center justify-center group cursor-zoom-in"
+                    >
+                      <img
+                        src={rawImageSrc}
+                        alt="Original Patient Wound Scan"
+                        className="w-full h-full object-contain transition-transform duration-300 group-hover:scale-[1.02]"
+                      />
+                      <span className="absolute top-2 right-2 p-1.5 rounded-lg bg-black/60 text-white opacity-80 group-hover:opacity-100">
+                        <Maximize2 className="w-3.5 h-3.5" />
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* ConvNeXt Grad-CAM Thermal Activation */}
+                  <div className="space-y-1.5">
+                    <span className="text-[10.5px] font-extrabold uppercase tracking-wider text-rose-600 dark:text-rose-400 block text-center">
+                      Deep ConvNeXt-Tiny Heatmap
+                    </span>
+                    <div
+                      onClick={() => openFullScanLightbox('Grad-CAM Activation Map', gradcamSrc || rawImageSrc)}
+                      title="Click to zoom"
+                      className="relative w-full aspect-square rounded-2xl bg-slate-950 overflow-hidden border-2 border-rose-500/50 shadow-lg shadow-rose-500/10 flex items-center justify-center group scanner-target cursor-zoom-in"
+                    >
+                      <img
+                        src={rawImageSrc}
+                        alt="Base Scan"
+                        className="absolute inset-0 w-full h-full object-contain"
+                      />
+                      {showAiBoundary && gradcamSrc && (
+                        <img
+                          src={gradcamSrc}
+                          alt="ConvNeXt Grad-CAM Overlay"
+                          style={{ opacity: maskOpacity / 100 }}
+                          className="absolute inset-0 w-full h-full object-contain mix-blend-screen transition-opacity duration-200"
+                        />
+                      )}
+
+                      {/* Animated Hotspot Reticle — ONLY rendered when genuine backend coordinates exist */}
+                      {showAiBoundary && hasRealHotspot && gradcamHotspot && (
+                        <div
+                          className="absolute pointer-events-none z-20 flex flex-col items-center justify-center transform -translate-x-1/2 -translate-y-1/2"
+                          style={{
+                            left: `${gradcamHotspot.normalized_x * 100}%`,
+                            top: `${gradcamHotspot.normalized_y * 100}%`
+                          }}
+                        >
+                          <span className="w-10 h-10 rounded-full border-2 border-rose-500 animate-ping absolute opacity-70" />
+                          <span className="w-6 h-6 rounded-full border-2 border-amber-400 bg-rose-500/30 flex items-center justify-center shadow-lg">
+                            <Crosshair className="w-3.5 h-3.5 text-white" />
+                          </span>
+                          <span className="mt-1 px-2 py-0.5 rounded-md bg-slate-950/95 text-[9px] font-mono font-bold text-amber-300 border border-amber-500/50 shadow-xl whitespace-nowrap">
+                            Peak Focus: {gradcamPeak}% [{gradcamHotspot.x}, {gradcamHotspot.y}]
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                /* Grad-CAM Layered Single Inspector View (object-contain + click-to-zoom lightbox) */
+                <div
+                  onClick={() => openFullScanLightbox('Grad-CAM Activation Overlay', gradcamSrc || rawImageSrc)}
+                  title="Click to inspect full resolution"
+                  className="relative w-full h-[260px] md:h-[300px] rounded-2xl bg-slate-950 overflow-hidden border border-rose-500/40 shadow-inner flex items-center justify-center scanner-target cursor-zoom-in group"
+                >
+                  <img
+                    src={rawImageSrc}
+                    alt="Base Wound Scan"
+                    className="absolute inset-0 w-full h-full object-contain"
+                  />
+                  {showAiBoundary && gradcamSrc && (
+                    <img
+                      src={gradcamSrc}
+                      alt="Grad-CAM Thermal"
+                      style={{ opacity: maskOpacity / 100 }}
+                      className="absolute inset-0 w-full h-full object-contain mix-blend-screen transition-opacity duration-200"
+                    />
+                  )}
+                  {showAiBoundary && hasRealHotspot && gradcamHotspot && (
+                    <div
+                      className="absolute pointer-events-none z-20 flex flex-col items-center justify-center transform -translate-x-1/2 -translate-y-1/2"
+                      style={{
+                        left: `${gradcamHotspot.normalized_x * 100}%`,
+                        top: `${gradcamHotspot.normalized_y * 100}%`
+                      }}
+                    >
+                      <span className="w-10 h-10 rounded-full border-2 border-rose-500 animate-ping absolute opacity-70" />
+                      <span className="w-6 h-6 rounded-full border-2 border-amber-400 bg-rose-500/30 flex items-center justify-center shadow-lg">
+                        <Crosshair className="w-3.5 h-3.5 text-white" />
+                      </span>
+                    </div>
+                  )}
+                  <span className="absolute top-3 left-3 p-1.5 rounded-lg bg-black/60 text-white opacity-80 group-hover:opacity-100 z-10">
+                    <Maximize2 className="w-3.5 h-3.5" />
+                  </span>
+                  <div className="absolute top-3 right-3 bg-slate-900/90 backdrop-blur-md text-amber-400 text-[10.5px] font-mono font-bold px-3 py-1 rounded-lg border border-amber-500/40 flex items-center gap-1.5 shadow-md z-10">
+                    <Flame className="w-3 h-3 text-rose-500 animate-pulse" />
+                    {gradcamSrc ? 'ConvNeXt Grad-CAM Active' : 'Grad-CAM Unavailable'}
+                  </div>
+                  {hasRealHotspot && gradcamHotspot && (
+                    <div className="absolute bottom-3 left-3 bg-slate-900/90 backdrop-blur-md px-3 py-1.5 rounded-lg border border-rose-500/50 flex items-center gap-2 text-xs font-mono font-bold text-rose-300 shadow-xl z-10">
+                      <Crosshair className="w-3.5 h-3.5 text-amber-400 animate-pulse" />
+                      <span>Peak Activation: {gradcamPeak}% at ({gradcamHotspot.x}, {gradcamHotspot.y})</span>
+                    </div>
+                  )}
+                </div>
+              )
+            ) : (
+              /* UNET++ SPLIT / OVERLAY VIEW */
+              viewMode === 'split' ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  <div className="space-y-1.5">
+                    <span className="text-[10.5px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 block text-center">
+                      Original Scan
+                    </span>
+                    <div
+                      onClick={() => openFullScanLightbox('Original Patient Wound Scan', rawImageSrc)}
+                      title="Click to zoom full resolution"
+                      className="relative w-full aspect-square rounded-2xl bg-slate-950 overflow-hidden border border-slate-200 dark:border-[#223229] shadow-inner flex items-center justify-center group scanner-target cursor-zoom-in"
+                    >
+                      <img
+                        src={rawImageSrc}
+                        alt="Original Patient Wound Scan"
+                        className="w-full h-full object-contain transition-transform duration-300 group-hover:scale-[1.02]"
+                      />
+                      <span className="absolute top-2 right-2 p-1.5 rounded-lg bg-black/60 text-white opacity-80 group-hover:opacity-100">
+                        <Maximize2 className="w-3.5 h-3.5" />
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <span className="text-[10.5px] font-extrabold uppercase tracking-wider text-[#12464e] dark:text-[#aceba7] block text-center">
+                      AI Label Overlap
+                    </span>
+                    <div
+                      onClick={() => openFullScanLightbox('UNet++ Wound Margin Overlay', maskImageSrc || rawImageSrc)}
+                      title="Click to zoom"
+                      className="relative w-full aspect-square rounded-2xl bg-slate-950 overflow-hidden border-2 border-[#aceba7]/60 shadow-lg shadow-[#aceba7]/10 flex items-center justify-center group scanner-target cursor-zoom-in"
+                    >
+                      {showAiBoundary && <div className="laser-scanner-line" />}
+                      <img
+                        src={rawImageSrc}
+                        alt="Base Scan"
+                        className="absolute inset-0 w-full h-full object-contain"
+                      />
+                      {showAiBoundary && maskImageSrc && (
+                        <img
+                          src={maskImageSrc}
+                          alt="UNet++ Segmentation Mask"
+                          style={{ opacity: maskOpacity / 100 }}
+                          className="absolute inset-0 w-full h-full object-contain transition-opacity duration-200 mix-blend-screen"
+                        />
+                      )}
+                      <div className="absolute bottom-2.5 left-2.5 right-2.5 bg-slate-900/90 backdrop-blur-md px-3 py-1.5 rounded-xl border border-[#aceba7]/50 flex items-center justify-between text-[10px] font-mono font-bold text-[#aceba7] shadow-lg z-20">
+                        <span>{isIntactSkin ? 'Intact Epithelium — 0.0 cm²' : `Area: ${patient.woundAreaCm2 ?? 0.0} cm²`}</span>
+                        <span className={patient.arucoDetected ? 'text-white' : 'text-amber-300'}>
+                          {patient.arucoDetected ? 'ArUco 25mm Calibrated' : 'Uncalibrated Scale Est.'}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div
+                  onClick={() => openFullScanLightbox('UNet++ Wound Margin Overlay', maskImageSrc || rawImageSrc)}
+                  title="Click to inspect full resolution"
+                  className="relative w-full h-[260px] md:h-[300px] rounded-2xl bg-slate-950 overflow-hidden border border-[#aceba7]/40 shadow-inner flex items-center justify-center scanner-target cursor-zoom-in group"
+                >
+                  {showAiBoundary && <div className="laser-scanner-line" />}
+                  <img
+                    src={rawImageSrc}
+                    alt="Base Wound Scan"
+                    className="absolute inset-0 w-full h-full object-contain"
+                  />
+                  {showAiBoundary && maskImageSrc && (
+                    <img
+                      src={maskImageSrc}
+                      alt="AI Mask Overlay"
+                      style={{ opacity: maskOpacity / 100 }}
+                      className="absolute inset-0 w-full h-full object-contain mix-blend-screen transition-opacity duration-200"
+                    />
+                  )}
+                  <span className="absolute top-3 left-3 p-1.5 rounded-lg bg-black/60 text-white opacity-80 group-hover:opacity-100 z-10">
+                    <Maximize2 className="w-3.5 h-3.5" />
+                  </span>
+                  <div className="absolute top-3 right-3 bg-slate-900/90 backdrop-blur-md text-emerald-400 text-[10.5px] font-mono font-bold px-3 py-1 rounded-lg border border-emerald-500/40 flex items-center gap-1.5 shadow-md z-10">
+                    <span className={`w-2 h-2 rounded-full ${patient.arucoDetected ? 'bg-emerald-400 animate-ping' : 'bg-amber-400'}`} />
+                    {patient.arucoCalibration || 42.0} px/cm ({patient.arucoDetected ? 'ArUco Calibrated' : 'Uncalibrated Est.'})
+                  </div>
+                  {showAiBoundary && (
+                    <div className="absolute bottom-3 left-3 bg-slate-900/90 backdrop-blur-md px-3 py-1.5 rounded-lg border border-teal-500/50 flex items-center gap-2 text-xs font-mono font-bold text-teal-300 shadow-xl z-10">
+                      <Crosshair className="w-3.5 h-3.5 text-teal-400 animate-pulse" />
+                      <span>
+                        {isIntactSkin
+                          ? 'Epithelium Intact (0.0 cm²)'
+                          : `Area: ${patient.woundAreaCm2 ?? 0.0} cm² (${patient.arucoDetected ? 'ArUco Calibrated' : 'Uncalibrated Visual Estimate'})`}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )
+            )}
+          </div>
+
+          {/* Right Column: Margin Callouts, Grad-CAM Telemetry & Transparency Controls */}
+          <div className="lg:col-span-5 flex flex-col gap-3">
+            {/* AI Area & Grad-CAM Visual Attention Readout */}
+            <div className="p-3.5 rounded-xl bg-teal-50 dark:bg-teal-950/40 border border-teal-200/80 dark:border-teal-800/80 flex items-center justify-between shadow-2xs">
+              <div>
+                <span className="text-[10px] font-extrabold uppercase tracking-wide text-[#0d9488] dark:text-teal-400 block">
+                  {diagnosticMode === 'gradcam' ? 'Model Visual Attention Peak (Not Sepsis Assay)' : 'Segmented Wound Area'}
+                </span>
+                <div className="text-lg font-black text-slate-800 dark:text-slate-100 mt-0.5">
+                  {diagnosticMode === 'gradcam' ? (
+                    <span className={gradcamPeak > 70 ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}>
+                      {gradcamPeak}% <span className="text-xs text-slate-500 dark:text-slate-400 font-medium">({gradcamPeak > 70 ? 'High Ulcer Focus' : gradcamPeak > 30 ? 'Moderate Visual Focus' : 'Low Visual Focus'})</span>
+                    </span>
+                  ) : (
+                    <span>Area: <span className="text-[#0d9488] dark:text-teal-400">{patient.woundAreaCm2 ?? 0.0} cm²</span></span>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Grad-CAM Visual Attention Legend */}
+            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 space-y-1.5 shadow-2xs">
+              <div className="flex items-center justify-between text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                <span className="flex items-center gap-1.5">
+                  <Flame className="w-3.5 h-3.5 text-rose-500" />
+                  <span>Grad-CAM Saliency Map</span>
+                </span>
+                <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                  {hasRealHotspot && gradcamHotspot
+                    ? `Peak at [${gradcamHotspot.x}, ${gradcamHotspot.y}]`
+                    : 'Not computed for this scan'}
+                </span>
+              </div>
+              <div className="w-full h-2 rounded-full bg-gradient-to-r from-blue-600 via-cyan-400 via-yellow-400 to-rose-600" />
+              <div className="flex justify-between text-[9.5px] font-mono font-bold text-slate-500 dark:text-slate-400">
+                <span>0.0 Low Focus</span>
+                <span>0.5 Moderate</span>
+                <span className="text-rose-500 font-black">1.0 High Attention</span>
+              </div>
+            </div>
+
+            {/* Toggle Switch "Show AI Overlay" */}
+            <div
+              role="switch"
+              aria-checked={showAiBoundary}
+              tabIndex={0}
+              onClick={() => setShowAiBoundary(!showAiBoundary)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault()
+                  setShowAiBoundary(!showAiBoundary)
+                }
+              }}
+              className="flex items-center justify-between p-3 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 cursor-pointer hover:border-slate-300 dark:hover:border-slate-600 transition-all shadow-2xs focus:outline-none focus:ring-2 focus:ring-teal-500"
+            >
+              <div className="flex items-center gap-2">
+                <Scan className="w-4 h-4 text-[#0d9488] dark:text-teal-400" />
+                <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                  {diagnosticMode === 'gradcam' ? 'Show Grad-CAM Heatmap' : 'Show UNet++ Boundary'}
+                </span>
+              </div>
+
+              {/* Switch UI */}
+              <div className={`w-10 h-5.5 rounded-full transition-colors ${showAiBoundary ? 'bg-[#0d9488]' : 'bg-slate-300 dark:bg-slate-700'} relative p-0.5`}>
+                <div className={`w-4.5 h-4.5 rounded-full bg-white shadow-xs transform transition-transform ${showAiBoundary ? 'translate-x-4.5' : 'translate-x-0'}`} />
+              </div>
+            </div>
+
+            {/* Overlay Transparency Range Slider */}
+            {showAiBoundary && (
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 space-y-1.5 shadow-2xs">
+                <div className="flex justify-between text-xs font-bold text-slate-600 dark:text-slate-400">
+                  <span>Overlay Transparency</span>
+                  <span className="font-extrabold text-[#0d9488] dark:text-teal-400 tracking-tight">{maskOpacity}%</span>
+                </div>
+                <input
+                  type="range"
+                  min="0"
+                  max="100"
+                  value={maskOpacity}
+                  onChange={(e) => setMaskOpacity(Number(e.target.value))}
+                  className="w-full h-1.5 bg-slate-200 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-[#0d9488]"
+                />
+              </div>
+            )}
+
+            {/* Direct jump to Panel 2 Clinical Override & Sign-Off (prevents premature sign-off before inspecting checkboxes) */}
+            {verifySuccess || patient.verifiedStatus === 'Physician Verified' ? (
+              <div className="w-full py-2.5 px-4 rounded-xl text-xs font-extrabold shadow-sm bg-emerald-600 text-white flex items-center justify-center gap-2">
+                <Check className="w-4 h-4" />
+                <span>Telemetry Verified &amp; Synced to Directive</span>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => document.getElementById('panel-2-clinical-override')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+                className="w-full py-2.5 px-4 rounded-xl text-xs font-extrabold shadow-sm transition-all flex items-center justify-center gap-2 cursor-pointer bg-gradient-to-r from-[#0d9488] to-[#0284c7] hover:from-[#0f766e] hover:to-[#0369a1] text-white"
+              >
+                <ShieldCheck className="w-4 h-4" />
+                <span>Proceed to SINBAD Override &amp; Sign-Off (Panel 2)</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* AI Diagnostics Telemetry Row */}
+        <div className="border-t border-slate-100 dark:border-slate-800 pt-3">
+          <div className="flex items-center gap-2 mb-3">
+            <Sparkles className="w-4 h-4 text-[#0d9488] dark:text-teal-400" />
+            <h4 className="text-xs font-black uppercase tracking-wider text-slate-700 dark:text-slate-300">
+              AI Diagnostics Telemetry
+            </h4>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <CircularProgressGauge
+              value={Number(patient.infectionRiskPercent ?? 0)}
+              color="#f43f5e"
+              label="Ulcer / Infection Signal"
+              subtitle="Confirm Clinically"
+            />
+            <CircularProgressGauge
+              value={Number(tissueBreakdown.slough ?? 0)}
+              color="#eab308"
+              label="Slough Tissue"
+              subtitle={isIntactSkin ? "No Slough Detected" : hasTissueData ? "UNet++ SOTA" : "Not Analyzed"}
+            />
+            <CircularProgressGauge
+              value={Number(tissueBreakdown.necrotic ?? 0)}
+              color="#f43f5e"
+              label="Necrotic Tissue"
+              subtitle={isIntactSkin ? "No Necrosis Detected" : hasTissueData ? "UNet++ SOTA" : "Not Analyzed"}
+            />
+            <CircularProgressGauge
+              value={isIntactSkin ? 100.0 : Number(tissueBreakdown.granulation ?? 0)}
+              color="#10b981"
+              label={isIntactSkin ? "Intact Epithelium" : "Granulation Tissue"}
+              subtitle={isIntactSkin ? "Healthy Skin Barrier" : hasTissueData ? "Healthy Regrowth" : "Not Analyzed"}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* ========================================================= */}
+      {/* PANEL 2: CLINICAL OVERRIDE & HUMAN VALIDATION MANDATE     */}
+      {/* ========================================================= */}
+      <div id="panel-2-clinical-override" className="w-full spotlight-card glass-panel-luxury rounded-3xl p-5 md:p-6 shadow-xs flex flex-col gap-4">
+        <div className="flex items-center justify-between border-b border-[#12464e]/10 dark:border-[#223229] pb-3">
+          <div className="flex items-center gap-3">
+            <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#12464e] dark:text-[#aceba7] bg-[#aceba7]/15 px-3 py-1 rounded-full border border-[#aceba7]/40">
+              Panel 2
             </span>
             <h3 className="font-serif-luxury text-base md:text-lg font-normal text-[#12464e] dark:text-white">
               Clinical Override & Human Validation
@@ -777,8 +1248,12 @@ export default function PatientCommandCenter({
             <div className="space-y-2">
               {/* Factor 1: Area (Clinician Overridable) */}
               <div
+                role="checkbox"
+                aria-checked={verifiedArea}
+                tabIndex={0}
                 onClick={() => setVerifiedArea(!verifiedArea)}
-                className={`p-3 rounded-2xl border cursor-pointer transition-all flex items-start justify-between gap-2.5 ${
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setVerifiedArea(!verifiedArea) } }}
+                className={`p-3 rounded-2xl border cursor-pointer transition-all flex items-start justify-between gap-2.5 focus:outline-none focus:ring-2 focus:ring-teal-500 ${
                   verifiedArea
                     ? 'bg-[#aceba7]/15 dark:bg-[#aceba7]/10 border-[#aceba7]/60 dark:border-[#aceba7]/40 shadow-xs'
                     : 'bg-white/70 dark:bg-[#15221b] border-[#12464e]/10 dark:border-[#223229] hover:border-slate-300'
@@ -810,8 +1285,12 @@ export default function PatientCommandCenter({
 
               {/* Factor 2: Clinical Bacterial Infection (Clinician Overridable) */}
               <div
+                role="checkbox"
+                aria-checked={verifiedBacterial}
+                tabIndex={0}
                 onClick={() => setVerifiedBacterial(!verifiedBacterial)}
-                className={`p-3 rounded-2xl border cursor-pointer transition-all flex items-start justify-between gap-2.5 ${
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setVerifiedBacterial(!verifiedBacterial) } }}
+                className={`p-3 rounded-2xl border cursor-pointer transition-all flex items-start justify-between gap-2.5 focus:outline-none focus:ring-2 focus:ring-teal-500 ${
                   verifiedBacterial
                     ? 'bg-rose-50/80 dark:bg-rose-950/40 border-rose-400 dark:border-rose-800 shadow-xs'
                     : 'bg-white/70 dark:bg-[#15221b] border-[#12464e]/10 dark:border-[#223229] hover:border-slate-300'
@@ -852,8 +1331,12 @@ export default function PatientCommandCenter({
             <div className="space-y-2">
               {/* Checkbox 1: Probe to Bone (Depth) */}
               <div
+                role="checkbox"
+                aria-checked={probeToBoneDeep}
+                tabIndex={0}
                 onClick={() => setProbeToBoneDeep(!probeToBoneDeep)}
-                className={`p-3 rounded-2xl border cursor-pointer transition-all flex items-start justify-between gap-2.5 ${
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setProbeToBoneDeep(!probeToBoneDeep) } }}
+                className={`p-3 rounded-2xl border cursor-pointer transition-all flex items-start justify-between gap-2.5 focus:outline-none focus:ring-2 focus:ring-teal-500 ${
                   probeToBoneDeep
                     ? 'bg-rose-50/80 dark:bg-rose-950/40 border-rose-400 dark:border-rose-800 shadow-xs'
                     : 'bg-white/70 dark:bg-[#15221b] border-[#12464e]/10 dark:border-[#223229] hover:border-slate-300'
@@ -885,8 +1368,12 @@ export default function PatientCommandCenter({
 
               {/* Checkbox 2: Pedal Pulses (Ischemia) */}
               <div
+                role="checkbox"
+                aria-checked={pedalPulsesIschemia}
+                tabIndex={0}
                 onClick={() => setPedalPulsesIschemia(!pedalPulsesIschemia)}
-                className={`p-3 rounded-2xl border cursor-pointer transition-all flex items-start justify-between gap-2.5 ${
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setPedalPulsesIschemia(!pedalPulsesIschemia) } }}
+                className={`p-3 rounded-2xl border cursor-pointer transition-all flex items-start justify-between gap-2.5 focus:outline-none focus:ring-2 focus:ring-teal-500 ${
                   pedalPulsesIschemia
                     ? 'bg-rose-50/80 dark:bg-rose-950/40 border-rose-400 dark:border-rose-800 shadow-xs'
                     : 'bg-white/70 dark:bg-[#15221b] border-[#12464e]/10 dark:border-[#223229] hover:border-slate-300'
@@ -918,8 +1405,12 @@ export default function PatientCommandCenter({
 
               {/* Checkbox 3: Hindfoot / Midfoot Site */}
               <div
+                role="checkbox"
+                aria-checked={siteHindfoot}
+                tabIndex={0}
                 onClick={() => setSiteHindfoot(!siteHindfoot)}
-                className={`p-3 rounded-2xl border cursor-pointer transition-all flex items-start justify-between gap-2.5 ${
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setSiteHindfoot(!siteHindfoot) } }}
+                className={`p-3 rounded-2xl border cursor-pointer transition-all flex items-start justify-between gap-2.5 focus:outline-none focus:ring-2 focus:ring-teal-500 ${
                   siteHindfoot
                     ? 'bg-[#aceba7]/10 dark:bg-[#aceba7]/10 border-[#aceba7]/50 dark:border-[#aceba7]/40 shadow-xs'
                     : 'bg-white/70 dark:bg-[#15221b] border-[#12464e]/10 dark:border-[#223229] hover:border-slate-300'
@@ -951,8 +1442,12 @@ export default function PatientCommandCenter({
 
               {/* Checkbox 4: Neuropathy (10g Monofilament) */}
               <div
+                role="checkbox"
+                aria-checked={patientAppNeuropathy}
+                tabIndex={0}
                 onClick={() => setPatientAppNeuropathy(!patientAppNeuropathy)}
-                className={`p-3 rounded-2xl border cursor-pointer transition-all flex items-start justify-between gap-2.5 ${
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setPatientAppNeuropathy(!patientAppNeuropathy) } }}
+                className={`p-3 rounded-2xl border cursor-pointer transition-all flex items-start justify-between gap-2.5 focus:outline-none focus:ring-2 focus:ring-teal-500 ${
                   patientAppNeuropathy
                     ? 'bg-rose-50/80 dark:bg-rose-950/40 border-rose-400 dark:border-rose-800 shadow-xs'
                     : 'bg-white/70 dark:bg-[#15221b] border-[#12464e]/10 dark:border-[#223229] hover:border-slate-300'
@@ -1244,427 +1739,6 @@ export default function PatientCommandCenter({
       </div>
 
       {/* ========================================================= */}
-      {/* PANEL 2: WOUND VISUALS & UNet++ SEGMENTATION INSPECTOR     */}
-      {/* ========================================================= */}
-      <div className="w-full spotlight-card glass-panel-luxury rounded-3xl p-5 md:p-6 shadow-xs flex flex-col gap-4">
-        {/* Header with Mode Switcher (Single Line) */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#12464e]/10 dark:border-[#223229] pb-3">
-          <div className="flex items-center gap-3">
-            <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#12464e] dark:text-[#aceba7] bg-[#aceba7]/15 px-3 py-1 rounded-full border border-[#aceba7]/40">
-              Panel 2
-            </span>
-            <h3 className="font-serif-luxury text-base md:text-lg font-normal text-[#12464e] dark:text-white">
-              Wound Visuals, UNet++ Margins & ConvNeXt Grad-CAM
-            </h3>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {/* 2-Way Diagnostic Layer Selector */}
-            <div className="flex items-center bg-[#12464e]/5 dark:bg-[#15221b] p-1 rounded-2xl border border-[#12464e]/10 dark:border-[#223229]">
-              <button
-                onClick={() => setDiagnosticMode('gradcam')}
-                className={`px-3 py-1 text-xs font-bold rounded-xl flex items-center gap-1.5 transition-all cursor-pointer ${
-                  diagnosticMode === 'gradcam'
-                    ? 'bg-gradient-to-r from-rose-600 to-amber-600 text-white shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-800 dark:hover:text-white'
-                }`}
-              >
-                <Flame className="w-3.5 h-3.5 text-amber-300" />
-                <span>Grad-CAM</span>
-              </button>
-              <button
-                onClick={() => setDiagnosticMode('unet')}
-                className={`px-3 py-1 text-xs font-bold rounded-xl flex items-center gap-1.5 transition-all cursor-pointer ${
-                  diagnosticMode === 'unet'
-                    ? 'bg-[#12464e] dark:bg-[#aceba7] text-white dark:text-[#0e120f] shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-800 dark:hover:text-white'
-                }`}
-              >
-                <Scan className="w-3.5 h-3.5" />
-                <span>UNet++ Mask</span>
-              </button>
-            </div>
-
-            {/* View Mode (Split vs Overlay) */}
-            <div className="flex items-center bg-[#12464e]/5 dark:bg-[#15221b] p-1 rounded-2xl border border-[#12464e]/10 dark:border-[#223229]">
-              <button
-                onClick={() => setViewMode('split')}
-                className={`px-2.5 py-1 text-[11px] font-bold rounded-xl transition-all cursor-pointer ${
-                  viewMode === 'split'
-                    ? 'bg-slate-700 text-white shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400'
-                }`}
-              >
-                Split
-              </button>
-              <button
-                onClick={() => setViewMode('overlay')}
-                className={`px-2.5 py-1 text-[11px] font-bold rounded-xl transition-all cursor-pointer ${
-                  viewMode === 'overlay'
-                    ? 'bg-slate-700 text-white shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400'
-                }`}
-              >
-                Overlay
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {/* Main Visuals + Controls Area */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          {/* Left Column: Real Scanned Images & Overlay Visualizer */}
-          <div className="lg:col-span-7 flex flex-col gap-3">
-            {!rawImageSrc ? (
-              <div className="w-full h-[260px] rounded-2xl bg-slate-100 dark:bg-[#111914] border border-dashed border-slate-300 dark:border-[#223229] flex flex-col items-center justify-center text-center p-6 gap-2">
-                <Scan className="w-8 h-8 text-slate-400" />
-                <p className="text-sm font-bold text-slate-700 dark:text-slate-200">No Clinical Photograph Attached</p>
-                <p className="text-xs text-slate-500 dark:text-slate-400 max-w-sm">
-                  This patient record does not contain a stored wound photograph. Upload a real clinical photo via Intake Assessment to run AI segmentation and Grad-CAM visualization.
-                </p>
-              </div>
-            ) : diagnosticMode === 'gradcam' ? (
-              /* GRAD-CAM SINGLE / SPLIT VIEW */
-              viewMode === 'split' ? (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                  {/* Clean Scan */}
-                  <div className="space-y-1.5">
-                    <span className="text-[10.5px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 block text-center">
-                      Original Macroscopic Scan
-                    </span>
-                    <div
-                      onClick={() => openFullScanLightbox('Original Patient Wound Scan', rawImageSrc)}
-                      title="Click to zoom full resolution"
-                      className="relative w-full aspect-square rounded-2xl bg-slate-950 overflow-hidden border border-slate-200 dark:border-[#223229] shadow-inner flex items-center justify-center group cursor-zoom-in"
-                    >
-                      <img
-                        src={rawImageSrc}
-                        alt="Original Patient Wound Scan"
-                        className="w-full h-full object-contain transition-transform duration-300 group-hover:scale-[1.02]"
-                      />
-                      <span className="absolute top-2 right-2 p-1.5 rounded-lg bg-black/60 text-white opacity-80 group-hover:opacity-100">
-                        <Maximize2 className="w-3.5 h-3.5" />
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* ConvNeXt Grad-CAM Thermal Activation */}
-                  <div className="space-y-1.5">
-                    <span className="text-[10.5px] font-extrabold uppercase tracking-wider text-rose-600 dark:text-rose-400 block text-center">
-                      Deep ConvNeXt-Tiny Heatmap
-                    </span>
-                    <div
-                      onClick={() => openFullScanLightbox('Grad-CAM Activation Map', gradcamSrc || rawImageSrc)}
-                      title="Click to zoom"
-                      className="relative w-full aspect-square rounded-2xl bg-slate-950 overflow-hidden border-2 border-rose-500/50 shadow-lg shadow-rose-500/10 flex items-center justify-center group scanner-target cursor-zoom-in"
-                    >
-                      <img
-                        src={rawImageSrc}
-                        alt="Base Scan"
-                        className="absolute inset-0 w-full h-full object-contain"
-                      />
-                      {showAiBoundary && gradcamSrc && (
-                        <img
-                          src={gradcamSrc}
-                          alt="ConvNeXt Grad-CAM Overlay"
-                          style={{ opacity: maskOpacity / 100 }}
-                          className="absolute inset-0 w-full h-full object-contain mix-blend-screen transition-opacity duration-200"
-                        />
-                      )}
-
-                      {/* Animated Hotspot Reticle */}
-                      {showAiBoundary && (
-                        <div
-                          className="absolute pointer-events-none z-20 flex flex-col items-center justify-center transform -translate-x-1/2 -translate-y-1/2"
-                          style={{
-                            left: `${gradcamHotspot.normalized_x * 100}%`,
-                            top: `${gradcamHotspot.normalized_y * 100}%`
-                          }}
-                        >
-                          <span className="w-10 h-10 rounded-full border-2 border-rose-500 animate-ping absolute opacity-70" />
-                          <span className="w-6 h-6 rounded-full border-2 border-amber-400 bg-rose-500/30 flex items-center justify-center shadow-lg">
-                            <Crosshair className="w-3.5 h-3.5 text-white" />
-                          </span>
-                          <span className="mt-1 px-2 py-0.5 rounded-md bg-slate-950/95 text-[9px] font-mono font-bold text-amber-300 border border-amber-500/50 shadow-xl whitespace-nowrap">
-                            Peak Focus: {gradcamPeak}% [{gradcamHotspot.x}, {gradcamHotspot.y}]
-                          </span>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                /* Grad-CAM Layered Single Inspector View */
-                <div className="relative w-full h-[250px] md:h-[280px] rounded-2xl bg-slate-950 overflow-hidden border border-rose-500/40 shadow-inner flex items-center justify-center scanner-target">
-                  <img
-                    src={rawImageSrc}
-                    alt="Base Wound Scan"
-                    className="absolute inset-0 w-full h-full object-cover"
-                  />
-                  {showAiBoundary && gradcamSrc && (
-                    <img
-                      src={gradcamSrc}
-                      alt="Grad-CAM Thermal"
-                      style={{ opacity: maskOpacity / 100 }}
-                      className="absolute inset-0 w-full h-full object-cover mix-blend-screen transition-opacity duration-200"
-                    />
-                  )}
-                  {showAiBoundary && (
-                    <div
-                      className="absolute pointer-events-none z-20 flex flex-col items-center justify-center transform -translate-x-1/2 -translate-y-1/2"
-                      style={{
-                        left: `${gradcamHotspot.normalized_x * 100}%`,
-                        top: `${gradcamHotspot.normalized_y * 100}%`
-                      }}
-                    >
-                      <span className="w-10 h-10 rounded-full border-2 border-rose-500 animate-ping absolute opacity-70" />
-                      <span className="w-6 h-6 rounded-full border-2 border-amber-400 bg-rose-500/30 flex items-center justify-center shadow-lg">
-                        <Crosshair className="w-3.5 h-3.5 text-white" />
-                      </span>
-                    </div>
-                  )}
-                  <div className="absolute top-3 right-3 bg-slate-900/90 backdrop-blur-md text-amber-400 text-[10.5px] font-mono font-bold px-3 py-1 rounded-lg border border-amber-500/40 flex items-center gap-1.5 shadow-md z-10">
-                    <Flame className="w-3 h-3 text-rose-500 animate-pulse" />
-                    ConvNeXt Grad-CAM Active
-                  </div>
-                  <div className="absolute bottom-3 left-3 bg-slate-900/90 backdrop-blur-md px-3 py-1.5 rounded-lg border border-rose-500/50 flex items-center gap-2 text-xs font-mono font-bold text-rose-300 shadow-xl z-10">
-                    <Crosshair className="w-3.5 h-3.5 text-amber-400 animate-pulse" />
-                    <span>Peak Activation: {gradcamPeak}% at ({gradcamHotspot.x}, {gradcamHotspot.y})</span>
-                  </div>
-                </div>
-              )
-            ) : (
-              /* UNET++ SPLIT / OVERLAY VIEW */
-              viewMode === 'split' ? (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                  <div className="space-y-1.5">
-                    <span className="text-[10.5px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 block text-center">
-                      Original Scan
-                    </span>
-                    <div
-                      onClick={() => openFullScanLightbox('Original Patient Wound Scan', rawImageSrc)}
-                      title="Click to zoom full resolution"
-                      className="relative w-full aspect-square rounded-2xl bg-slate-950 overflow-hidden border border-slate-200 dark:border-[#223229] shadow-inner flex items-center justify-center group scanner-target cursor-zoom-in"
-                    >
-                      <img
-                        src={rawImageSrc}
-                        alt="Original Patient Wound Scan"
-                        className="w-full h-full object-contain transition-transform duration-300 group-hover:scale-[1.02]"
-                      />
-                      <span className="absolute top-2 right-2 p-1.5 rounded-lg bg-black/60 text-white opacity-80 group-hover:opacity-100">
-                        <Maximize2 className="w-3.5 h-3.5" />
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <span className="text-[10.5px] font-extrabold uppercase tracking-wider text-[#12464e] dark:text-[#aceba7] block text-center">
-                      AI Label Overlap
-                    </span>
-                    <div
-                      onClick={() => openFullScanLightbox('UNet++ Wound Margin Overlay', maskImageSrc || rawImageSrc)}
-                      title="Click to zoom"
-                      className="relative w-full aspect-square rounded-2xl bg-slate-950 overflow-hidden border-2 border-[#aceba7]/60 shadow-lg shadow-[#aceba7]/10 flex items-center justify-center group scanner-target cursor-zoom-in"
-                    >
-                      {showAiBoundary && <div className="laser-scanner-line" />}
-                      <img
-                        src={rawImageSrc}
-                        alt="Base Scan"
-                        className="absolute inset-0 w-full h-full object-contain"
-                      />
-                      {showAiBoundary && maskImageSrc && (
-                        <img
-                          src={maskImageSrc}
-                          alt="UNet++ Segmentation Mask"
-                          style={{ opacity: maskOpacity / 100 }}
-                          className="absolute inset-0 w-full h-full object-contain transition-opacity duration-200 mix-blend-screen"
-                        />
-                      )}
-                      <div className="absolute bottom-2.5 left-2.5 right-2.5 bg-slate-900/90 backdrop-blur-md px-3 py-1.5 rounded-xl border border-[#aceba7]/50 flex items-center justify-between text-[10px] font-mono font-bold text-[#aceba7] shadow-lg z-20">
-                        <span>{isIntactSkin ? 'Intact Epithelium — 0.0 cm²' : `Area: ${patient.woundAreaCm2 ?? 0.0} cm²`}</span>
-                        <span className={patient.arucoDetected ? 'text-white' : 'text-amber-300'}>
-                          {patient.arucoDetected ? 'ArUco 25mm Calibrated' : 'Uncalibrated Scale Est.'}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                <div className="relative w-full h-[250px] md:h-[280px] rounded-2xl bg-slate-950 overflow-hidden border border-[#aceba7]/40 shadow-inner flex items-center justify-center scanner-target">
-                  {showAiBoundary && <div className="laser-scanner-line" />}
-                  <img
-                    src={rawImageSrc}
-                    alt="Base Wound Scan"
-                    className="absolute inset-0 w-full h-full object-cover"
-                  />
-                  {showAiBoundary && maskImageSrc && (
-                    <img
-                      src={maskImageSrc}
-                      alt="AI Mask Overlay"
-                      style={{ opacity: maskOpacity / 100 }}
-                      className="absolute inset-0 w-full h-full object-cover mix-blend-screen transition-opacity duration-200"
-                    />
-                  )}
-                  <div className="absolute top-3 right-3 bg-slate-900/90 backdrop-blur-md text-emerald-400 text-[10.5px] font-mono font-bold px-3 py-1 rounded-lg border border-emerald-500/40 flex items-center gap-1.5 shadow-md z-10">
-                    <span className={`w-2 h-2 rounded-full ${patient.arucoDetected ? 'bg-emerald-400 animate-ping' : 'bg-amber-400'}`} />
-                    {patient.arucoCalibration || 42.0} px/cm ({patient.arucoDetected ? 'ArUco Calibrated' : 'Uncalibrated Est.'})
-                  </div>
-                  {showAiBoundary && (
-                    <div className="absolute bottom-3 left-3 bg-slate-900/90 backdrop-blur-md px-3 py-1.5 rounded-lg border border-teal-500/50 flex items-center gap-2 text-xs font-mono font-bold text-teal-300 shadow-xl z-10">
-                      <Crosshair className="w-3.5 h-3.5 text-teal-400 animate-pulse" />
-                      <span>
-                        {isIntactSkin
-                          ? 'Epithelium Intact (0.0 cm²)'
-                          : `Area: ${patient.woundAreaCm2 ?? 0.0} cm² (${patient.arucoDetected ? 'ArUco Calibrated' : 'Uncalibrated Visual Estimate'})`}
-                      </span>
-                    </div>
-                  )}
-                </div>
-              )
-            )}
-          </div>
-
-          {/* Right Column: Margin Callouts, Grad-CAM Telemetry & Transparency Controls */}
-          <div className="lg:col-span-5 flex flex-col gap-3">
-            {/* AI Area & Grad-CAM Visual Attention Readout */}
-            <div className="p-3.5 rounded-xl bg-teal-50 dark:bg-teal-950/40 border border-teal-200/80 dark:border-teal-800/80 flex items-center justify-between shadow-2xs">
-              <div>
-                <span className="text-[10px] font-extrabold uppercase tracking-wide text-[#0d9488] dark:text-teal-400 block">
-                  {diagnosticMode === 'gradcam' ? 'Model Visual Attention Peak (Not Sepsis Assay)' : 'Segmented Wound Area'}
-                </span>
-                <div className="text-lg font-black text-slate-800 dark:text-slate-100 mt-0.5">
-                  {diagnosticMode === 'gradcam' ? (
-                    <span className={gradcamPeak > 70 ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}>
-                      {gradcamPeak}% <span className="text-xs text-slate-500 dark:text-slate-400 font-medium">({gradcamPeak > 70 ? 'High Ulcer Focus' : gradcamPeak > 30 ? 'Moderate Visual Focus' : 'Low Visual Focus'})</span>
-                    </span>
-                  ) : (
-                    <span>Area: <span className="text-[#0d9488] dark:text-teal-400">{patient.woundAreaCm2 ?? 0.0} cm²</span></span>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {/* Grad-CAM Visual Attention Legend */}
-            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 space-y-1.5 shadow-2xs">
-              <div className="flex items-center justify-between text-[11px] font-bold text-slate-700 dark:text-slate-300">
-                <span className="flex items-center gap-1.5">
-                  <Flame className="w-3.5 h-3.5 text-rose-500" />
-                  <span>Grad-CAM Saliency Map</span>
-                </span>
-                <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
-                  Peak at [{gradcamHotspot.x}, {gradcamHotspot.y}]
-                </span>
-              </div>
-              <div className="w-full h-2 rounded-full bg-gradient-to-r from-blue-600 via-cyan-400 via-yellow-400 to-rose-600" />
-              <div className="flex justify-between text-[9.5px] font-mono font-bold text-slate-500 dark:text-slate-400">
-                <span>0.0 Low Focus</span>
-                <span>0.5 Moderate</span>
-                <span className="text-rose-500 font-black">1.0 High Attention</span>
-              </div>
-            </div>
-
-            {/* Toggle Switch "Show AI Overlay" */}
-            <div
-              onClick={() => setShowAiBoundary(!showAiBoundary)}
-              className="flex items-center justify-between p-3 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 cursor-pointer hover:border-slate-300 dark:hover:border-slate-600 transition-all shadow-2xs"
-            >
-              <div className="flex items-center gap-2">
-                <Scan className="w-4 h-4 text-[#0d9488] dark:text-teal-400" />
-                <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
-                  {diagnosticMode === 'gradcam' ? 'Show Grad-CAM Heatmap' : 'Show UNet++ Boundary'}
-                </span>
-              </div>
-
-              {/* Switch UI */}
-              <div className={`w-10 h-5.5 rounded-full transition-colors ${showAiBoundary ? 'bg-[#0d9488]' : 'bg-slate-300 dark:bg-slate-700'} relative p-0.5`}>
-                <div className={`w-4.5 h-4.5 rounded-full bg-white shadow-xs transform transition-transform ${showAiBoundary ? 'translate-x-4.5' : 'translate-x-0'}`} />
-              </div>
-            </div>
-
-            {/* Overlay Transparency Range Slider */}
-            {showAiBoundary && (
-              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 space-y-1.5 shadow-2xs">
-                <div className="flex justify-between text-xs font-bold text-slate-600 dark:text-slate-400">
-                  <span>Overlay Transparency</span>
-                  <span className="font-extrabold text-[#0d9488] dark:text-teal-400 tracking-tight">{maskOpacity}%</span>
-                </div>
-                <input
-                  type="range"
-                  min="0"
-                  max="100"
-                  value={maskOpacity}
-                  onChange={(e) => setMaskOpacity(Number(e.target.value))}
-                  className="w-full h-1.5 bg-slate-200 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-[#0d9488]"
-                />
-              </div>
-            )}
-
-            {/* Physician Validation Synchronized Status Pill */}
-            <button
-              onClick={handlePhysicianSignOff}
-              disabled={isVerifying || verifySuccess}
-              className={`w-full py-2.5 px-4 rounded-xl text-xs font-extrabold shadow-sm transition-all flex items-center justify-center gap-2 cursor-pointer ${
-                verifySuccess || patient.verifiedStatus === 'Physician Verified'
-                  ? 'bg-emerald-600 text-white'
-                  : 'bg-gradient-to-r from-[#0d9488] to-[#0284c7] hover:from-[#0f766e] hover:to-[#0369a1] text-white hover:scale-[1.01] active:scale-[0.99]'
-              }`}
-            >
-              {verifySuccess || patient.verifiedStatus === 'Physician Verified' ? (
-                <>
-                  <Check className="w-4 h-4" />
-                  <span>Telemetry Verified & Synced to Directive</span>
-                </>
-              ) : isVerifying ? (
-                <span className="animate-pulse">Transmitting Sign-Off...</span>
-              ) : (
-                <>
-                  <ShieldCheck className="w-4 h-4" />
-                  <span>Physician Sign-Off & Execute Directive</span>
-                </>
-              )}
-            </button>
-          </div>
-        </div>
-
-        {/* AI Diagnostics Telemetry Row */}
-        <div className="border-t border-slate-100 dark:border-slate-800 pt-3">
-          <div className="flex items-center gap-2 mb-3">
-            <Sparkles className="w-4 h-4 text-[#0d9488] dark:text-teal-400" />
-            <h4 className="text-xs font-black uppercase tracking-wider text-slate-700 dark:text-slate-300">
-              AI Diagnostics Telemetry
-            </h4>
-          </div>
-
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            <CircularProgressGauge
-              value={patient.infectionRiskPercent ?? 4.5}
-              color="#f43f5e"
-              label="Ulcer / Infection Signal"
-              subtitle="Confirm Clinically"
-            />
-            <CircularProgressGauge
-              value={tissueBreakdown.slough ?? 0.0}
-              color="#eab308"
-              label="Slough Tissue"
-              subtitle={isIntactSkin ? "No Slough Detected" : "UNet++ SOTA"}
-            />
-            <CircularProgressGauge
-              value={tissueBreakdown.necrotic ?? 0.0}
-              color="#f43f5e"
-              label="Necrotic Tissue"
-              subtitle={isIntactSkin ? "No Necrosis Detected" : "UNet++ SOTA"}
-            />
-            <CircularProgressGauge
-              value={isIntactSkin ? 100.0 : (tissueBreakdown.granulation ?? 45.0)}
-              color="#10b981"
-              label={isIntactSkin ? "Intact Epithelium" : "Granulation Tissue"}
-              subtitle={isIntactSkin ? "Healthy Skin Barrier" : "Healthy Regrowth"}
-            />
-          </div>
-        </div>
-      </div>
-
-      {/* ========================================================= */}
       {/* PANEL 3: AI METRICS, DYNAMIC 6-AXIS RADAR & TREATMENT     */}
       {/* ========================================================= */}
       <div className="w-full spotlight-card glass-panel-luxury rounded-3xl p-5 md:p-6 shadow-xs flex flex-col gap-4">
@@ -1696,11 +1770,11 @@ export default function PatientCommandCenter({
               </div>
 
               <div className="p-3.5 rounded-2xl bg-white/70 dark:bg-[#15221b] border border-[#12464e]/10 dark:border-[#223229] shadow-2xs">
-                <span className="text-[10.5px] font-bold uppercase text-slate-400 dark:text-slate-500 block">Ulcer / Infection Signal</span>
+                <span className="text-[10.5px] font-bold uppercase text-slate-500 dark:text-slate-400 block">Ulcer / Infection Signal</span>
                 <div className="text-xl font-black text-[#f43f5e] dark:text-rose-400 mt-0.5 font-mono">
-                  {patient.infectionRiskPercent ?? 4.5}%
+                  {Number(patient.infectionRiskPercent ?? 0).toFixed(1)}%
                 </div>
-                <span className="text-[10px] text-amber-600 dark:text-amber-400 font-bold">Visual Signal · Confirm Clinically</span>
+                <span className="text-[10px] text-amber-700 dark:text-amber-400 font-bold">Visual Signal · Confirm Clinically</span>
               </div>
             </div>
 
@@ -1832,21 +1906,30 @@ export default function PatientCommandCenter({
 
         {/* 2-Column Grid: Expanded 3D Canvas (Left - 8 cols) + Volumetric Cards & Transect Profile (Right - 4 cols) */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
-          {/* Left: Expanded Interactive 3D Crater Canvas */}
+          {/* Left: Expanded Interactive 3D Crater Canvas (Lazy-loaded Three.js chunk) */}
           <div className="lg:col-span-8 flex flex-col gap-3 min-w-0">
-            <WoundDepthVisualizer3D
-              meshData={mesh3d}
-              maxDepthMm={maxDepthMm}
-              meanDepthMm={meanDepthMm}
-              woundVolumeCm3={woundVolumeCm3}
-              depthClassification={depthClassification}
-              calibrationPxPerCm={patient.arucoCalibration || 42.0}
-              rawImageSrc={rawImageSrc}
-              maskImageSrc={maskImageSrc}
-              woundAreaCm2={areaVal}
-              hotspot={gradcamHotspot}
-              onProfileGenerated={setLiveTransectProfile}
-            />
+            <Suspense
+              fallback={
+                <div className="w-full h-[360px] sm:h-[420px] rounded-3xl bg-slate-950 border border-slate-800 flex flex-col items-center justify-center gap-2 text-slate-300">
+                  <Box className="w-7 h-7 text-teal-400 animate-pulse" />
+                  <span className="text-xs font-mono font-bold">Loading 3D Depth Topology Viewer...</span>
+                </div>
+              }
+            >
+              <WoundDepthVisualizer3D
+                meshData={mesh3d}
+                maxDepthMm={maxDepthMm}
+                meanDepthMm={meanDepthMm}
+                woundVolumeCm3={woundVolumeCm3}
+                depthClassification={depthClassification}
+                calibrationPxPerCm={patient.arucoCalibration || 42.0}
+                rawImageSrc={rawImageSrc}
+                maskImageSrc={maskImageSrc}
+                woundAreaCm2={areaVal}
+                hotspot={gradcamHotspot}
+                onProfileGenerated={setLiveTransectProfile}
+              />
+            </Suspense>
           </div>
 
           {/* Right: Volumetric Metrics Cards + 2D Cross-Sectional Transect Profile */}

@@ -12,6 +12,8 @@ import AppointmentModal from './components/AppointmentModal'
 import ReverifyModal from './components/ReverifyModal'
 import ToolkitModal from './components/ToolkitModal'
 import ScannerCropperModal from './components/ScannerCropperModal'
+import LegalPagesView from './components/LegalPagesView'
+import { isLegalRoute } from './utils/legalRoutes'
 import { CloudArrowUp, Camera, Crop, Key, Copy, Check, SignIn, X } from '@phosphor-icons/react'
 
 import {
@@ -25,22 +27,50 @@ import {
   setPatientSessionToken,
   lookupWalkinReport,
   loginPatientAccount,
+  logoutPatientWebSession,
   fetchAuthenticatedReports,
   saveActiveWebReportState,
   loadActiveWebReportState,
   clearActiveWebReportState,
-  getSavedWebPatientUser,
-  setSavedWebPatientUser
+  getSavedWebPatientUser
 } from "./services/api"
 import { runEdgeInference } from "./services/edgeInference"
 import {
   saveOfflineAssessment,
   getPendingSyncCount,
   syncPendingAssessmentsToCloud,
-  registerAutoSync
+  registerAutoSync,
+  purgeSyncedOfflineRecords
 } from "./services/offlineStorage"
 
 export default function App() {
+  // Public legal routes (/privacy, /terms, /disclaimer, /account-deletion) accessible without login
+  const [legalPath, setLegalPath] = useState(() =>
+    typeof window !== 'undefined' && isLegalRoute(window.location.pathname) ? window.location.pathname : null
+  )
+
+  useEffect(() => {
+    const onPop = () => {
+      setLegalPath(isLegalRoute(window.location.pathname) ? window.location.pathname : null)
+    }
+    window.addEventListener('popstate', onPop)
+    return () => window.removeEventListener('popstate', onPop)
+  }, [])
+
+  const openLegalPage = (path) => {
+    if (typeof window !== 'undefined') {
+      window.history.pushState({}, '', path)
+    }
+    setLegalPath(path)
+  }
+
+  const closeLegalPage = () => {
+    if (typeof window !== 'undefined') {
+      window.history.pushState({}, '', '/')
+    }
+    setLegalPath(null)
+  }
+
   // Hydrate previously active report synchronously on mount (zero flash & satisfies React hook lint rules)
   const [initialSavedReport] = useState(() => loadActiveWebReportState())
 
@@ -131,6 +161,19 @@ export default function App() {
     }
   }, [appState, aiReport, formData, reportMetadata, imagePreview])
 
+  // Close inline App modals on Escape key
+  useEffect(() => {
+    if (!isRecoveryModalOpen && !confirmNewScanOpen) return
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        setIsRecoveryModalOpen(false)
+        setConfirmNewScanOpen(false)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [isRecoveryModalOpen, confirmNewScanOpen])
+
   const promoteSyncedCloudReport = (syncRes) => {
     const syncedResults = syncRes?.syncedResults || []
     if (syncedResults.length === 0) return
@@ -149,6 +192,7 @@ export default function App() {
 
   // --- INITIALIZE OFFLINE SYNC & LISTENERS (Edge AI is strictly lazy-loaded only when offline) ---
   useEffect(() => {
+    purgeSyncedOfflineRecords().catch(() => {})
     getPendingSyncCount().then(setPendingSyncCount).catch(console.warn)
 
     const handleOnline = () => setIsOnline(true)
@@ -296,14 +340,12 @@ export default function App() {
     }
   }
 
-  const handleWebAccountSignOut = () => {
-    setSavedWebPatientUser(null)
+  const handleWebAccountSignOut = async () => {
+    await logoutPatientWebSession()
     setWebAccountUser(null)
     setAccountReports([])
-    setPatientSessionToken(null)
-    clearActiveWebReportState()
     sessionStorage.removeItem('heal6_web_patient_id')
-    showNotice('info', 'Signed out of patient account.')
+    showNotice('info', 'Signed out and revoked your active session.')
   }
 
   const handleManualStatusRefresh = async () => {
@@ -764,6 +806,8 @@ export default function App() {
         hasIschemia: formData.hasIschemia,
         hasNeuropathy: formData.hasNeuropathy,
         isDeep: formData.isDeep,
+        consentAccepted: Boolean(consentAccepted),
+        consentVersion: '2026-12-v1',
         cropData
       }
 
@@ -1036,12 +1080,23 @@ export default function App() {
     currentPhase: aiReport
       ? (aiReport.riskLevel ?? aiReport.triageLevel ?? aiReport.triageCategory ?? aiReport.severity_tier ?? "Assessed")
       : "Pending",
-    triageColor: aiReport
-      ? (aiReport.triageColor ?? aiReport.triage_color ?? ((aiReport.calculatedSinbad ?? aiReport.sinbadBreakdown?.totalScore ?? aiReport.sinbadScore ?? 0) >= 4 ? '#f43f5e' : (aiReport.calculatedSinbad ?? aiReport.sinbadBreakdown?.totalScore ?? aiReport.sinbadScore ?? 0) >= 2 ? '#f59e0b' : '#10b981'))
-      : "#10b981",
     triageLabel: aiReport
       ? (aiReport.triageLevel ?? aiReport.riskLevel ?? aiReport.triageCategory ?? aiReport.triage_label ?? "LOW RISK")
       : "PENDING",
+    triageColor: (() => {
+      if (!aiReport) return "#059669"
+      const lbl = String(aiReport.triageLevel ?? aiReport.riskLevel ?? aiReport.triageCategory ?? aiReport.triage_label ?? '').toUpperCase()
+      const isHighOrCritical =
+        resolvedSinbadScore >= 4 ||
+        lbl.includes('CRITICAL') ||
+        lbl.includes('EMERGENCY') ||
+        lbl.includes('SURGICAL') ||
+        lbl.includes('HIGH') ||
+        lbl.includes('URGENT')
+      if (isHighOrCritical) return '#e11d48'
+      if (resolvedSinbadScore >= 2 || lbl.includes('MODERATE') || lbl.includes('ATTENTION')) return '#d97706'
+      return aiReport.triageColor ?? aiReport.triage_color ?? '#059669'
+    })(),
 
     verifiedByDoctor: Boolean(aiReport?.verifiedByDoctor),
     verificationStatus: aiReport?.verifiedByDoctor
@@ -1049,6 +1104,19 @@ export default function App() {
       : (aiReport?.isOfflineEdge ? "Edge Calculated (Offline Queue)" : "Pending Physician Review"),
     followUpDate: aiReport?.followUpDate,
     precautions: aiReport?.precautions || []
+  }
+
+  // ==========================================
+  // PUBLIC LEGAL & DATA DELETION ROUTES (/privacy, /terms, /disclaimer, /account-deletion)
+  // ==========================================
+  if (legalPath) {
+    return (
+      <LegalPagesView
+        pathname={legalPath}
+        onNavigate={openLegalPage}
+        onBack={closeLegalPage}
+      />
+    )
   }
 
   // ==========================================
@@ -1308,6 +1376,31 @@ export default function App() {
                     <Camera weight="bold" className="text-base text-teal-400" />
                     <span>{imagePreview ? 'Adjust Target Frame & Auto-Center Wound' : 'Open Live Camera & Auto-Center Wound Scanner'}</span>
                   </button>
+
+                  {/* Printable 25mm ArUco Spatial Calibration Marker Guide (Optional) */}
+                  <div className="mt-3 p-3 rounded-xl bg-teal-50/70 border border-teal-200/80 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+                    <div className="min-w-0 flex-1">
+                      <p className="font-bold text-teal-950">Optional: 25mm ArUco Scale Marker</p>
+                      <p className="text-[11px] text-teal-800 leading-snug mt-0.5">
+                        Place a printed 25mm marker flat beside your foot for calibrated cm² area. No printer? You can still submit an uncalibrated photo.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const w = window.open('', '_blank', 'noopener,noreferrer')
+                        if (!w) {
+                          showNotice('info', 'Allow pop-ups to print the 25mm ArUco calibration sheet at 100% scale.')
+                          return
+                        }
+                        w.document.write(`<!doctype html><html><head><title>Heal6 25mm ArUco Marker</title><style>body{font-family:system-ui,sans-serif;padding:24px;color:#0f172a} .card{border:1px dashed #64748b;padding:18px;display:inline-flex;flex-direction:column;align-items:center;gap:10px} .marker{width:25mm;height:25mm;background:#000;display:grid;grid-template-columns:repeat(6,1fr);grid-template-rows:repeat(6,1fr);box-sizing:border-box} .w{background:#fff} .b{background:#000} @media print{.no-print{display:none}}</style></head><body><h2>Heal6 25mm ArUco Calibration Marker (DICT_4X4_50 · ID 0)</h2><p>Print at <strong>100% / Actual Size</strong> (do not &ldquo;Fit to Page&rdquo;) and confirm each side measures <strong>25 mm (2.5 cm)</strong> with a ruler before placing flat next to the foot.</p><div class="card"><div class="marker">${[1,1,1,1,1,1, 1,0,1,0,0,1, 1,0,0,1,1,1, 1,1,0,0,1,1, 1,0,1,1,0,1, 1,1,1,1,1,1].map(c => `<div class="${c ? 'b' : 'w'}"></div>`).join('')}</div><small><strong>25mm × 25mm</strong> · Place flat next to foot</small></div><div class="no-print" style="margin-top:18px"><button onclick="window.print()" style="padding:10px 18px;background:#0d9488;color:#fff;border:0;border-radius:8px;font-weight:700;cursor:pointer">Print 25mm Marker (100% Scale)</button></div></body></html>`)
+                        w.document.close()
+                      }}
+                      className="shrink-0 px-3 py-1.5 rounded-lg bg-white hover:bg-teal-100 text-teal-800 border border-teal-300 font-bold text-[11px] cursor-pointer transition-colors"
+                    >
+                      Print 25mm Marker
+                    </button>
+                  </div>
                 </div>
 
                 {/* TOUCH CARDS FOR EXPERT TRIAGE */}
@@ -1368,6 +1461,16 @@ export default function App() {
                 <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.956 11.956 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" /></svg>
                 {!isOnline ? 'RUN PRELIMINARY OFFLINE SCREENING' : 'SUBMIT FOOT SCREENING FOR REVIEW'}
               </button>
+
+              <div className="pt-2 flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-[11px] font-semibold text-slate-500">
+                <a href="/privacy" onClick={(e) => { e.preventDefault(); openLegalPage('/privacy') }} className="hover:text-teal-700 underline-offset-2 hover:underline">Privacy Policy</a>
+                <span>•</span>
+                <a href="/terms" onClick={(e) => { e.preventDefault(); openLegalPage('/terms') }} className="hover:text-teal-700 underline-offset-2 hover:underline">Terms of Use</a>
+                <span>•</span>
+                <a href="/disclaimer" onClick={(e) => { e.preventDefault(); openLegalPage('/disclaimer') }} className="hover:text-teal-700 underline-offset-2 hover:underline">Medical Disclaimer</a>
+                <span>•</span>
+                <a href="/account-deletion" onClick={(e) => { e.preventDefault(); openLegalPage('/account-deletion') }} className="text-rose-600 hover:text-rose-700 underline-offset-2 hover:underline">Delete My Data</a>
+              </div>
             </div>
           </form>
         </div>
@@ -1391,6 +1494,9 @@ export default function App() {
         {/* Recover Walk-In Report / Registered Patient Sign-In Modal */}
         {isRecoveryModalOpen && (
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Access Your Screening Reports"
             className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
             onClick={() => setIsRecoveryModalOpen(false)}
           >
@@ -1640,7 +1746,7 @@ export default function App() {
 
         {/* Live Vascular / Specialist Directives Banner from Attending Physician */}
         {vascularReferrals.length > 0 && (
-          <div className="px-10 pb-6">
+          <div className="px-4 sm:px-8 md:px-10 pb-6">
             {vascularReferrals.slice(0, 2).map((ref) => {
               const isStat = String(ref.priority || '').toLowerCase() === 'stat'
               return (
@@ -1677,8 +1783,8 @@ export default function App() {
           </div>
         )}
 
-        <div className="px-10 grid grid-cols-1 md:grid-cols-12 gap-10 pb-10">
-          <div className="col-span-1 md:col-span-7 space-y-8">
+        <div className="px-4 sm:px-8 md:px-10 grid grid-cols-1 md:grid-cols-12 gap-6 md:gap-10 pb-8 sm:pb-10">
+          <div className="col-span-1 md:col-span-7 space-y-6 sm:space-y-8">
             <DiagnosticVisuals
               data={patientData}
               onOpenToolkit={() => setIsToolkitOpen(true)}
@@ -1697,7 +1803,7 @@ export default function App() {
           </div>
         </div>
 
-        <div className="px-10 pb-10">
+        <div className="px-4 sm:px-8 md:px-10 pb-8 sm:pb-10">
           <HealingTracker
             currentArea={patientData.currentArea}
             healingEstimateText={patientData.healingEstimate}
@@ -1705,7 +1811,7 @@ export default function App() {
           />
         </div>
 
-        <ReportFooter data={patientData} />
+        <ReportFooter data={patientData} onOpenLegal={openLegalPage} />
       </div>
 
       <ScheduleModal
@@ -1764,6 +1870,9 @@ export default function App() {
       {/* Confirmation before wiping active screening report */}
       {confirmNewScanOpen && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Start a New Foot Screening"
           className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 no-print"
           onClick={() => setConfirmNewScanOpen(false)}
         >

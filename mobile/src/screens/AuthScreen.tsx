@@ -21,7 +21,7 @@ import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { Colors } from '../constants/colors';
 import { Heal6Logo } from '../components/common/Heal6Logo';
 import { AuthService } from '../api/authService';
-import { AppStorage } from '../services/appStorage';
+import { AppStorage, Language } from '../services/appStorage';
 import { UserProfile } from '../types/profile.types';
 import { RootStackParamList, ROUTES } from '../navigation/routes';
 import { useApp } from '../context/AppContext';
@@ -126,7 +126,7 @@ const GoogleSignInSection: React.FC<GoogleSectionProps> = ({
 export const AuthScreen = () => {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation<Nav>();
-  const { language, setProfile } = useApp();
+  const { language, setLanguage, setProfile } = useApp();
   const t = getDictionary(language);
 
   const [tab, setTab] = useState<'signin' | 'signup'>('signin');
@@ -387,6 +387,21 @@ export const AuthScreen = () => {
         keyboardShouldPersistTaps="handled"
       >
         <View style={styles.card}>
+          <View style={styles.langSwitcherRow}>
+            {(['english', 'hindi', 'odia'] as Language[]).map((lang) => (
+              <TouchableOpacity
+                key={lang}
+                onPress={() => setLanguage(lang)}
+                style={[styles.langPill, language === lang && styles.langPillActive]}
+                activeOpacity={0.8}
+              >
+                <Text style={[styles.langPillText, language === lang && styles.langPillTextActive]}>
+                  {lang === 'english' ? 'English' : lang === 'hindi' ? 'हिन्दी' : 'ଓଡ଼ିଆ'}
+                </Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+
           <Heal6Logo />
 
           {/* Toggle Tabs */}
@@ -560,6 +575,13 @@ export const AuthScreen = () => {
           )}
 
           <Text style={styles.disclaimer}>{t.disclaimer}</Text>
+          <TouchableOpacity
+            onPress={() => setPrivacyModalOpen(true)}
+            style={styles.publicLegalRow}
+            accessibilityRole="button"
+          >
+            <Text style={styles.publicLegalText}>Privacy Policy • Terms • Medical Disclaimer • Data Deletion</Text>
+          </TouchableOpacity>
         </View>
       </ScrollView>
 
@@ -859,6 +881,35 @@ const styles = StyleSheet.create({
   googleG: { color: '#4285F4', fontWeight: '900', fontSize: 20, marginRight: 10 },
   googleText: { color: Colors.textPrimary, fontWeight: '700', fontSize: 14 },
   disclaimer: { color: Colors.textMuted, fontSize: 10, lineHeight: 14, textAlign: 'center', marginTop: 16 },
+  langSwitcherRow: {
+    flexDirection: 'row',
+    justifyContent: 'center',
+    gap: 6,
+    marginBottom: 14,
+  },
+  langPill: {
+    paddingHorizontal: 11,
+    paddingVertical: 5,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: Colors.border,
+    backgroundColor: '#F8FAFC',
+  },
+  langPillActive: {
+    backgroundColor: Colors.primaryLight,
+    borderColor: Colors.primaryTeal,
+  },
+  langPillText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: Colors.textSecondary,
+  },
+  langPillTextActive: {
+    color: Colors.primaryDark,
+    fontWeight: '800',
+  },
+  publicLegalRow: { marginTop: 8, alignItems: 'center', paddingVertical: 4 },
+  publicLegalText: { color: Colors.primaryDark, fontSize: 11, fontWeight: '700', textDecorationLine: 'underline', textAlign: 'center' },
   consentBox: {
     backgroundColor: '#F0FDFA',
     borderWidth: 1,

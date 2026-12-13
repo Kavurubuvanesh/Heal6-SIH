@@ -19,7 +19,7 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 # Escape `%` so ConfigParser interpolation never fails on URL-encoded cloud DB passwords (e.g. %40, %21)
-_alembic_url = settings.alembic_database_url
+_alembic_url = config.get_main_option("sqlalchemy.url") or settings.alembic_database_url
 config.set_main_option("sqlalchemy.url", _alembic_url.replace("%", "%%"))
 target_metadata = Base.metadata
 

@@ -1,7 +1,16 @@
-import React from 'react'
+import React, { useEffect } from 'react'
 import { FilePdf, X, Printer, ShieldCheck, FirstAid, Warning, Heart } from '@phosphor-icons/react'
 
 export default function ToolkitModal({ isOpen, onClose, data }) {
+  useEffect(() => {
+    if (!isOpen) return
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') onClose?.()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [isOpen, onClose])
+
   if (!isOpen) return null
 
   const phase = data?.currentPhase || "Routine Monitoring"
@@ -19,8 +28,17 @@ export default function ToolkitModal({ isOpen, onClose, data }) {
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fade-in printable-modal-root">
-      <div className="bg-white rounded-3xl shadow-2xl w-full max-w-2xl overflow-hidden border border-teal-500/20 max-h-[90vh] flex flex-col printable-modal-card">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Preventive Foot Protection and Care Toolkit"
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fade-in printable-modal-root"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="bg-white rounded-3xl shadow-2xl w-full max-w-2xl overflow-hidden border border-teal-500/20 max-h-[90vh] flex flex-col printable-modal-card"
+      >
         {/* Modal Header */}
         <div className="bg-teal-700 p-5 flex items-center justify-between text-white shrink-0">
           <div className="flex items-center gap-3">

@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { useEffect } from 'react'
 import {
   Pill,
   WarningCircle,
@@ -9,6 +9,15 @@ import {
 } from '@phosphor-icons/react'
 
 export default function RxModal({ isOpen, onClose, data }) {
+  useEffect(() => {
+    if (!isOpen) return
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') onClose?.()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [isOpen, onClose])
+
   if (!isOpen) return null
 
   const isVerified = Boolean(data?.verifiedByDoctor)
@@ -26,8 +35,17 @@ export default function RxModal({ isOpen, onClose, data }) {
   }
 
   return (
-    <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-fade-in printable-modal-root">
-      <div className="bg-white rounded-3xl w-full max-w-lg overflow-hidden shadow-2xl border border-blue-200 max-h-[90vh] flex flex-col printable-modal-card">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Prescriptions and Medication Orders"
+      onClick={onClose}
+      className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-fade-in printable-modal-root"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="bg-white rounded-3xl w-full max-w-lg overflow-hidden shadow-2xl border border-blue-200 max-h-[90vh] flex flex-col printable-modal-card"
+      >
 
         {/* Modal Header */}
         <div className={`px-6 py-4 flex justify-between items-center text-white shrink-0 ${isVerified ? 'bg-blue-700' : 'bg-slate-800'}`}>

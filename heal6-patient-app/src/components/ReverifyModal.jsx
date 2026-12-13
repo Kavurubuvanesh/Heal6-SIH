@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react'
+import React, { useState, useRef, useEffect } from 'react'
 import { ArrowClockwise, CameraPlus, CheckCircle, Trash, X, ShieldCheck } from '@phosphor-icons/react'
 import { submitPatientReverification, compressImageFileForUpload } from '../services/api'
 
@@ -9,6 +9,15 @@ export default function ReverifyModal({ isOpen, onClose, onSubmitted, patientId 
   const [notes, setNotes] = useState("")
   const [extraPhotos, setExtraPhotos] = useState([])
   const fileInputRef = useRef(null)
+
+  useEffect(() => {
+    if (!isOpen) return
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') onClose?.()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [isOpen, onClose])
 
   if (!isOpen) return null
 
@@ -70,8 +79,17 @@ export default function ReverifyModal({ isOpen, onClose, onSubmitted, patientId 
   }
 
   return (
-    <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 no-print animate-fade-in">
-      <div className="bg-white rounded-3xl w-full max-w-lg overflow-hidden shadow-2xl border border-teal-500/20 max-h-[90vh] flex flex-col">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Request Physician Re-Verification"
+      onClick={onClose}
+      className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 no-print animate-fade-in"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="bg-white rounded-3xl w-full max-w-lg overflow-hidden shadow-2xl border border-teal-500/20 max-h-[90vh] flex flex-col"
+      >
 
         {isSuccess ? (
           <div className="p-10 text-center space-y-4">

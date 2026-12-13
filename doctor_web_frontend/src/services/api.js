@@ -166,6 +166,14 @@ export function setAuthToken(token) {
 }
 
 export function logoutDoctor() {
+  const token = getAuthToken()
+  if (token && typeof fetch === 'function') {
+    fetch(`${API_BASE_URL}/api/v1/auth/logout`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      keepalive: true,
+    }).catch(() => {})
+  }
   setAuthToken(null)
 }
 

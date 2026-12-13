@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { View, Text, StyleSheet, ScrollView, TouchableOpacity } from 'react-native';
+import { Alert, View, Text, StyleSheet, ScrollView, TouchableOpacity } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import * as ImagePicker from 'expo-image-picker';
 import { Ionicons } from '@expo/vector-icons';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { Colors } from '../constants/colors';
@@ -37,6 +38,29 @@ export const ScannerInstructionsScreen = ({ navigation }: Props) => {
     navigation.navigate(ROUTES.CAMERA_SCAN);
   };
 
+  const pickFromGallery = async () => {
+    try {
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        Alert.alert(
+          t.galleryPermissionTitle || 'Photo Library Access Required',
+          t.galleryPermissionMsg || 'Please allow photo library access in Settings to choose an existing foot photograph.'
+        );
+        return;
+      }
+      const res = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        allowsEditing: false,
+        quality: 0.92,
+      });
+      if (res.canceled || !res.assets?.length || !res.assets[0].uri) return;
+      const uri = res.assets[0].uri;
+      navigation.navigate(ROUTES.IMAGE_REVIEW, { imageUri: uri, originalUri: uri });
+    } catch {
+      Alert.alert('Gallery Error', 'Could not open your photo library. Please try again.');
+    }
+  };
+
   const allChecked = Object.values(checklist).every(Boolean);
 
   return (
@@ -70,10 +94,30 @@ export const ScannerInstructionsScreen = ({ navigation }: Props) => {
               {t.confirmAllAndScan || 'Confirm All & Start Scan'}
             </Text>
             <Text style={styles.quickStartSubtitle}>
-              Skip manual checklist for repeat scans & clinical trials
+              {t.skipManualChecklist || 'Quick-start camera for repeat home screenings'}
             </Text>
           </View>
           <Ionicons name="arrow-forward-circle" size={26} color={Colors.white} />
+        </TouchableOpacity>
+
+        {/* Choose Photo from Gallery Option */}
+        <TouchableOpacity
+          style={styles.galleryBanner}
+          onPress={pickFromGallery}
+          activeOpacity={0.85}
+        >
+          <View style={styles.galleryBannerIcon}>
+            <Ionicons name="images-outline" size={20} color={Colors.primaryTeal} />
+          </View>
+          <View style={{ flex: 1, marginLeft: 12 }}>
+            <Text style={styles.galleryBannerTitle}>
+              {t.chooseFromGallery || 'Choose Photo from Gallery'}
+            </Text>
+            <Text style={styles.galleryBannerSubtitle}>
+              {t.chooseFromGallerySub || 'Select an existing clear foot photo from your phone'}
+            </Text>
+          </View>
+          <Ionicons name="chevron-forward" size={20} color={Colors.primaryTeal} />
         </TouchableOpacity>
 
         {/* Step 1 */}
@@ -225,6 +269,34 @@ const styles = StyleSheet.create({
     color: '#DCEFF6',
     fontSize: 11,
     marginTop: 2,
+  },
+  galleryBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: Colors.white,
+    borderRadius: 14,
+    padding: 12,
+    marginBottom: 16,
+    borderWidth: 1.2,
+    borderColor: Colors.primaryTeal,
+  },
+  galleryBannerIcon: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: Colors.primaryLight,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  galleryBannerTitle: {
+    color: Colors.primaryDark,
+    fontWeight: '800',
+    fontSize: 13.5,
+  },
+  galleryBannerSubtitle: {
+    color: Colors.textSecondary,
+    fontSize: 11,
+    marginTop: 1,
   },
   guideStep: {
     flexDirection: 'row',

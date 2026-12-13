@@ -7,7 +7,9 @@ Provides:
 3. Strict role-based and patient-ownership authorization dependencies.
 """
 
+import hmac
 import os
+import uuid
 import bcrypt
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any
@@ -42,16 +44,95 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 
 
 def create_access_token(data: Dict[str, Any], expires_delta: Optional[timedelta] = None) -> str:
-    """Creates a cryptographically signed HS256 JWT access token."""
+    """Creates a cryptographically signed HS256 JWT access token with unique jti for revocation."""
     to_encode = data.copy()
     now_utc = datetime.now(timezone.utc)
     expire = now_utc + (expires_delta or timedelta(hours=settings.JWT_EXPIRATION_HOURS))
     to_encode.update({
+        "jti": to_encode.get("jti") or uuid.uuid4().hex,
         "exp": expire,
         "iat": now_utc,
         "iss": "Heal6 Clinical Telemetry Security Engine"
     })
     return jwt.encode(to_encode, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
+
+
+def _parse_iso_ts(raw: Optional[str]) -> Optional[float]:
+    if not raw or not str(raw).strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw).strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def revoke_token_sync(token: Optional[str], actor_type: str = "unknown", actor_id: str = "") -> bool:
+    """Persists a JWT's jti into revoked_tokens so it is immediately rejected across all workers."""
+    if not token:
+        return False
+    payload = decode_access_token(token)
+    if not payload:
+        return False
+    jti = str(payload.get("jti") or "").strip()
+    if not jti:
+        return False
+    now_utc = datetime.now(timezone.utc)
+    exp_raw = payload.get("exp")
+    try:
+        exp_iso = datetime.fromtimestamp(float(exp_raw), tz=timezone.utc).isoformat()
+    except Exception:
+        exp_iso = (now_utc + timedelta(hours=settings.JWT_EXPIRATION_HOURS)).isoformat()
+    try:
+        from app.db.patient_db import execute
+        execute(
+            """INSERT OR IGNORE INTO revoked_tokens(jti, actor_type, actor_id, expires_at, revoked_at)
+               VALUES(?, ?, ?, ?, ?)""",
+            (
+                jti,
+                str(actor_type or payload.get("role") or "unknown"),
+                str(actor_id or payload.get("sub") or ""),
+                exp_iso,
+                now_utc.isoformat(),
+            ),
+        )
+        # Opportunistically prune already-expired denylist entries
+        execute("DELETE FROM revoked_tokens WHERE expires_at < ?", (now_utc.isoformat(),))
+        return True
+    except Exception:
+        return False
+
+
+def is_token_jti_revoked_sync(payload: Optional[Dict[str, Any]]) -> bool:
+    """Checks whether a decoded JWT's jti appears in the shared revoked_tokens denylist."""
+    if not payload:
+        return True
+    jti = str(payload.get("jti") or "").strip()
+    if not jti:
+        return False
+    try:
+        from app.db.patient_db import fetchone
+        row = fetchone("SELECT 1 FROM revoked_tokens WHERE jti = ? LIMIT 1", (jti,))
+        return row is not None
+    except Exception:
+        return False
+
+
+def is_issued_before_cutoff(payload: Dict[str, Any], invalidated_before_iso: Optional[str]) -> bool:
+    """Returns True if token `iat` precedes the account's `tokens_invalidated_before` timestamp."""
+    cutoff_ts = _parse_iso_ts(invalidated_before_iso)
+    if cutoff_ts is None:
+        return False
+    iat_raw = payload.get("iat")
+    if iat_raw is None:
+        return True
+    try:
+        # Tokens minted strictly before the password-reset / invalidation moment are rejected
+        return float(iat_raw) < cutoff_ts
+    except Exception:
+        return True
 
 
 def decode_access_token(token: str) -> Optional[Dict[str, Any]]:
@@ -188,7 +269,8 @@ def _sync_registered_doctor_from_db(email: str) -> Optional[Dict[str, Any]]:
                 "role": (rdict.get("role") or "").strip() or "Attending Podiatric & DFU Specialist",
                 "department": (rdict.get("department") or "").strip() or "Endocrinology & Diabetic Foot Unit",
                 "license": (rdict.get("license") or "").strip() or f"MED-IND-2026-{10000 + int(rdict['id'])}",
-                "facility": (rdict.get("facility") or "").strip() or "Heal6 Podiatric & Limb Preservation Center"
+                "facility": (rdict.get("facility") or "").strip() or "Heal6 Podiatric & Limb Preservation Center",
+                "tokens_invalidated_before": (rdict.get("tokens_invalidated_before") or "").strip(),
             }
             VERIFIED_STAFF_REGISTRY[doc["email"]] = doc
             return doc
@@ -198,13 +280,15 @@ def _sync_registered_doctor_from_db(email: str) -> Optional[Dict[str, Any]]:
 
 
 def resolve_doctor_from_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
-    """Synchronously validates a doctor JWT and returns the clinician profile, or None."""
+    """Synchronously validates a doctor JWT (including revocation & password-reset invalidation) and returns profile."""
     if not token:
         return None
     payload = decode_access_token(token)
     if payload is None:
         return None
     if payload.get("typ") == "media" or payload.get("role") in ("patient", "web_patient"):
+        return None
+    if is_token_jti_revoked_sync(payload):
         return None
 
     email: Optional[str] = payload.get("sub")
@@ -214,6 +298,23 @@ def resolve_doctor_from_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
     email_key = str(email).strip().lower()
     doctor = VERIFIED_STAFF_REGISTRY.get(email_key) or _sync_registered_doctor_from_db(email_key)
     if doctor is None:
+        return None
+
+    # Check account-wide invalidation cutoff (e.g. after clinician password reset across multi-worker DB)
+    inv_before = doctor.get("tokens_invalidated_before") or ""
+    if not inv_before:
+        try:
+            from app.db.patient_db import fetchone
+            u_row = fetchone(
+                "SELECT tokens_invalidated_before FROM users WHERE LOWER(email) = ? AND auth_provider = 'doctor' LIMIT 1",
+                (email_key,),
+            )
+            if u_row and u_row["tokens_invalidated_before"]:
+                inv_before = str(u_row["tokens_invalidated_before"])
+                doctor["tokens_invalidated_before"] = inv_before
+        except Exception:
+            pass
+    if inv_before and is_issued_before_cutoff(payload, inv_before):
         return None
 
     return {
@@ -364,6 +465,13 @@ async def authorize_doctor_or_patient_access(
             detail="Invalid or expired access token.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    revoked = await run_in_threadpool(is_token_jti_revoked_sync, payload)
+    if revoked:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session has been signed out or revoked. Please sign in again.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
     role = payload.get("role")
     if role == "web_patient":
@@ -382,9 +490,9 @@ async def authorize_doctor_or_patient_access(
         except (TypeError, ValueError):
             uid = None
         if uid is not None:
-            from app.core.patient_auth import _patient_account_exists_sync
-            exists = await run_in_threadpool(_patient_account_exists_sync, uid)
-            if not exists:
+            from app.core.patient_auth import _patient_session_valid_sync
+            valid = await run_in_threadpool(_patient_session_valid_sync, uid, payload)
+            if not valid:
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     detail="Account session has been revoked or deleted. Please sign in again.",

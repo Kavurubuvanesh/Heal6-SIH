@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useState, useEffect } from 'react'
 import { CalendarCheck, X, User, FirstAid, Clock, Check, Warning, Stethoscope } from '@phosphor-icons/react'
 import { bookPatientAppointment } from '../services/api'
 
@@ -17,6 +17,15 @@ export default function ScheduleModal({ isOpen, onClose, onConfirm, data }) {
   const [preferredTime, setPreferredTime] = useState('10:00 AM')
   const [isBooking, setIsBooking] = useState(false)
   const [bookingError, setBookingError] = useState('')
+
+  useEffect(() => {
+    if (!isOpen) return
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') onClose?.()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [isOpen, onClose])
 
   if (!isOpen) return null
 
@@ -92,8 +101,17 @@ export default function ScheduleModal({ isOpen, onClose, onConfirm, data }) {
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 no-print animate-fade-in">
-      <div className="bg-white rounded-3xl shadow-2xl w-full max-w-lg overflow-hidden border border-teal-500/20 max-h-[90vh] flex flex-col">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Request Clinic Consultation"
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 no-print animate-fade-in"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="bg-white rounded-3xl shadow-2xl w-full max-w-lg overflow-hidden border border-teal-500/20 max-h-[90vh] flex flex-col"
+      >
 
         {/* Modal Header */}
         <div className="bg-[#0F594E] px-6 py-4 flex items-center justify-between text-white shrink-0">
@@ -174,7 +192,7 @@ export default function ScheduleModal({ isOpen, onClose, onConfirm, data }) {
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="text-[11px] font-extrabold text-slate-600 uppercase tracking-wider block mb-1.5">
                 2. Preferred Date

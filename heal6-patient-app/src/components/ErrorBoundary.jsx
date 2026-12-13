@@ -13,8 +13,15 @@ export default class ErrorBoundary extends React.Component {
     }
   }
 
-  componentDidCatch(error) {
-    console.error('[Heal6 Patient Web ErrorBoundary]', error)
+  componentDidCatch(error, info) {
+    console.error('[Heal6 Patient Web ErrorBoundary]', error, info)
+    try {
+      if (typeof window !== 'undefined' && typeof window.__HEAL6_REPORT_ERROR__ === 'function') {
+        window.__HEAL6_REPORT_ERROR__(error, { componentStack: info?.componentStack, surface: 'patient_web' })
+      }
+    } catch {
+      // Never throw inside error boundary
+    }
   }
 
   render() {

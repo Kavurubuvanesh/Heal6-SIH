@@ -140,34 +140,35 @@ def test_object_storage_and_thumbnail_compaction():
 
 
 def test_alembic_upgrade_head_on_fresh_db():
-    """6.1/6.5: Verify `alembic upgrade head` creates all 14 unified tables cleanly."""
+    """6.1/6.5 + Wave 4: Verify `alembic upgrade head` creates all unified tables & Wave 4 columns cleanly."""
+    from alembic.config import Config as AlembicConfig
+    from alembic import command as alembic_command
+
     fresh_dir = tempfile.mkdtemp(prefix="heal6_alembic_")
     fresh_db = os.path.join(fresh_dir, "fresh.db").replace("\\", "/")
     try:
-        env = os.environ.copy()
-        env["DATABASE_URL"] = f"sqlite+aiosqlite:///{fresh_db}"
-        proc = subprocess.run(
-            [sys.executable, "-m", "alembic", "upgrade", "head"],
-            cwd=BACKEND_DIR,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        assert proc.returncode == 0, f"Alembic failed: {proc.stdout}\n{proc.stderr}"
+        cfg = AlembicConfig(os.path.join(BACKEND_DIR, "alembic.ini"))
+        cfg.set_main_option("script_location", os.path.join(BACKEND_DIR, "alembic"))
+        cfg.set_main_option("sqlalchemy.url", f"sqlite:///{fresh_db}")
+        alembic_command.upgrade(cfg, "head")
+
         import sqlite3
         conn = sqlite3.connect(fresh_db)
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        user_cols = {r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+        report_cols = {r[1] for r in conn.execute("PRAGMA table_info(mobile_reports)").fetchall()}
         conn.close()
         expected = {
             "patients", "wound_assessments", "physician_validations", "reverification_requests",
-            "users", "profiles", "mobile_reports", "appointments", "pdf_tokens",
+            "users", "profiles", "mobile_reports", "appointments", "pdf_tokens", "revoked_tokens",
             "doctor_reviews", "clinical_audit_log", "password_reset_codes", "vascular_referrals",
             "device_push_tokens",
         }
         missing = expected - tables
         assert not missing, f"Missing Alembic tables: {missing}"
+        assert "tokens_invalidated_before" in user_cols
+        assert "consent_accepted_at" in report_cols
+        assert "consent_version" in report_cols
     finally:
         shutil.rmtree(fresh_dir, ignore_errors=True)
 
