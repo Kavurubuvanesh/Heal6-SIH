@@ -24,6 +24,7 @@ import {
   analyzeWoundWithBackend,
   calculateLocalSinbadScore,
   fetchPatientQueue,
+  fetchPatientById,
   fetchDoctorAppointments,
   updateDoctorAppointment,
   createDoctorAppointment,
@@ -118,6 +119,8 @@ export default function App() {
   const [ischemia, setIschemia] = useState(false)
   const [neuropathy, setNeuropathy] = useState(false)
   const [depthDeep, setDepthDeep] = useState(false)
+  const [hasInfection, setHasInfection] = useState(false)
+  const [analyzedSinbadScore, setAnalyzedSinbadScore] = useState(null)
 
   // Clinic Intake Image & AI State
   const [imageSrc, setImageSrc] = useState(null)
@@ -151,6 +154,7 @@ export default function App() {
   const allLiveCasesRef = useRef([])
   const showArchivedRef = useRef(false)
   const stepTimersRef = useRef([])
+  const fetchedChartKeysRef = useRef(new Set())
 
   useEffect(() => {
     allLiveCasesRef.current = allLiveCases
@@ -183,6 +187,8 @@ export default function App() {
     setIschemia(false)
     setNeuropathy(false)
     setDepthDeep(false)
+    setHasInfection(false)
+    setAnalyzedSinbadScore(null)
 
     setImageSrc(null)
     setImageFile(null)
@@ -241,6 +247,8 @@ export default function App() {
     setIschemia(found.ischemiaScore === 1)
     setNeuropathy(found.neuropathyScore === 1)
     setDepthDeep(found.depthScore === 1)
+    setHasInfection(found.bacterialScore === 1)
+    setAnalyzedSinbadScore(null)
     // Explicitly clear prior wound image & analysis so today's fresh foot photograph must be uploaded
     setImageSrc(null)
     setImageFile(null)
@@ -651,6 +659,39 @@ export default function App() {
     }
   }
 
+  const loadFullPatientChart = async (patientId) => {
+    if (!patientId) return
+    const res = await fetchPatientById(patientId)
+    if (!res.success || !res.data) return
+    const full = res.data
+    const mergeChart = (prev) => {
+      let matched = false
+      const next = prev.map((p) => {
+        if (String(p.id || '').trim().toLowerCase() === String(full.id || patientId).trim().toLowerCase()) {
+          matched = true
+          return { ...p, ...full }
+        }
+        return p
+      })
+      return matched ? next : [full, ...next]
+    }
+    setAllLiveCases(mergeChart)
+    setPatientCases(mergeChart)
+  }
+
+  useEffect(() => {
+    if (viewMode !== 'dashboard' || activeTab !== 'command_center' || !patient?.id) return
+    const chartKey = `${patient.id}::${patient.assessmentId || ''}`
+    const needsFullChart =
+      !patient.gradcamOverlay ||
+      !patient.mesh3d ||
+      Object.keys(patient.mesh3d || {}).length === 0 ||
+      !fetchedChartKeysRef.current.has(chartKey)
+    if (!needsFullChart) return
+    fetchedChartKeysRef.current.add(chartKey)
+    loadFullPatientChart(patient.id)
+  }, [viewMode, activeTab, patient?.id, patient?.assessmentId])
+
   // Guarded patient chart opener: NEVER opens Command Center with a different patient if ID has no scan yet
   const openPatientChartById = (targetId, fallbackPatientObj = null) => {
     const norm = String(targetId || '').trim().toLowerCase()
@@ -667,6 +708,7 @@ export default function App() {
       setQueueNotice(null)
       setSelectedPatientId(match.id)
       setActiveTab('command_center')
+      loadFullPatientChart(match.id)
       return true
     }
 
@@ -690,14 +732,15 @@ export default function App() {
     return false
   }
 
-  // Calculate dynamic SINBAD score (Total 0 to 6 points) — unified >=60% bacterial cutoff
-  const calculatedSinbadScore =
+  // Calculate dynamic SINBAD score (Total 0 to 6 points); lock to authoritative backend score after analysis
+  const localSinbadEstimate =
     (siteHindfoot ? 1 : 0) +
     (ischemia ? 1 : 0) +
     (neuropathy ? 1 : 0) +
     (depthDeep ? 1 : 0) +
-    (infectionRisk >= 60 ? 1 : 0) +
+    (hasInfection || infectionRisk >= 60 ? 1 : 0) +
     (woundArea >= 1.0 ? 1 : 0)
+  const calculatedSinbadScore = hasAnalyzed && analyzedSinbadScore !== null ? analyzedSinbadScore : localSinbadEstimate
 
   // Trigger AI analysis with live backend call (REQUIRES a freshly uploaded or captured photograph on Clinic Intake)
   const handleRunAnalysis = async () => {
@@ -741,6 +784,7 @@ export default function App() {
         hasIschemia: ischemia,
         hasNeuropathy: neuropathy,
         isDeep: depthDeep,
+        hasInfection: hasInfection,
         patientName: resolvedIntakeName || 'Walk-In Patient',
         patientAge: String(intakePatientAge || ''),
         patientGender: intakePatientGender || 'Male',
@@ -771,13 +815,20 @@ export default function App() {
       if (d.ai_diagnostics?.tissue_breakdown) {
         setTissueBreakdown(d.ai_diagnostics.tissue_breakdown)
       }
+      if (typeof d.sinbad_score === 'number') {
+        setAnalyzedSinbadScore(d.sinbad_score)
+      }
       if (d.triage_label) setTriageLabel(d.triage_label)
       if (d.triage_color) setTriageColor(d.triage_color)
       if (d.healing_time) setHealingTime(d.healing_time)
       setHasAnalyzed(true)
 
       const targetPatientId = d.patient_id || d.patient_record?.id || intakeLinkedPatientId || null
-      const q = await fetchPatientQueue({ archivedOnly: showArchivedRef.current })
+      if (showArchivedRef.current) {
+        setShowArchived(false)
+        showArchivedRef.current = false
+      }
+      const q = await fetchPatientQueue({ archivedOnly: false })
       if (q.success && q.data) {
         setAllLiveCases(q.data)
         setPatientCases(q.data)
@@ -1122,13 +1173,15 @@ export default function App() {
                           locationLabel={intakeLocationLabel}
                           setLocationLabel={setIntakeLocationLabel}
                           siteHindfoot={siteHindfoot}
-                          setSiteHindfoot={setSiteHindfoot}
+                          setSiteHindfoot={(v) => { setSiteHindfoot(v); setHasAnalyzed(false); setAnalyzedSinbadScore(null) }}
                           ischemia={ischemia}
-                          setIschemia={setIschemia}
+                          setIschemia={(v) => { setIschemia(v); setHasAnalyzed(false); setAnalyzedSinbadScore(null) }}
                           neuropathy={neuropathy}
-                          setNeuropathy={setNeuropathy}
+                          setNeuropathy={(v) => { setNeuropathy(v); setHasAnalyzed(false); setAnalyzedSinbadScore(null) }}
                           depthDeep={depthDeep}
-                          setDepthDeep={setDepthDeep}
+                          setDepthDeep={(v) => { setDepthDeep(v); setHasAnalyzed(false); setAnalyzedSinbadScore(null) }}
+                          hasInfection={hasInfection}
+                          setHasInfection={(v) => { setHasInfection(v); setHasAnalyzed(false); setAnalyzedSinbadScore(null) }}
                           onRunAnalysis={handleRunAnalysis}
                           isAnalyzing={isAnalyzing}
                           analysisStep={analysisStep}
@@ -1165,7 +1218,8 @@ export default function App() {
               </main>
             </div>
 
-            {/* 3. Clinical Modals */}
+            {/* 3. Clinical Modals (protected inside ClinicalErrorBoundary) */}
+            <ClinicalErrorBoundary onReset={() => { setIsReportModalOpen(false); setIsReferralModalOpen(false); setIsFhirModalOpen(false); setIsDoctorAuthModalOpen(false); setIsScribeModalOpen(false); }}>
             <ReportModal
               isOpen={isReportModalOpen}
               onClose={() => setIsReportModalOpen(false)}
@@ -1219,6 +1273,7 @@ export default function App() {
               activePatient={patient}
               isLiveBackend={isLiveBackend}
             />
+            </ClinicalErrorBoundary>
           </motion.div>
         )}
       </AnimatePresence>

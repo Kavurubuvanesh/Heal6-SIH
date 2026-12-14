@@ -12,13 +12,14 @@ import { PatientRecord } from '../types/assessment.types';
 import { SinbadResponse } from '../types/sinbad.types';
 import { RootStackParamList, ScanStackParamList, ROUTES } from '../navigation/routes';
 import { useApp } from '../context/AppContext';
+import { extractApiErrorMessage } from '../utils/errorFormat';
 
 type Props = NativeStackScreenProps<ScanStackParamList, 'AnalysisLoading'>;
 
 export const AnalysisLoadingScreen = ({ route, navigation }: Props) => {
   const insets = useSafeAreaInsets();
   const { profile } = useApp();
-  const { imageUri, patientId, clinicalData } = route.params;
+  const { imageUri, patientId, clinicalData, cropData } = route.params;
   const [step, setStep] = useState(1);
   const [queueing, setQueueing] = useState(false);
   const lastLocationRef = useRef<{ latitude: number | null; longitude: number | null }>({ latitude: null, longitude: null });
@@ -40,6 +41,7 @@ export const AnalysisLoadingScreen = ({ route, navigation }: Props) => {
         patientIdentifier: patientId,
         image: { uri: imageUri, type: 'image/jpeg', name: 'foot_scan.jpg' },
         clinicalData,
+        cropData,
         latitude: location.latitude ?? undefined,
         longitude: location.longitude ?? undefined,
       });
@@ -62,17 +64,16 @@ export const AnalysisLoadingScreen = ({ route, navigation }: Props) => {
       setTimeout(() => navigation.replace(ROUTES.RESULT_SUMMARY, { record, response: result }), 450);
     } catch (err: any) {
       const httpStatus = err?.response?.status;
-      const serverDetail =
-        err?.response?.data?.detail ||
-        (typeof err?.response?.data === 'string' ? err.response.data : null) ||
-        err?.message ||
-        'Could not connect to the Heal6 clinical screening server.';
+      const serverDetail = extractApiErrorMessage(
+        err,
+        'Could not connect to the Heal6 clinical screening server.'
+      );
       console.warn('⚠️ [SCREENING ERROR] Cloud analysis failed (fail-closed, no fake diagnosis):', serverDetail);
 
       const isQualityIssue = httpStatus === 422 || httpStatus === 400;
       setErrorState({
         title: isQualityIssue ? 'Photo Could Not Be Screened' : 'Cloud Analysis Unavailable — Not Diagnosed',
-        detail: String(serverDetail),
+        detail: serverDetail,
         isQualityIssue,
       });
     }
@@ -99,6 +100,7 @@ export const AnalysisLoadingScreen = ({ route, navigation }: Props) => {
         patientIdentifier: patientId,
         imageUri,
         clinicalData,
+        cropData,
         latitude: lastLocationRef.current.latitude,
         longitude: lastLocationRef.current.longitude,
       });

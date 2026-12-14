@@ -203,15 +203,17 @@ def _classify_wound_pixels_cielab(rgb_224: np.ndarray, binary_mask_224: np.ndarr
 # 3. HIGH-PRECISION MULTI-TISSUE INFERENCE
 # ==========================================
 def predict_wound_mask(image: Image.Image, threshold: float = 0.5) -> dict:
+    image = image.convert("RGB")
     orig_w, orig_h = image.size
     model = load_segmentation_model()
 
     # Run each architecture at its exact training resolution (UNet++ = 256x256, Attention U-Net = 224x224)
     infer_size = UNETPP_IMAGE_SIZE if _model_type == "sota_unetplusplus" else ATTENTION_UNET_IMAGE_SIZE
     resized_img = image.resize((infer_size, infer_size), Image.Resampling.BILINEAR)
-    rgb_grid = np.array(resized_img.convert("RGB"), dtype=np.uint8)
+    rgb_img = resized_img.convert("RGB")
+    rgb_grid = np.array(rgb_img, dtype=np.uint8)
 
-    input_tensor = F.to_tensor(resized_img)
+    input_tensor = F.to_tensor(rgb_img)
     input_tensor = F.normalize(input_tensor, mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
     input_tensor = input_tensor.unsqueeze(0).to(device)
 
@@ -360,5 +362,6 @@ def predict_wound_mask(image: Image.Image, threshold: float = 0.5) -> dict:
             "raw_mask_np": (full_res_mask * 255).astype(np.uint8) if is_wound else np.zeros((orig_h, orig_w), dtype=np.uint8),
             "wound_roi": wound_roi,
             "cropped_image_base64": cropped_image_b64,
-            "cropped_mask_base64": cropped_mask_b64
+            "cropped_mask_base64": cropped_mask_b64,
+            "model_type": _model_type,
         }

@@ -27,6 +27,9 @@ import {
   setPatientSessionToken,
   lookupWalkinReport,
   loginPatientAccount,
+  registerPatientAccount,
+  requestPatientPasswordReset,
+  confirmPatientPasswordReset,
   logoutPatientWebSession,
   fetchAuthenticatedReports,
   saveActiveWebReportState,
@@ -93,6 +96,7 @@ export default function App() {
     isHindfoot: false,
     hasIschemia: false,
     hasNeuropathy: false,
+    hasInfection: false,
     isDeep: false,
     ...(initialSavedReport?.formData || {})
   }))
@@ -120,10 +124,21 @@ export default function App() {
   // Persistent session recovery, signed-in mobile account, retry choice & inline banners
   const [isRecoveryModalOpen, setIsRecoveryModalOpen] = useState(false)
   const [recoveryTab, setRecoveryTab] = useState('code') // 'code' | 'account'
+  const [accountAuthMode, setAccountAuthMode] = useState('signin') // 'signin' | 'signup' | 'reset'
   const [lookupReportNo, setLookupReportNo] = useState('')
   const [lookupCodeInput, setLookupCodeInput] = useState('')
   const [loginEmail, setLoginEmail] = useState('')
   const [loginPassword, setLoginPassword] = useState('')
+  const [signupName, setSignupName] = useState('')
+  const [signupEmail, setSignupEmail] = useState('')
+  const [signupPassword, setSignupPassword] = useState('')
+  const [signupConfirm, setSignupConfirm] = useState('')
+  const [signupConsent, setSignupConsent] = useState(false)
+  const [resetEmail, setResetEmail] = useState('')
+  const [resetCode, setResetCode] = useState('')
+  const [resetNewPass, setResetNewPass] = useState('')
+  const [resetStep, setResetStep] = useState('request')
+  const [recoveryInfo, setRecoveryInfo] = useState('')
   const [recoveryBusy, setRecoveryBusy] = useState(false)
   const [recoveryError, setRecoveryError] = useState('')
   const [webAccountUser, setWebAccountUser] = useState(() => getSavedWebPatientUser())
@@ -231,7 +246,7 @@ export default function App() {
     }
   }
 
-  // iOS Safari-safe PDF Download: open blank tab synchronously BEFORE awaiting signed PDF link!
+  // Download/Open Official PDF cleanly without spawning orphaned about:blank tabs or navigating away
   const handleDownloadOfficialPdf = async () => {
     if (patientData.isOfflineEdge) {
       window.print()
@@ -239,32 +254,38 @@ export default function App() {
     }
     const repNum = aiReport?.reportNumber || aiReport?.report_number
     const fallbackSigned = aiReport?.pdfUrl || aiReport?.pdf_url
-    const popup = window.open('', '_blank', 'noopener')
+    const popup = window.open('about:blank', '_blank')
+    if (popup) {
+      try { popup.opener = null } catch { }
+    }
     try {
+      let targetUrl = null
       if (repNum) {
-        const freshUrl = await fetchFreshPdfLink(repNum).catch(() => null)
-        if (freshUrl) {
-          if (popup && !popup.closed) {
-            popup.location.href = freshUrl
-          } else {
-            window.location.assign(freshUrl)
-          }
-          return
-        }
+        targetUrl = await fetchFreshPdfLink(repNum).catch(() => null)
       }
-      if (fallbackSigned && fallbackSigned.includes('token=')) {
+      if (!targetUrl && fallbackSigned && fallbackSigned.includes('token=')) {
+        targetUrl = fallbackSigned
+      }
+      if (targetUrl) {
         if (popup && !popup.closed) {
-          popup.location.href = fallbackSigned
+          popup.location.replace(targetUrl)
         } else {
-          window.location.assign(fallbackSigned)
+          const a = document.createElement('a')
+          a.href = targetUrl
+          a.target = '_blank'
+          a.rel = 'noopener noreferrer'
+          a.download = `Heal6_Report_${repNum || 'Clinical'}.pdf`
+          document.body.appendChild(a)
+          a.click()
+          document.body.removeChild(a)
         }
         return
       }
       if (popup && !popup.closed) popup.close()
-      window.print()
+      showNotice('error', 'Official PDF link unavailable — please verify your session or use Print.')
     } catch {
       if (popup && !popup.closed) popup.close()
-      window.print()
+      showNotice('error', 'Could not open Official PDF — please verify your session and retry.')
     }
   }
 
@@ -279,8 +300,8 @@ export default function App() {
       ...prev,
       name: prof.name || prev.name || 'Patient',
       age: prof.age ?? prev.age ?? '',
-      gender: prof.gender || prev.gender || 'Male',
-      diabetesType: prof.diabetesType || prev.diabetesType || 'Type 2 Diabetes',
+      gender: prof.gender || prev.gender || 'Not recorded',
+      diabetesType: prof.diabetesType || prev.diabetesType || 'Not recorded',
     }))
     setAiReport(reportObj)
     setImagePreview(reportObj.originalImage || null)
@@ -300,6 +321,7 @@ export default function App() {
   const handleLookupWalkinReport = async (e) => {
     e.preventDefault()
     setRecoveryError('')
+    setRecoveryInfo('')
     if (!lookupReportNo.trim() || !lookupCodeInput.trim()) {
       setRecoveryError('Please enter both your Report Number (e.g. H6-...) and 6-character Access Code.')
       return
@@ -307,6 +329,10 @@ export default function App() {
     setRecoveryBusy(true)
     try {
       const recovered = await lookupWalkinReport(lookupReportNo, lookupCodeInput)
+      // Walk-in recovery mints a walk-in token; clear stale registered account banner so tokens never desync
+      setWebAccountUser(null)
+      setAccountReports([])
+      localStorage.removeItem('heal6_web_patient_user')
       openRecoveredReport(recovered)
       showNotice('success', `Report ${recovered.reportNumber} restored with live physician status.`)
     } catch (err) {
@@ -319,6 +345,7 @@ export default function App() {
   const handleWebPatientSignIn = async (e) => {
     e.preventDefault()
     setRecoveryError('')
+    setRecoveryInfo('')
     if (!loginEmail.trim() || !loginPassword) {
       setRecoveryError('Please enter your Heal6 patient email and password.')
       return
@@ -326,15 +353,105 @@ export default function App() {
     setRecoveryBusy(true)
     try {
       const authRes = await loginPatientAccount(loginEmail, loginPassword)
+      // Clear any previous walk-in tab ID so signed-in account never hits 403 claim mismatch
+      sessionStorage.removeItem('heal6_web_patient_id')
       setWebAccountUser(authRes.user || null)
       setLoginPassword('')
       const reports = await fetchAuthenticatedReports()
       setAccountReports(reports)
       if (reports.length === 0) {
-        setRecoveryError('Signed in! No past screening reports yet — close this dialog to submit a new foot screening.')
+        setRecoveryInfo('Signed in! No past screening reports yet — close this dialog to submit a new foot screening.')
       }
     } catch (err) {
       setRecoveryError(err?.message || 'Invalid email or password.')
+    } finally {
+      setRecoveryBusy(false)
+    }
+  }
+
+  const handleWebPatientSignUp = async (e) => {
+    e.preventDefault()
+    setRecoveryError('')
+    setRecoveryInfo('')
+    if (!signupName.trim() || !signupEmail.trim() || !signupPassword) {
+      setRecoveryError('Please fill in your full name, email, and password.')
+      return
+    }
+    if (signupPassword.length < 8) {
+      setRecoveryError('Password must be at least 8 characters long.')
+      return
+    }
+    if (signupPassword !== signupConfirm) {
+      setRecoveryError('Passwords do not match.')
+      return
+    }
+    if (!signupConsent) {
+      setRecoveryError('Please confirm the Privacy & Screening Consent checkbox to create an account.')
+      return
+    }
+    setRecoveryBusy(true)
+    try {
+      const authRes = await registerPatientAccount({
+        name: signupName,
+        email: signupEmail,
+        password: signupPassword,
+        consentAccepted: signupConsent,
+      })
+      sessionStorage.removeItem('heal6_web_patient_id')
+      setWebAccountUser(authRes.user || null)
+      setSignupPassword('')
+      setSignupConfirm('')
+      setAccountReports([])
+      setFormData((prev) => ({ ...prev, name: signupName.trim() }))
+      setAccountAuthMode('signin')
+      setRecoveryInfo('Account created! Close this dialog to submit your first foot screening.')
+    } catch (err) {
+      setRecoveryError(err?.message || 'Could not create patient account.')
+    } finally {
+      setRecoveryBusy(false)
+    }
+  }
+
+  const handleWebRequestPasswordReset = async (e) => {
+    e.preventDefault()
+    setRecoveryError('')
+    setRecoveryInfo('')
+    if (!resetEmail.trim() || !resetEmail.includes('@')) {
+      setRecoveryError('Please enter your registered email address.')
+      return
+    }
+    setRecoveryBusy(true)
+    try {
+      const res = await requestPatientPasswordReset(resetEmail)
+      const hint = res?.devResetCode ? ` (Dev code: ${res.devResetCode})` : ''
+      setRecoveryInfo((res?.message || 'Verification code sent if the account exists.') + hint)
+      setResetStep('confirm')
+    } catch (err) {
+      setRecoveryError(err?.message || 'Could not initiate password reset.')
+    } finally {
+      setRecoveryBusy(false)
+    }
+  }
+
+  const handleWebConfirmPasswordReset = async (e) => {
+    e.preventDefault()
+    setRecoveryError('')
+    setRecoveryInfo('')
+    if (!resetCode.trim() || resetNewPass.length < 8) {
+      setRecoveryError('Enter your 6-digit verification code and a new password (min 8 characters).')
+      return
+    }
+    setRecoveryBusy(true)
+    try {
+      await confirmPatientPasswordReset(resetEmail, resetCode, resetNewPass)
+      setLoginEmail(resetEmail.trim())
+      setResetCode('')
+      setResetNewPass('')
+      setResetStep('request')
+      setAccountAuthMode('signin')
+      setRecoveryInfo('Password updated! Please sign in with your new password.')
+    } catch (err) {
+      setRecoveryError(err?.message || 'Invalid or expired reset code.')
     } finally {
       setRecoveryBusy(false)
     }
@@ -348,13 +465,106 @@ export default function App() {
     showNotice('info', 'Signed out and revoked your active session.')
   }
 
+  const applyDoctorReviewSnapshot = (prev, review) => {
+    if (!prev || !review) return prev
+    if (!review.verifiedByDoctor) {
+      return {
+        ...prev,
+        verifiedByDoctor: false,
+        reverificationRequested: Boolean(review.reverificationRequested),
+        reviewingPhysician: review.reverificationRequested ? 'Re-Verification Requested' : 'Pending Physician Review',
+        reviewStatus: review.reviewStatus || (review.reverificationRequested ? 'Re-Verification Requested' : 'Awaiting Doctor Review'),
+        followUpDate: null,
+        precautions: [],
+        clinicalProtocol: {
+          ...(prev?.clinicalProtocol || {}),
+          doctorFeedback: '',
+          medications: [],
+        },
+        clinical_protocol: {
+          ...(prev?.clinical_protocol || {}),
+          doctor_feedback: '',
+          medications: [],
+        },
+      }
+    }
+
+    const nextScore = typeof review.finalScore === 'number'
+      ? review.finalScore
+      : (prev?.calculatedSinbad ?? prev?.sinbadBreakdown?.totalScore ?? 0)
+    const nextCategory =
+      nextScore >= 4
+        ? 'URGENT_ATTENTION'
+        : nextScore >= 2
+          ? 'ATTENTION_RECOMMENDED'
+          : 'LOW_CONCERN'
+    const nextRecommendation =
+      nextScore >= 4
+        ? 'Urgent physician-verified diabetic foot escalation. Arrange immediate specialist / vascular evaluation per your care directives.'
+        : nextScore >= 2
+          ? 'Physician-verified moderate foot risk. Follow prescribed dressings, strict offloading, and attend scheduled podiatry follow-up.'
+          : 'Physician-verified low current foot risk. Continue preventive foot hygiene, protective footwear, and routine glycemic monitoring.'
+    const nextDeadline =
+      review.followUpDate
+        ? `Scheduled clinical follow-up on ${review.followUpDate} (follow physician directives below).`
+        : nextScore >= 4
+          ? 'Urgent Specialist / Vascular Evaluation Required (24-48 Hours).'
+          : nextScore >= 2
+            ? 'Follow-Up Podiatry Consultation Recommended within 7 Days.'
+            : 'Continue Preventive Self-Care & Routine Diabetic Check-Ups.'
+    const nextPrescriptions = Array.isArray(review.prescriptions) ? review.prescriptions : []
+    const nextNotes = typeof review.doctorNotes === 'string' ? review.doctorNotes.trim() : ''
+
+    return {
+      ...prev,
+      verifiedByDoctor: true,
+      reverificationRequested: false,
+      calculatedSinbad: nextScore,
+      triageCategory: nextCategory,
+      triageLevel: review.triageLevel || prev?.triageLevel,
+      riskLevel: review.triageLevel || prev?.riskLevel,
+      triageColor: review.triageColor || prev?.triageColor,
+      healingEstimateWeeks: review.healingEstimateWeeks || prev?.healingEstimateWeeks,
+      sinbadBreakdown: {
+        ...(prev?.sinbadBreakdown || {}),
+        totalScore: nextScore,
+        category: nextCategory,
+        ...(review.verifiedSite !== null && review.verifiedSite !== undefined ? { siteScore: review.verifiedSite ? 1 : 0 } : {}),
+        ...(review.verifiedIschemia !== null && review.verifiedIschemia !== undefined ? { ischemiaScore: review.verifiedIschemia ? 1 : 0 } : {}),
+        ...(review.verifiedNeuropathy !== null && review.verifiedNeuropathy !== undefined ? { neuropathyScore: review.verifiedNeuropathy ? 1 : 0 } : {}),
+        ...(review.verifiedBacterial !== null && review.verifiedBacterial !== undefined ? { infectionScore: review.verifiedBacterial ? 1 : 0 } : {}),
+        ...(review.verifiedArea !== null && review.verifiedArea !== undefined ? { areaScore: review.verifiedArea ? 1 : 0 } : {}),
+        ...(review.verifiedDepth !== null && review.verifiedDepth !== undefined ? { depthScore: review.verifiedDepth ? 1 : 0 } : {}),
+      },
+      reviewingPhysician: review.physicianName || 'Attending Physician',
+      reviewStatus: review.reviewStatus || 'Reviewed & Prescribed',
+      followUpDate: review.followUpDate || null,
+      precautions: Array.isArray(review.precautions) ? review.precautions : [],
+      clinicalProtocol: {
+        ...(prev?.clinicalProtocol || {}),
+        recommendation: nextRecommendation,
+        actionDeadline: nextDeadline,
+        doctorFeedback: nextNotes,
+        medications: nextPrescriptions,
+      },
+      clinical_protocol: {
+        ...(prev?.clinical_protocol || {}),
+        recommendation: nextRecommendation,
+        action_deadline: nextDeadline,
+        doctor_feedback: nextNotes,
+        medications: nextPrescriptions,
+      },
+    }
+  }
+
   const handleManualStatusRefresh = async () => {
     const activeId = reportMetadata.id || aiReport?.patient_id || aiReport?.patientIdentifier || aiReport?.patient_record?.id
+    const activeReportNum = aiReport?.reportNumber || aiReport?.report_number || null
     if (!activeId || aiReport?.isOfflineEdge) return
     setIsRefreshingStatus(true)
     try {
       const [review, refs, appts] = await Promise.all([
-        fetchPatientDoctorReview(activeId),
+        fetchPatientDoctorReview(activeId, activeReportNum),
         fetchPatientReferrals(activeId),
         fetchPatientAppointments(),
       ])
@@ -371,32 +581,24 @@ export default function App() {
           status: a.status || 'REQUESTED',
         })))
       }
+      if (review) {
+        setAiReport((prev) => applyDoctorReviewSnapshot(prev, review))
+      }
       if (review && review.verifiedByDoctor) {
-        setAiReport((prev) => ({
-          ...prev,
-          verifiedByDoctor: true,
-          reverificationRequested: false,
-          calculatedSinbad: typeof review.finalScore === 'number' ? review.finalScore : prev?.calculatedSinbad,
-          triageLevel: review.triageLevel || prev?.triageLevel,
-          riskLevel: review.triageLevel || prev?.riskLevel,
-          triageColor: review.triageColor || prev?.triageColor,
-          healingEstimateWeeks: review.healingEstimateWeeks || prev?.healingEstimateWeeks,
-          reviewingPhysician: review.physicianName || 'Attending Physician',
-          reviewStatus: review.reviewStatus || 'Reviewed & Prescribed',
-          followUpDate: review.followUpDate || null,
-          precautions: Array.isArray(review.precautions) ? review.precautions : [],
-          clinicalProtocol: {
-            ...(prev?.clinicalProtocol || {}),
-            doctorFeedback: typeof review.doctorNotes === 'string' ? review.doctorNotes.trim() : '',
-            medications: Array.isArray(review.prescriptions) ? review.prescriptions : [],
-          },
-        }))
         showNotice('success', 'Latest physician review & directives synced.')
+      } else if (review && review.reverificationRequested) {
+        showNotice('info', 'Re-verification requested — awaiting updated physician review.')
       } else {
         showNotice('info', 'Status checked — your report is currently in the physician review queue.')
       }
-    } catch {
-      showNotice('error', 'Could not reach the clinic server right now. Will retry automatically.')
+    } catch (err) {
+      if (err?.status === 401 || err?.status === 403) {
+        showNotice('error', 'Your 24-hour session expired. Click Recover / Sign In to refresh your report access.')
+        setRecoveryTab(webAccountUser ? 'account' : 'code')
+        setIsRecoveryModalOpen(true)
+      } else {
+        showNotice('error', 'Could not reach the clinic server right now. Will retry automatically.')
+      }
     } finally {
       setIsRefreshingStatus(false)
     }
@@ -681,11 +883,13 @@ export default function App() {
       sessionStorage.setItem('heal6_web_patient_id', generatedPatientId)
     }
     try {
+      const edgeImageSource = cropData && imagePreview ? imagePreview : imageFile
       const edgeResult = await runEdgeInference({
-        imageSource: imageFile,
+        imageSource: edgeImageSource,
         isHindfoot: formData.isHindfoot,
         hasIschemia: formData.hasIschemia,
         hasNeuropathy: formData.hasNeuropathy,
+        hasInfection: formData.hasInfection,
         isDeep: formData.isDeep,
         patientName: formData.name,
         patientAge: formData.age,
@@ -805,6 +1009,7 @@ export default function App() {
         isHindfoot: formData.isHindfoot,
         hasIschemia: formData.hasIschemia,
         hasNeuropathy: formData.hasNeuropathy,
+        hasInfection: formData.hasInfection,
         isDeep: formData.isDeep,
         consentAccepted: Boolean(consentAccepted),
         consentVersion: '2026-12-v1',
@@ -855,6 +1060,7 @@ export default function App() {
 
   useEffect(() => {
     const activeId = reportMetadata.id || aiReport?.patient_id || aiReport?.patientIdentifier || aiReport?.patient_record?.id
+    const activeReportNum = aiReport?.reportNumber || aiReport?.report_number || null
     if (appState !== 'report' || !activeId || aiReport?.isOfflineEdge) return
     let isSubscribed = true
     let timerId = null
@@ -877,14 +1083,14 @@ export default function App() {
       pollAttempts += 1
       try {
         const [review, refs, appts] = await Promise.all([
-          fetchPatientDoctorReview(activeId),
+          fetchPatientDoctorReview(activeId, activeReportNum),
           fetchPatientReferrals(activeId),
           fetchPatientAppointments(),
         ])
         if (isSubscribed && Array.isArray(refs)) {
           setVascularReferrals(refs)
         }
-        if (isSubscribed && Array.isArray(appts) && appts.length > 0) {
+        if (isSubscribed && Array.isArray(appts)) {
           setAppointmentsList(appts.map((a) => ({
             rawId: a.id,
             id: `APPT-${a.id}`,
@@ -896,75 +1102,15 @@ export default function App() {
             status: a.status || 'REQUESTED',
           })))
         }
-        if (isSubscribed && review && review.verifiedByDoctor) {
-          currentlyVerified = true
-          setAiReport(prev => {
-            const nextScore = typeof review.finalScore === 'number'
-              ? review.finalScore
-              : (prev?.calculatedSinbad ?? prev?.sinbadBreakdown?.totalScore ?? 0)
-            const nextCategory =
-              nextScore >= 4
-                ? 'URGENT_ATTENTION'
-                : nextScore >= 2
-                  ? 'ATTENTION_RECOMMENDED'
-                  : 'LOW_CONCERN'
-            const nextRecommendation =
-              nextScore >= 4
-                ? 'Urgent physician-verified diabetic foot escalation. Arrange immediate specialist / vascular evaluation per your care directives.'
-                : nextScore >= 2
-                  ? 'Physician-verified moderate foot risk. Follow prescribed dressings, strict offloading, and attend scheduled podiatry follow-up.'
-                  : 'Physician-verified low current foot risk. Continue preventive foot hygiene, protective footwear, and routine glycemic monitoring.'
-            const nextDeadline =
-              review.followUpDate
-                ? `Scheduled clinical follow-up on ${review.followUpDate} (follow physician directives below).`
-                : nextScore >= 4
-                  ? 'Urgent Specialist / Vascular Evaluation Required (24-48 Hours).'
-                  : nextScore >= 2
-                    ? 'Follow-Up Podiatry Consultation Recommended within 7 Days.'
-                    : 'Continue Preventive Self-Care & Routine Diabetic Check-Ups.'
-            const nextPrescriptions = Array.isArray(review.prescriptions) ? review.prescriptions : []
-            const nextNotes = typeof review.doctorNotes === 'string' ? review.doctorNotes.trim() : ''
-
-            return {
-              ...prev,
-              verifiedByDoctor: true,
-              reverificationRequested: false,
-              calculatedSinbad: nextScore,
-              triageCategory: nextCategory,
-              triageLevel: review.triageLevel || prev?.triageLevel,
-              riskLevel: review.triageLevel || prev?.riskLevel,
-              triageColor: review.triageColor || prev?.triageColor,
-              healingEstimateWeeks: review.healingEstimateWeeks || prev?.healingEstimateWeeks,
-              sinbadBreakdown: prev?.sinbadBreakdown
-                ? {
-                    ...prev.sinbadBreakdown,
-                    totalScore: nextScore,
-                    category: nextCategory,
-                  }
-                : prev?.sinbadBreakdown,
-              reviewingPhysician: review.physicianName || "Attending Physician",
-              reviewStatus: review.reviewStatus || "Reviewed & Prescribed",
-              followUpDate: review.followUpDate || null,
-              precautions: Array.isArray(review.precautions) ? review.precautions : [],
-              clinicalProtocol: {
-                ...(prev?.clinicalProtocol || {}),
-                recommendation: nextRecommendation,
-                actionDeadline: nextDeadline,
-                doctorFeedback: nextNotes,
-                medications: nextPrescriptions,
-              },
-              clinical_protocol: {
-                ...(prev?.clinical_protocol || {}),
-                recommendation: nextRecommendation,
-                action_deadline: nextDeadline,
-                doctor_feedback: nextNotes,
-                medications: nextPrescriptions,
-              }
-            }
-          })
+        if (isSubscribed && review) {
+          currentlyVerified = Boolean(review.verifiedByDoctor)
+          setAiReport(prev => applyDoctorReviewSnapshot(prev, review))
         }
-      } catch {
-        // Silently catch polling errors
+      } catch (err) {
+        if (isSubscribed && (err?.status === 401 || err?.status === 403)) {
+          isSubscribed = false
+          return
+        }
       }
       scheduleNext()
     }
@@ -983,7 +1129,7 @@ export default function App() {
       if (timerId) clearTimeout(timerId)
       document.removeEventListener('visibilitychange', handleVisibilityChange)
     }
-  }, [appState, reportMetadata.id, aiReport?.patient_id, aiReport?.patientIdentifier, aiReport?.patient_record?.id, aiReport?.isOfflineEdge])
+  }, [appState, reportMetadata.id, aiReport?.patient_id, aiReport?.patientIdentifier, aiReport?.patient_record?.id, aiReport?.reportNumber, aiReport?.isOfflineEdge])
 
   // --- DYNAMIC REPORT DATA MAPPING ---
   const resolvedSinbadScore = Number(
@@ -1004,7 +1150,7 @@ export default function App() {
 
     reportId: aiReport?.reportNumber || aiReport?.report_number || reportMetadata.id || 'REP-LIVE',
     reportDate: reportMetadata.date,
-    originalImage: imagePreview || aiReport?.originalImage || null,
+    originalImage: aiReport?.isOfflineEdge ? (imagePreview || aiReport?.originalImage || null) : (aiReport?.originalImage || imagePreview || null),
     isOfflineEdge: aiReport?.isOfflineEdge || false,
 
     aiMaskImage: (() => {
@@ -1059,6 +1205,9 @@ export default function App() {
       !(aiReport?.arucoDetected ?? aiReport?.aiDiagnostics?.arucoDetected ?? aiReport?.ai_diagnostics?.aruco_detected)
     ),
 
+    ulcerProbabilityPercent: aiReport
+      ? (aiReport.ulcerProbabilityPercent ?? aiReport.aiDiagnostics?.ulcerProbabilityPercent ?? aiReport.ai_diagnostics?.ulcer_probability_percent ?? 0)
+      : 0,
     ulcerationRisk: aiReport
       ? (aiReport.infectionRiskPercent ?? aiReport.aiDiagnostics?.infectionRiskPercent ?? aiReport.ai_diagnostics?.infection_risk_percent ?? 0)
       : 0,
@@ -1146,7 +1295,15 @@ export default function App() {
                       setRecoveryTab('account')
                       setRecoveryError('')
                       setIsRecoveryModalOpen(true)
-                      fetchAuthenticatedReports().then(setAccountReports).catch(() => {})
+                      fetchAuthenticatedReports()
+                        .then(setAccountReports)
+                        .catch((err) => {
+                          if (err?.status === 401 || err?.status === 403) {
+                            setWebAccountUser(null)
+                            localStorage.removeItem('heal6_web_patient_user')
+                            setRecoveryError('Your session expired. Please sign in again to view your saved reports.')
+                          }
+                        })
                     }}
                     className="text-teal-700 underline font-bold cursor-pointer"
                   >
@@ -1367,15 +1524,28 @@ export default function App() {
                     )}
                   </div>
 
-                  {/* Live Camera & Auto-Center Reticle Scanner Launcher */}
-                  <button
-                    type="button"
-                    onClick={() => setIsScannerOpen(true)}
-                    className="mt-2.5 w-full py-2.5 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-teal-300 border border-teal-500/30 font-bold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer shadow-xs"
-                  >
-                    <Camera weight="bold" className="text-base text-teal-400" />
-                    <span>{imagePreview ? 'Adjust Target Frame & Auto-Center Wound' : 'Open Live Camera & Auto-Center Wound Scanner'}</span>
-                  </button>
+                  {/* Live Camera & Native Rear-Camera Fallback */}
+                  <div className="mt-2.5 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setIsScannerOpen(true)}
+                      className="w-full py-2.5 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-teal-300 border border-teal-500/30 font-bold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer shadow-xs"
+                    >
+                      <Camera weight="bold" className="text-base text-teal-400" />
+                      <span>{imagePreview ? 'Adjust Target Frame & Auto-Center' : 'Open Live Camera Scanner'}</span>
+                    </button>
+                    <label className="w-full py-2.5 px-4 rounded-xl bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 font-bold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer shadow-xs">
+                      <Camera weight="bold" className="text-base text-teal-600" />
+                      <span>Use Phone Camera (Native)</span>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        capture="environment"
+                        onChange={handleImageUpload}
+                        className="sr-only"
+                      />
+                    </label>
+                  </div>
 
                   {/* Printable 25mm ArUco Spatial Calibration Marker Guide (Optional) */}
                   <div className="mt-3 p-3 rounded-xl bg-teal-50/70 border border-teal-200/80 flex flex-wrap items-center justify-between gap-2.5 text-xs">
@@ -1388,12 +1558,28 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => {
-                        const w = window.open('', '_blank', 'noopener,noreferrer')
+                        const w = window.open('', '_blank')
                         if (!w) {
                           showNotice('info', 'Allow pop-ups to print the 25mm ArUco calibration sheet at 100% scale.')
                           return
                         }
-                        w.document.write(`<!doctype html><html><head><title>Heal6 25mm ArUco Marker</title><style>body{font-family:system-ui,sans-serif;padding:24px;color:#0f172a} .card{border:1px dashed #64748b;padding:18px;display:inline-flex;flex-direction:column;align-items:center;gap:10px} .marker{width:25mm;height:25mm;background:#000;display:grid;grid-template-columns:repeat(6,1fr);grid-template-rows:repeat(6,1fr);box-sizing:border-box} .w{background:#fff} .b{background:#000} @media print{.no-print{display:none}}</style></head><body><h2>Heal6 25mm ArUco Calibration Marker (DICT_4X4_50 · ID 0)</h2><p>Print at <strong>100% / Actual Size</strong> (do not &ldquo;Fit to Page&rdquo;) and confirm each side measures <strong>25 mm (2.5 cm)</strong> with a ruler before placing flat next to the foot.</p><div class="card"><div class="marker">${[1,1,1,1,1,1, 1,0,1,0,0,1, 1,0,0,1,1,1, 1,1,0,0,1,1, 1,0,1,1,0,1, 1,1,1,1,1,1].map(c => `<div class="${c ? 'b' : 'w'}"></div>`).join('')}</div><small><strong>25mm × 25mm</strong> · Place flat next to foot</small></div><div class="no-print" style="margin-top:18px"><button onclick="window.print()" style="padding:10px 18px;background:#0d9488;color:#fff;border:0;border-radius:8px;font-weight:700;cursor:pointer">Print 25mm Marker (100% Scale)</button></div></body></html>`)
+                        try { w.opener = null } catch { }
+                        // Verified OpenCV DICT_4X4_50 ID 0 6x6 bit matrix rendered as SVG rects (prints solid black even without background-graphics!)
+                        const ARUCO_4X4_50_ID0 = [
+                          [1, 1, 1, 1, 1, 1],
+                          [1, 0, 1, 0, 0, 1],
+                          [1, 1, 0, 1, 0, 1],
+                          [1, 1, 1, 0, 0, 1],
+                          [1, 1, 1, 0, 1, 1],
+                          [1, 1, 1, 1, 1, 1],
+                        ]
+                        const rects = ARUCO_4X4_50_ID0.flatMap((row, r) =>
+                          row.map((cell, c) =>
+                            cell ? `<rect x="${c}" y="${r}" width="1" height="1" fill="#000000" />` : ''
+                          )
+                        ).join('')
+                        w.document.open()
+                        w.document.write(`<!doctype html><html><head><title>Heal6 25mm ArUco Marker</title><style>*{-webkit-print-color-adjust:exact;print-color-adjust:exact} body{font-family:system-ui,sans-serif;padding:24px;color:#0f172a} .card{border:1px dashed #64748b;padding:18px;display:inline-flex;flex-direction:column;align-items:center;gap:10px;background:#fff} @media print{.no-print{display:none}}</style></head><body><h2>Heal6 25mm ArUco Calibration Marker (DICT_4X4_50 &middot; ID 0)</h2><p>Print at <strong>100% / Actual Size</strong> (do not &ldquo;Fit to Page&rdquo;) and confirm each side measures <strong>25 mm (2.5 cm)</strong> with a ruler before placing flat next to the foot.</p><div class="card"><svg width="25mm" height="25mm" viewBox="0 0 6 6" shape-rendering="crispEdges"><rect width="6" height="6" fill="#ffffff"/>${rects}</svg><small><strong>25mm &times; 25mm</strong> &middot; DICT_4X4_50 ID 0 &middot; Place flat next to foot</small></div><div class="no-print" style="margin-top:18px"><button onclick="window.print()" style="padding:10px 18px;background:#0d9488;color:#fff;border:0;border-radius:8px;font-weight:700;cursor:pointer">Print 25mm Marker (100% Scale)</button></div></body></html>`)
                         w.document.close()
                       }}
                       className="shrink-0 px-3 py-1.5 rounded-lg bg-white hover:bg-teal-100 text-teal-800 border border-teal-300 font-bold text-[11px] cursor-pointer transition-colors"
@@ -1426,6 +1612,14 @@ export default function App() {
                     <div>
                       <p className="text-sm font-bold text-slate-900">Reduced Feeling / Numbness</p>
                       <p className="text-xs text-slate-500 mt-0.5">Have you noticed numbness, tingling, or reduced feeling in your feet or toes?</p>
+                    </div>
+                  </div>
+
+                  <div onClick={() => handleCardToggle('hasInfection')} className={`p-4 rounded-xl border-2 cursor-pointer transition-all flex items-start gap-4 ${formData.hasInfection ? 'border-amber-500 bg-amber-50' : 'border-slate-100 bg-white hover:border-slate-300'}`}>
+                    <input type="checkbox" readOnly checked={Boolean(formData.hasInfection)} className="mt-1 w-5 h-5 text-amber-600 rounded pointer-events-none" />
+                    <div>
+                      <p className="text-sm font-bold text-slate-900">Signs of Infection (Redness, Warmth, Swelling, or Pus/Odor)</p>
+                      <p className="text-xs text-slate-500 mt-0.5">Select if the foot is noticeably red, swollen, warm to touch, or draining pus.</p>
                     </div>
                   </div>
 
@@ -1483,8 +1677,9 @@ export default function App() {
             onClose={() => setIsScannerOpen(false)}
             initialImageSrc={originalImageSrc || imagePreview}
             initialFile={imageFile}
-            onConfirmCrop={({ file, dataUrl, previewDataUrl, cropData: nextCropData }) => {
+            onConfirmCrop={({ file, originalDataUrl, dataUrl, previewDataUrl, cropData: nextCropData }) => {
               setImageFile(file)
+              setOriginalImageSrc(originalDataUrl || dataUrl)
               setCropData(nextCropData || null)
               setImagePreview(previewDataUrl || dataUrl)
             }}
@@ -1544,6 +1739,11 @@ export default function App() {
                 {recoveryError && (
                   <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
                     {recoveryError}
+                  </div>
+                )}
+                {recoveryInfo && (
+                  <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold">
+                    {recoveryInfo}
                   </div>
                 )}
 
@@ -1614,40 +1814,194 @@ export default function App() {
                     )}
                   </div>
                 ) : (
-                  <form onSubmit={handleWebPatientSignIn} className="space-y-3">
-                    <p className="text-xs text-slate-600 leading-relaxed">
-                      Have a Heal6 Mobile App account? Sign in to access all your past foot screenings, doctor prescriptions, and appointments on the web.
-                    </p>
-                    <div>
-                      <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Email Address</label>
-                      <input
-                        type="email"
-                        required
-                        value={loginEmail}
-                        onChange={(e) => setLoginEmail(e.target.value)}
-                        placeholder="patient@example.com"
-                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800"
-                      />
+                  <div className="space-y-3">
+                    <div className="flex gap-1.5 text-[11px] font-bold">
+                      <button
+                        type="button"
+                        onClick={() => { setAccountAuthMode('signin'); setRecoveryError(''); setRecoveryInfo('') }}
+                        className={`px-2.5 py-1 rounded-lg cursor-pointer ${accountAuthMode === 'signin' ? 'bg-teal-100 text-teal-900' : 'text-slate-500 hover:text-slate-700'}`}
+                      >
+                        Sign In
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { setAccountAuthMode('signup'); setRecoveryError(''); setRecoveryInfo('') }}
+                        className={`px-2.5 py-1 rounded-lg cursor-pointer ${accountAuthMode === 'signup' ? 'bg-teal-100 text-teal-900' : 'text-slate-500 hover:text-slate-700'}`}
+                      >
+                        Create Account
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { setAccountAuthMode('reset'); setResetStep('request'); setRecoveryError(''); setRecoveryInfo('') }}
+                        className={`px-2.5 py-1 rounded-lg cursor-pointer ${accountAuthMode === 'reset' ? 'bg-teal-100 text-teal-900' : 'text-slate-500 hover:text-slate-700'}`}
+                      >
+                        Reset Password
+                      </button>
                     </div>
-                    <div>
-                      <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Password</label>
-                      <input
-                        type="password"
-                        required
-                        value={loginPassword}
-                        onChange={(e) => setLoginPassword(e.target.value)}
-                        placeholder="••••••••"
-                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800"
-                      />
-                    </div>
-                    <button
-                      type="submit"
-                      disabled={recoveryBusy}
-                      className="w-full py-3 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
-                    >
-                      {recoveryBusy ? 'Signing in...' : 'Sign In & Load Reports'}
-                    </button>
-                  </form>
+
+                    {accountAuthMode === 'signin' && (
+                      <form onSubmit={handleWebPatientSignIn} className="space-y-3">
+                        <p className="text-xs text-slate-600 leading-relaxed">
+                          Sign in with your Heal6 patient email and password to view all saved foot screenings, doctor prescriptions, and appointments.
+                        </p>
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Email Address</label>
+                          <input
+                            type="email"
+                            required
+                            value={loginEmail}
+                            onChange={(e) => setLoginEmail(e.target.value)}
+                            placeholder="patient@example.com"
+                            className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800"
+                          />
+                        </div>
+                        <div>
+                          <div className="flex items-center justify-between mb-1">
+                            <label className="block text-[11px] font-bold text-slate-500 uppercase">Password</label>
+                            <button
+                              type="button"
+                              onClick={() => { setResetEmail(loginEmail.trim()); setResetStep('request'); setAccountAuthMode('reset'); setRecoveryError(''); setRecoveryInfo('') }}
+                              className="text-[11px] font-bold text-teal-700 hover:underline cursor-pointer"
+                            >
+                              Forgot Password?
+                            </button>
+                          </div>
+                          <input
+                            type="password"
+                            required
+                            value={loginPassword}
+                            onChange={(e) => setLoginPassword(e.target.value)}
+                            placeholder="••••••••"
+                            className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800"
+                          />
+                        </div>
+                        <button
+                          type="submit"
+                          disabled={recoveryBusy}
+                          className="w-full py-3 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+                        >
+                          {recoveryBusy ? 'Signing in...' : 'Sign In & Load Reports'}
+                        </button>
+                      </form>
+                    )}
+
+                    {accountAuthMode === 'signup' && (
+                      <form onSubmit={handleWebPatientSignUp} className="space-y-2.5">
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Full Name</label>
+                          <input
+                            type="text"
+                            required
+                            value={signupName}
+                            onChange={(e) => setSignupName(e.target.value)}
+                            placeholder="Your full name"
+                            className="w-full px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Email Address</label>
+                          <input
+                            type="email"
+                            required
+                            value={signupEmail}
+                            onChange={(e) => setSignupEmail(e.target.value)}
+                            placeholder="patient@example.com"
+                            className="w-full px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800"
+                          />
+                        </div>
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Password</label>
+                            <input
+                              type="password"
+                              required
+                              value={signupPassword}
+                              onChange={(e) => setSignupPassword(e.target.value)}
+                              placeholder="Min 8 chars"
+                              className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Confirm</label>
+                            <input
+                              type="password"
+                              required
+                              value={signupConfirm}
+                              onChange={(e) => setSignupConfirm(e.target.value)}
+                              placeholder="Repeat"
+                              className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800"
+                            />
+                          </div>
+                        </div>
+                        <label className="flex items-start gap-2 text-[11px] text-slate-600 cursor-pointer pt-1">
+                          <input
+                            type="checkbox"
+                            checked={signupConsent}
+                            onChange={(e) => setSignupConsent(e.target.checked)}
+                            className="mt-0.5 rounded text-teal-600"
+                          />
+                          <span>I consent to Heal6 clinical screening terms and secure medical data storage.</span>
+                        </label>
+                        <button
+                          type="submit"
+                          disabled={recoveryBusy}
+                          className="w-full py-3 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+                        >
+                          {recoveryBusy ? 'Creating Account...' : 'Create Patient Account'}
+                        </button>
+                      </form>
+                    )}
+
+                    {accountAuthMode === 'reset' && (
+                      <form onSubmit={resetStep === 'request' ? handleWebRequestPasswordReset : handleWebConfirmPasswordReset} className="space-y-2.5">
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Registered Email</label>
+                          <input
+                            type="email"
+                            required
+                            disabled={resetStep === 'confirm'}
+                            value={resetEmail}
+                            onChange={(e) => setResetEmail(e.target.value)}
+                            placeholder="patient@example.com"
+                            className="w-full px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800"
+                          />
+                        </div>
+                        {resetStep === 'confirm' && (
+                          <>
+                            <div>
+                              <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">6-Digit Reset Code</label>
+                              <input
+                                type="text"
+                                required
+                                value={resetCode}
+                                onChange={(e) => setResetCode(e.target.value)}
+                                placeholder="Enter 6-digit code"
+                                className="w-full px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs font-mono font-bold tracking-widest text-slate-800"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">New Password (Min 8 chars)</label>
+                              <input
+                                type="password"
+                                required
+                                value={resetNewPass}
+                                onChange={(e) => setResetNewPass(e.target.value)}
+                                placeholder="New password"
+                                className="w-full px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800"
+                              />
+                            </div>
+                          </>
+                        )}
+                        <button
+                          type="submit"
+                          disabled={recoveryBusy}
+                          className="w-full py-3 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+                        >
+                          {recoveryBusy ? 'Submitting...' : (resetStep === 'request' ? 'Send Reset Code' : 'Update Password')}
+                        </button>
+                      </form>
+                    )}
+                  </div>
                 )}
               </div>
             </div>

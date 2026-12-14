@@ -24,11 +24,11 @@ class ScribeNoteRequest(BaseModel):
     patient_id: Optional[str] = "DFU-SAMPLE"
     name: Optional[str] = None
     patient_name: Optional[str] = None
-    age: Optional[int] = 60
-    gender: Optional[str] = "Male"
+    age: Optional[int] = None
+    gender: Optional[str] = "Unknown"
     diabetesType: Optional[str] = None
     diabetes_type: Optional[str] = None
-    hba1c: Optional[str] = "8.5%"
+    hba1c: Optional[str] = "Not recorded"
     locationLabel: Optional[str] = None
     wound_location: Optional[str] = None
     calculatedSinbad: Optional[int] = None
@@ -108,11 +108,11 @@ async def generate_scribe_note(payload: ScribeNoteRequest):
         patient_dict = {
             "id": payload.patient_id or "DFU-SAMPLE",
             "name": raw.get("name") or raw.get("patient_name") or "Walk-In Patient",
-            "age": raw.get("age") or 60,
+            "age": raw.get("age"),
             "gender": raw.get("gender") or "Unknown",
-            "diabetesType": raw.get("diabetesType") or raw.get("diabetes_type") or "Type 2 DM",
+            "diabetesType": raw.get("diabetesType") or raw.get("diabetes_type") or "Not recorded",
             "hba1c": raw.get("hba1c") or "Not recorded",
-            "locationLabel": raw.get("locationLabel") or raw.get("wound_location") or "Plantar Foot",
+            "locationLabel": raw.get("locationLabel") or raw.get("wound_location") or "Plantar Foot (site to confirm)",
             "calculatedSinbad": calc_sinbad,
             "siteScore": site_score,
             "ischemiaScore": ischemia_score,

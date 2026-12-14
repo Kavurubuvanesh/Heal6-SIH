@@ -108,17 +108,53 @@ def _necrotic_sanity_gate(open_cv_bgr, tissue_breakdown: Dict[str, float], mask_
     return True, "ok"
 
 
+def _periwound_skin_gamut_gate(open_cv_bgr, mask_array=None) -> Tuple[bool, str]:
+    """
+    Fitzpatrick I-VI inclusive check: rejects obvious non-biological backgrounds
+    (bright blue/cyan/green objects, screens, grass, blue cloth) in the periwound ring.
+    Human skin tones across Fitzpatrick I-VI have R >= B - 12 and R >= G - 10 in sRGB/BGR.
+    """
+    if open_cv_bgr is None:
+        return True, "skipped"
+    try:
+        bgr_512 = cv2.resize(open_cv_bgr, (CANONICAL_DIM, CANONICAL_DIM), interpolation=cv2.INTER_AREA)
+        if mask_array is not None and np.any(mask_array > 0):
+            bin_512 = _normalize_mask_512(mask_array)
+            dilated = cv2.dilate(bin_512, np.ones((31, 31), np.uint8), iterations=1)
+            ring = cv2.bitwise_xor(dilated, bin_512)
+            sample = bgr_512[ring > 0] if np.any(ring > 0) else bgr_512.reshape(-1, 3)
+        else:
+            sample = bgr_512.reshape(-1, 3)
+
+        if len(sample) < 30:
+            return True, "ok"
+        b = sample[:, 0].astype(np.int16)
+        g = sample[:, 1].astype(np.int16)
+        r = sample[:, 2].astype(np.int16)
+        non_skin_frac = float(np.mean((b > r + 18) | (g > r + 15)))
+        if non_skin_frac > 0.75:
+            return False, (
+                f"Periwound background ({non_skin_frac:.0%} non-skin chromaticity) does not match "
+                "biological skin tones -- likely a non-foot object or synthetic surface."
+            )
+    except Exception as e:
+        logger.debug(f"Skin gamut gate skipped: {e}")
+    return True, "ok"
+
+
 def _edge_energy_gate(open_cv_bgr, mask_pixels: int, mask_array=None) -> Tuple[bool, str]:
     if open_cv_bgr is None or mask_pixels == 0:
         return True, "skipped"
     try:
-        gray = cv2.cvtColor(open_cv_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+        bgr_512 = cv2.resize(open_cv_bgr, (CANONICAL_DIM, CANONICAL_DIM), interpolation=cv2.INTER_AREA)
+        gray = cv2.cvtColor(bgr_512, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
         sobel_x = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
         sobel_y = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
         edge_mag = np.sqrt(sobel_x ** 2 + sobel_y ** 2)
-        if mask_array is not None and mask_array.shape[:2] == gray.shape[:2] and np.any(mask_array > 0):
+        if mask_array is not None and np.any(mask_array > 0):
+            norm_mask = _normalize_mask_512(mask_array)
             kernel = np.ones((11, 11), np.uint8)
-            dilated = cv2.dilate((mask_array > 0).astype(np.uint8), kernel, iterations=1)
+            dilated = cv2.dilate(norm_mask, kernel, iterations=1)
             edge_energy_ratio = float(np.mean(edge_mag[dilated > 0]))
         else:
             edge_energy_ratio = float(np.mean(edge_mag))
@@ -139,20 +175,16 @@ def verify_ulcer_authenticity(
     mask_array=None,
     has_ulcer_clinical_override: bool = False,
 ) -> Tuple[bool, str]:
-    if has_ulcer_clinical_override:
-        return True, "clinical_override"
-
-    if not convnext_is_ulcer:
-        return False, (
-            "ConvNeXt classifier predicts Normal (Healthy skin). "
-            "UNet++ segmentation overridden -- no active ulcer."
-        )
-
     mask_pixels = int(seg.get('mask_pixel_count', 0))
     tissue_breakdown = seg.get('tissue_breakdown', {})
     effective_mask = mask_array if mask_array is not None else seg.get('raw_mask_np')
 
+    # Never allow an unverified checkbox override to bypass physical/biological morphology gates
     ok, reason = _spatial_cohesion_gate(mask_pixels, tissue_breakdown, effective_mask)
+    if not ok:
+        return False, reason
+
+    ok, reason = _periwound_skin_gamut_gate(open_cv_bgr, effective_mask)
     if not ok:
         return False, reason
 
@@ -167,5 +199,13 @@ def verify_ulcer_authenticity(
     ok, reason = _edge_energy_gate(open_cv_bgr, mask_pixels, effective_mask)
     if not ok:
         return False, reason
+
+    if not convnext_is_ulcer:
+        if has_ulcer_clinical_override and mask_pixels >= 400:
+            return True, "clinician_override_morphology_verified"
+        return False, (
+            "ConvNeXt classifier predicts Normal (Healthy skin). "
+            "UNet++ segmentation overridden -- no active ulcer."
+        )
 
     return True, "authentic"

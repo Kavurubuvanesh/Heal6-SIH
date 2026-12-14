@@ -47,7 +47,8 @@ jobs:
             tests/test_voice_agent.py \
             tests/test_crop_pipeline.py \
             tests/test_wave3_clinical_safety.py \
-            tests/test_wave4_security_compliance.py
+            tests/test_wave4_security_compliance.py \
+            tests/test_phase_a_safety_and_flows.py
 
   postgres-integration:
     name: Backend PostgreSQL 16 Migrations & Main-Chain E2E

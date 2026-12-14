@@ -14,7 +14,7 @@ type Props = NativeStackScreenProps<ScanStackParamList, 'ClinicalIntake'>;
 
 export const ClinicalIntakeScreen = ({ route, navigation }: Props) => {
   const insets = useSafeAreaInsets();
-  const { imageUri } = route.params;
+  const { imageUri, cropData } = route.params;
   const { symptomFlags, profile, language } = useApp();
   const t = getDictionary(language);
 
@@ -26,7 +26,7 @@ export const ClinicalIntakeScreen = ({ route, navigation }: Props) => {
   const defaultPatientId = profile?.id
     ? `PT-U${String(profile.id).padStart(5, '0')}`
     : `PT-${Math.random().toString(36).slice(2, 10).toUpperCase()}`;
-  const [patientId, setPatientId] = useState(defaultPatientId);
+  const [patientId] = useState(defaultPatientId);
 
   const hasInfection = Boolean(symptomFlags?.redness || symptomFlags?.warmth || symptomFlags?.swelling);
   const hasNeuropathy = Boolean(symptomFlags?.numbness || symptomFlags?.tingling);
@@ -49,7 +49,7 @@ export const ClinicalIntakeScreen = ({ route, navigation }: Props) => {
       Alert.alert('Missing Information', 'Please enter a Patient Identifier.');
       return;
     }
-    navigation.navigate(ROUTES.ANALYSIS_LOADING, { imageUri, patientId, clinicalData });
+    navigation.navigate(ROUTES.ANALYSIS_LOADING, { imageUri, patientId, clinicalData, cropData });
   };
 
   const renderSelectGroup = <T extends string>(
@@ -115,7 +115,13 @@ export const ClinicalIntakeScreen = ({ route, navigation }: Props) => {
 
         <View style={styles.inputGroup}>
           <Text style={styles.label}>{t.patientIdentifierLabel || 'Your Clinic Reference ID (Auto-filled)'}</Text>
-          <TextInput style={styles.textInput} placeholder="e.g., PT-U00005" value={patientId} onChangeText={setPatientId} />
+          <TextInput
+            style={[styles.textInput, styles.textInputReadOnly]}
+            placeholder="e.g., PT-U00005"
+            value={patientId}
+            editable={false}
+          />
+          <Text style={styles.helperNote}>Linked to your signed-in account</Text>
         </View>
 
         {renderSelectGroup(
@@ -226,6 +232,8 @@ const styles = StyleSheet.create({
   inputGroup: { marginBottom: 20 },
   label: { fontSize: 14, fontWeight: '600', color: Colors.textPrimary, marginBottom: 6 },
   textInput: { height: 48, backgroundColor: Colors.white, borderWidth: 1, borderColor: Colors.border, borderRadius: 10, paddingHorizontal: 14, fontSize: 15, color: Colors.textPrimary },
+  textInputReadOnly: { backgroundColor: '#F1F5F9', color: Colors.textSecondary },
+  helperNote: { fontSize: 11.5, color: Colors.textSecondary, marginTop: 4 },
   groupContainer: { marginBottom: 20 },
   groupTitle: { fontSize: 14, fontWeight: '600', color: Colors.textPrimary, marginBottom: 8 },
   optionsRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },

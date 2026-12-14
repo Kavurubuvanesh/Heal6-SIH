@@ -15,8 +15,8 @@ class PhysicianValidation(Base):
         unique=True,
         index=True
     )
-    physician_id: Mapped[str] = mapped_column(String(64), default="DR-SHARMA-01")
-    physician_name: Mapped[str] = mapped_column(String(128), default="Dr. Sharma")
+    physician_id: Mapped[str] = mapped_column(String(64), default="ATTENDING")
+    physician_name: Mapped[str] = mapped_column(String(128), default="Attending Physician")
     verified_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
     verified_ischemia: Mapped[bool] = mapped_column(Boolean, default=False)

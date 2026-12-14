@@ -82,7 +82,7 @@ export default function PatientCommandCenter({
   const [zoomedPhoto, setZoomedPhoto] = useState(null) // { title, src, isBlob? }
 
   // Attending Physician Directives & Prescriptions State
-  const isIntactSkin = Boolean(patient) && Number(patient?.woundAreaCm2 ?? 0) === 0 && !patient?.depthScore && (patient?.calculatedSinbad ?? 0) === 0
+  const isIntactSkin = Boolean(patient) && Number(patient?.woundAreaCm2 ?? 0) <= 0
   const [physicianName, setPhysicianName] = useState(loggedInDoctor?.name || 'Attending Physician')
   const [reviewStatus, setReviewStatus] = useState(
     patient?.reviewStatus && patient.reviewStatus !== 'Awaiting Doctor Review'
@@ -104,10 +104,17 @@ export default function PatientCommandCenter({
         ]
   )
   const [newPrescriptionText, setNewPrescriptionText] = useState('')
+  const toLocalIsoDate = (dt = new Date()) => {
+    const y = dt.getFullYear()
+    const m = String(dt.getMonth() + 1).padStart(2, '0')
+    const d = String(dt.getDate()).padStart(2, '0')
+    return `${y}-${m}-${d}`
+  }
+  const localTodayIso = toLocalIsoDate(new Date())
   const [followUpDate, setFollowUpDate] = useState(() => {
     const d = new Date()
     d.setDate(d.getDate() + ((patient?.calculatedSinbad ?? 0) >= 4 ? 3 : 7))
-    return d.toISOString().split('T')[0]
+    return toLocalIsoDate(d)
   })
   const [callBackDays, setCallBackDays] = useState((patient?.calculatedSinbad ?? 0) >= 4 ? 3 : 7)
 
@@ -155,7 +162,7 @@ export default function PatientCommandCenter({
     } else {
       const d = new Date()
       d.setDate(d.getDate() + defaultDays)
-      setFollowUpDate(d.toISOString().split('T')[0])
+      setFollowUpDate(toLocalIsoDate(d))
       setCallBackDays(typeof patient.callBackDays === 'number' && !Number.isNaN(patient.callBackDays) ? patient.callBackDays : defaultDays)
     }
 
@@ -180,7 +187,10 @@ export default function PatientCommandCenter({
     }
     let cancelled = false
     setSelectedHistoryVisit(null)
-    setZoomedPhoto(null)
+    setZoomedPhoto((prev) => {
+      if (prev?.isBlob && prev?.src) URL.revokeObjectURL(prev.src)
+      return null
+    })
     setLoadingHistory(true)
     fetchPatientHistory(patient.id, 25)
       .then((res) => {
@@ -239,24 +249,30 @@ export default function PatientCommandCenter({
     setZoomedPhoto(null)
   }
 
-  const openFullScanLightbox = async (title, fallbackSrc) => {
+  const openFullScanLightbox = async (title, fallbackSrc, { fetchRawFullRes = false, overlaySrc = '' } = {}) => {
     if (!fallbackSrc) return
-    setZoomedPhoto({ title, src: fallbackSrc, isBlob: false })
-    if (patient?.reportNumber) {
+    setZoomedPhoto({ title, src: fallbackSrc, overlaySrc, isBlob: false, failed: false })
+    if (fetchRawFullRes && patient?.reportNumber) {
       const fullUrl = await fetchFullReportImageLink(patient.reportNumber)
       if (fullUrl) {
-        setZoomedPhoto((prev) => (prev && prev.title === title ? { title: `${title} (Full Resolution)`, src: fullUrl, isBlob: false } : prev))
+        setZoomedPhoto((prev) =>
+          prev && prev.title === title
+            ? { ...prev, title: `${title} (Full Resolution)`, src: fullUrl, isBlob: false }
+            : prev
+        )
       }
     }
   }
 
   const openReverifyLightbox = async (ph, idx) => {
     const label = `Patient Re-Verification Photo (${ph.filename || `Angle #${idx + 1}`})`
-    setZoomedPhoto({ title: label, src: ph.thumbnail || '', isBlob: false })
+    setZoomedPhoto({ title: label, src: ph.thumbnail || '', overlaySrc: '', isBlob: false, failed: false })
     if (patient?.id && ph.filename) {
       const blobUrl = await fetchReverifyPhotoBlobUrl(patient.id, ph.filename)
       if (blobUrl) {
-        setZoomedPhoto((prev) => (prev && prev.title === label ? { title: `${label} — Full Resolution`, src: blobUrl, isBlob: true } : prev))
+        setZoomedPhoto((prev) => (prev && prev.title === label ? { title: `${label} — Full Resolution`, src: blobUrl, overlaySrc: '', isBlob: true, failed: false } : prev))
+      } else if (!ph.thumbnail) {
+        setZoomedPhoto((prev) => (prev && prev.title === label ? { ...prev, failed: true } : prev))
       }
     }
   }
@@ -311,7 +327,7 @@ export default function PatientCommandCenter({
     setCallBackDays(days)
     const d = new Date()
     d.setDate(d.getDate() + days)
-    setFollowUpDate(d.toISOString().split('T')[0])
+    setFollowUpDate(toLocalIsoDate(d))
   }
 
   // All 6 SINBAD factors are clinician-verifiable overrides initialized from AI/patient telemetry
@@ -352,6 +368,7 @@ export default function PatientCommandCenter({
   const rawImageSrc = patient.originalImage || patient.raw_image_base64 || patient.imageSrc || ''
   const maskImageSrc = isIntactSkin ? '' : (patient.maskImage || patient.aiMaskImage || patient.mask_image_base64 || '')
   const gradcamSrc = patient.gradcamOverlay || patient.gradcamHeatmap || ''
+  const isPreBlendedGradcam = Boolean(patient.gradcamOverlay)
   const hasRealHotspot = Boolean(
     gradcamSrc &&
     patient.gradcamHotspot &&
@@ -368,45 +385,42 @@ export default function PatientCommandCenter({
     (Number(patient.tissueBreakdown.granulation || 0) > 0 ||
       Number(patient.tissueBreakdown.slough || 0) > 0 ||
       Number(patient.tissueBreakdown.necrotic || 0) > 0 ||
+      Number(patient.tissueBreakdown.intact_epithelium || 0) > 0 ||
       Number(patient.tissueBreakdown.intact || 0) > 0)
   )
   const tissueBreakdown = patient.tissueBreakdown || {
     granulation: 0.0,
     slough: 0.0,
     necrotic: 0.0,
-    intact: isIntactSkin ? 100.0 : 0.0
+    intact_epithelium: isIntactSkin ? 100.0 : 0.0
   }
 
-  // Resolve 3D Volumetric Depth Metrology parameters dynamically
+  // Resolve 3D Volumetric Depth Metrology parameters cleanly (never conflate 2D shading with Probe-to-Bone!)
   const areaVal = Number(patient.woundAreaCm2 ?? 0)
-  const isDeepWound = !isIntactSkin && (probeToBoneDeep || Boolean(patient.depthScore === 1) || (patient.depthClassification && patient.depthClassification.includes('Bone')))
+  const isDeepWound = !isIntactSkin && (probeToBoneDeep || Boolean(patient.depthScore === 1))
 
-  // Dynamic clinical calculation if values are absent or legacy dummy (2.4mm / 0.12cm3 for large ulcers)
   const maxDepthMm = isIntactSkin
     ? 0.0
-    : (patient.maxDepthMm != null && patient.maxDepthMm !== 2.4)
-      ? Number(patient.maxDepthMm)
-      : isDeepWound
-        ? Number((5.2 + Math.min(3.2, areaVal * 0.40)).toFixed(1))
-        : Number((2.4 + Math.min(1.8, areaVal * 0.18)).toFixed(1))
+    : (patient.maxDepthMm != null ? Number(patient.maxDepthMm) : 0.0)
 
   const meanDepthMm = isIntactSkin
     ? 0.0
-    : (patient.meanDepthMm != null && patient.meanDepthMm !== 1.5 && patient.meanDepthMm !== 1.6)
-      ? Number(patient.meanDepthMm)
-      : Number((maxDepthMm * 0.58).toFixed(1))
+    : (patient.meanDepthMm != null ? Number(patient.meanDepthMm) : 0.0)
 
   const woundVolumeCm3 = isIntactSkin
     ? 0.0
-    : (patient.woundVolumeCm3 != null && patient.woundVolumeCm3 !== 0.12)
-      ? Number(patient.woundVolumeCm3)
-      : Number((areaVal * (meanDepthMm / 10) * 0.68).toFixed(2))
+    : (patient.woundVolumeCm3 != null ? Number(patient.woundVolumeCm3) : 0.0)
+
+  const depthVisualAlert = Boolean(!isIntactSkin && !isDeepWound && (patient.depthVisualAlert || maxDepthMm >= 4.0))
 
   const depthClassification = isIntactSkin
-    ? "Intact Epithelium (0.0mm)"
-    : (patient.depthClassification && !patient.depthClassification.includes("2.4"))
-      ? patient.depthClassification
-      : (maxDepthMm >= 4.0 ? "Probe-to-Bone / Deep Fascia" : "Superficial Dermal Ulcer")
+    ? 'Intact Epithelium (0.0mm)'
+    : (patient.depthClassification ||
+        (isDeepWound
+          ? 'Probe-to-Bone / Deep Fascia (Clinically Flagged)'
+          : depthVisualAlert
+          ? 'Visual Deep Crater Alert (>=4mm 2D Shading — Confirm Probe-to-Bone)'
+          : 'Superficial Dermal Ulcer (2D Heuristic)'))
 
   const crossSectionProfile = patient.crossSectionProfile || []
   const mesh3d = patient.mesh3d || null
@@ -585,11 +599,24 @@ export default function PatientCommandCenter({
               </button>
             </div>
             {zoomedPhoto.src ? (
-              <img
-                src={zoomedPhoto.src}
-                alt={zoomedPhoto.title}
-                className="w-full max-h-[78vh] object-contain rounded-xl bg-black"
-              />
+              <div className="relative w-full max-h-[78vh] rounded-xl bg-black flex items-center justify-center overflow-hidden">
+                <img
+                  src={zoomedPhoto.src}
+                  alt={zoomedPhoto.title}
+                  className="w-full max-h-[78vh] object-contain"
+                />
+                {zoomedPhoto.overlaySrc && (
+                  <img
+                    src={zoomedPhoto.overlaySrc}
+                    alt={`${zoomedPhoto.title} overlay`}
+                    className="absolute inset-0 w-full h-full object-contain pointer-events-none"
+                  />
+                )}
+              </div>
+            ) : zoomedPhoto.failed ? (
+              <div className="w-full h-64 rounded-xl bg-black flex items-center justify-center text-xs text-rose-400">
+                Could not load full-resolution image. Please check your session and retry.
+              </div>
             ) : (
               <div className="w-full h-64 rounded-xl bg-black flex items-center justify-center text-xs text-slate-400">
                 Loading full-resolution image...
@@ -872,7 +899,7 @@ export default function PatientCommandCenter({
                       Original Macroscopic Scan
                     </span>
                     <div
-                      onClick={() => openFullScanLightbox('Original Patient Wound Scan', rawImageSrc)}
+                      onClick={() => openFullScanLightbox('Original Patient Wound Scan', rawImageSrc, { fetchRawFullRes: true })}
                       title="Click to zoom full resolution"
                       className="relative w-full aspect-square rounded-2xl bg-slate-950 overflow-hidden border border-slate-200 dark:border-[#223229] shadow-inner flex items-center justify-center group cursor-zoom-in"
                     >
@@ -907,7 +934,7 @@ export default function PatientCommandCenter({
                           src={gradcamSrc}
                           alt="ConvNeXt Grad-CAM Overlay"
                           style={{ opacity: maskOpacity / 100 }}
-                          className="absolute inset-0 w-full h-full object-contain mix-blend-screen transition-opacity duration-200"
+                          className={`absolute inset-0 w-full h-full object-contain transition-opacity duration-200 ${isPreBlendedGradcam ? '' : 'mix-blend-screen'}`}
                         />
                       )}
 
@@ -949,7 +976,7 @@ export default function PatientCommandCenter({
                       src={gradcamSrc}
                       alt="Grad-CAM Thermal"
                       style={{ opacity: maskOpacity / 100 }}
-                      className="absolute inset-0 w-full h-full object-contain mix-blend-screen transition-opacity duration-200"
+                      className={`absolute inset-0 w-full h-full object-contain transition-opacity duration-200 ${isPreBlendedGradcam ? '' : 'mix-blend-screen'}`}
                     />
                   )}
                   {showAiBoundary && hasRealHotspot && gradcamHotspot && (
@@ -990,7 +1017,7 @@ export default function PatientCommandCenter({
                       Original Scan
                     </span>
                     <div
-                      onClick={() => openFullScanLightbox('Original Patient Wound Scan', rawImageSrc)}
+                      onClick={() => openFullScanLightbox('Original Patient Wound Scan', rawImageSrc, { fetchRawFullRes: true })}
                       title="Click to zoom full resolution"
                       className="relative w-full aspect-square rounded-2xl bg-slate-950 overflow-hidden border border-slate-200 dark:border-[#223229] shadow-inner flex items-center justify-center group scanner-target cursor-zoom-in"
                     >
@@ -1010,7 +1037,7 @@ export default function PatientCommandCenter({
                       AI Label Overlap
                     </span>
                     <div
-                      onClick={() => openFullScanLightbox('UNet++ Wound Margin Overlay', maskImageSrc || rawImageSrc)}
+                      onClick={() => openFullScanLightbox('UNet++ Wound Margin Overlay', rawImageSrc, { fetchRawFullRes: true, overlaySrc: maskImageSrc })}
                       title="Click to zoom"
                       className="relative w-full aspect-square rounded-2xl bg-slate-950 overflow-hidden border-2 border-[#aceba7]/60 shadow-lg shadow-[#aceba7]/10 flex items-center justify-center group scanner-target cursor-zoom-in"
                     >
@@ -1039,7 +1066,7 @@ export default function PatientCommandCenter({
                 </div>
               ) : (
                 <div
-                  onClick={() => openFullScanLightbox('UNet++ Wound Margin Overlay', maskImageSrc || rawImageSrc)}
+                  onClick={() => openFullScanLightbox('UNet++ Wound Margin Overlay', rawImageSrc, { fetchRawFullRes: true, overlaySrc: maskImageSrc })}
                   title="Click to inspect full resolution"
                   className="relative w-full h-[260px] md:h-[300px] rounded-2xl bg-slate-950 overflow-hidden border border-[#aceba7]/40 shadow-inner flex items-center justify-center scanner-target cursor-zoom-in group"
                 >
@@ -1514,9 +1541,10 @@ export default function PatientCommandCenter({
                 </label>
                 <input
                   type="text"
+                  readOnly
                   value={physicianName}
-                  onChange={(e) => setPhysicianName(e.target.value)}
-                  className="w-full text-xs font-bold px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#15221b] border border-slate-200 dark:border-[#223229] text-slate-800 dark:text-white focus:outline-none focus:ring-1 focus:ring-teal-500"
+                  title="Signed-in clinician identity is set automatically on verification"
+                  className="w-full text-xs font-bold px-3 py-2 rounded-xl bg-slate-100 dark:bg-[#15221b] border border-slate-200 dark:border-[#223229] text-slate-700 dark:text-slate-200 focus:outline-none cursor-default"
                 />
               </div>
 
@@ -1664,6 +1692,7 @@ export default function PatientCommandCenter({
               <div className="flex flex-col sm:flex-row items-center gap-3">
                 <input
                   type="date"
+                  min={localTodayIso}
                   value={followUpDate}
                   onChange={(e) => {
                     const nextVal = e.target.value
@@ -1922,6 +1951,8 @@ export default function PatientCommandCenter({
                 meanDepthMm={meanDepthMm}
                 woundVolumeCm3={woundVolumeCm3}
                 depthClassification={depthClassification}
+                isDeep={probeToBoneDeep || Boolean(patient.depthScore === 1)}
+                depthVisualAlert={depthVisualAlert}
                 calibrationPxPerCm={patient.arucoCalibration || 42.0}
                 rawImageSrc={rawImageSrc}
                 maskImageSrc={maskImageSrc}
@@ -1973,7 +2004,7 @@ export default function PatientCommandCenter({
               <CraterCrossSectionProfile
                 profile={liveTransectProfile && liveTransectProfile.length > 0 ? liveTransectProfile : crossSectionProfile}
                 maxDepthMm={maxDepthMm}
-                isDeep={probeToBoneDeep || maxDepthMm >= 4.0}
+                isDeep={probeToBoneDeep || Boolean(patient.depthScore === 1)}
               />
             </div>
           </div>

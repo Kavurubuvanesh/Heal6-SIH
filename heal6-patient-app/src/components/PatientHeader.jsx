@@ -47,11 +47,13 @@ export default function PatientHeader({ data }) {
           </div>
           <div>
             <p className="text-xs text-gray-500 font-semibold uppercase tracking-wider mb-1">Age / Gender</p>
-            <p className="font-medium text-gray-800">{data.age} Y / {data.gender}</p>
+            <p className="font-medium text-gray-800">
+              {data?.age ? `${data.age} Y` : 'Age N/A'} / {data?.gender || 'Not recorded'}
+            </p>
           </div>
           <div>
             <p className="text-xs text-gray-500 font-semibold uppercase tracking-wider mb-1">Diabetes History</p>
-            <p className="font-medium text-gray-800">{data.diabetesType}</p>
+            <p className="font-medium text-gray-800">{data?.diabetesType || 'Not recorded'}</p>
           </div>
         </div>
       </div>

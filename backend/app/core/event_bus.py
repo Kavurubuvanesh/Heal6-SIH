@@ -192,9 +192,14 @@ class EventBus:
         # 1. General queue update event (compacted for low-latency real-time streaming)
         await self.broadcast("PATIENT_INTAKE_PROCESSED", self._compact_patient_for_stream(patient_record))
 
-        # 2. If SINBAD >= 4, trigger Emergency Critical Alert broadcast
+        # 2. If SINBAD >= 4 OR promoted to High Risk / Urgent Attention, trigger Emergency Critical Alert broadcast
         sinbad_score = patient_record.get("calculatedSinbad", 0)
-        if sinbad_score >= 4:
+        triage_upper = str(patient_record.get("triageLevel") or "").strip().upper()
+        is_high_risk_alert = (
+            sinbad_score >= 4
+            or triage_upper in ("URGENT_ATTENTION", "HIGH RISK", "HIGH RISK / CRITICAL", "CRITICAL SURGICAL EMERGENCY")
+        )
+        if is_high_risk_alert:
             logger.warning(f"🚨 [CRITICAL ALERT] Broadcasting emergency triage alert for {patient_record.get('id')} (SINBAD {sinbad_score})")
             await self.broadcast("CRITICAL_TRIAGE_ALERT", {
                 "patientId": patient_record.get("id"),

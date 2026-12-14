@@ -245,11 +245,12 @@ export async function runEdgeInference({
   isHindfoot = false,
   hasIschemia = false,
   hasNeuropathy = false,
+  hasInfection = false,
   isDeep = false,
   patientName = 'Walk-In Patient',
-  patientAge = 58,
+  patientAge = null,
   patientGender = 'Male',
-  diabetesType = 'Type 2 DM (14 yrs)',
+  diabetesType = 'Type 2 DM',
   patientId = null,
   locationLabel = null
 }) {
@@ -302,38 +303,46 @@ export async function runEdgeInference({
     const ulcerProbabilityPercent = Math.round(probUlcer * 1000) / 10
     const necroticPct = Number(tissueBreakdown.necrotic || 0)
     const sloughPct = Number(tissueBreakdown.slough || 0)
-    const infectionRiskPercent = isAuthenticWound
-      ? Math.min(92.0, Math.round((necroticPct * 0.85 + sloughPct * 0.55) * 10) / 10)
-      : 0.0
+    const biofilmSignal = Math.min(92.0, Math.round((necroticPct * 0.85 + sloughPct * 0.55) * 10) / 10)
+    const infectionRiskPercent =
+      !isAuthenticWound && !hasInfection
+        ? 0.0
+        : hasInfection
+          ? Math.max(78.5, biofilmSignal)
+          : biofilmSignal
 
-    // 4. Deterministic IWGDF SINBAD Scoring (0 to 6)
+    // 4. Deterministic IWGDF SINBAD Scoring (0 to 6) aligned with backend thresholds
     const site = isAuthenticWound && isHindfoot ? 1 : 0
     const ischemia = hasIschemia ? 1 : 0
     const neuropathy = hasNeuropathy ? 1 : 0
-    const bacterial = isAuthenticWound && (necroticPct >= 30.0 || infectionRiskPercent >= 60.0) ? 1 : 0
+    const bacterial = (hasInfection || (isAuthenticWound && (necroticPct >= 30.0 || infectionRiskPercent >= 60.0))) ? 1 : 0
     const area = isAuthenticWound && woundAreaCm2 >= 1.0 ? 1 : 0
     const depth = isAuthenticWound && isDeep ? 1 : 0
     const calculatedSinbad = site + ischemia + neuropathy + bacterial + area + depth
 
+    const isHighRisk = calculatedSinbad >= 4 || (isAuthenticWound && (necroticPct >= 30.0 || woundAreaCm2 >= 5.0))
+    const isModerateRisk = !isHighRisk && (calculatedSinbad >= 2 || isAuthenticWound)
+
     let triageLevel = 'LOW RISK'
     let triageColor = '#10b981'
     let triageBg = '#ecfdf5'
-    let healingEstimateWeeks = isAuthenticWound ? '3 - 4 Weeks' : 'Intact Skin (Routine Surveillance)'
+    let healingEstimateWeeks = 'Intact Skin (Routine Surveillance)'
 
-    if (calculatedSinbad >= 4) {
+    if (isHighRisk) {
       triageLevel = 'CRITICAL SURGICAL EMERGENCY'
       triageColor = '#f43f5e'
       triageBg = '#fff1f2'
-      healingEstimateWeeks = '20 - 28 Weeks (High Amputation Risk)'
-    } else if (calculatedSinbad >= 2) {
+      healingEstimateWeeks = '20 - 28 Weeks'
+    } else if (isModerateRisk) {
       triageLevel = 'MODERATE RISK'
       triageColor = '#f59e0b'
       triageBg = '#fffbeb'
-      healingEstimateWeeks = '8 - 12 Weeks'
+      healingEstimateWeeks = isAuthenticWound ? '8 - 12 Weeks' : 'Intact Skin (Elevated Risk)'
     }
 
     const executionTimeMs = Math.round(performance.now() - startTime)
     const generatedId = patientId || `P-EDGE-${Date.now().toString().slice(-4)}`
+    const parsedAgeNum = Number(patientAge)
 
     return {
       isOfflineEdge: true,
@@ -342,13 +351,23 @@ export async function runEdgeInference({
       id: generatedId,
       patient_id: generatedId,
       patientName,
-      patientAge: Number(patientAge),
+      patientAge: Number.isFinite(parsedAgeNum) && parsedAgeNum > 0 ? parsedAgeNum : null,
       patientGender,
       diabetesType,
       hba1c: 'Not recorded',
-      locationLabel: locationLabel || (isHindfoot ? 'Right Plantar Hindfoot / Heel' : 'Forefoot / Plantar'),
+      locationLabel: locationLabel || (isHindfoot ? 'Plantar Hindfoot / Midfoot' : 'Plantar Forefoot'),
       calculatedSinbad,
       sinbad_score: calculatedSinbad,
+      sinbadBreakdown: {
+        totalScore: calculatedSinbad,
+        maxPossibleScore: 6,
+        siteScore: site,
+        ischemiaScore: ischemia,
+        neuropathyScore: neuropathy,
+        infectionScore: bacterial,
+        areaScore: area,
+        depthScore: depth,
+      },
       woundAreaCm2,
       arucoCalibration: calibrationFactor,
       arucoDetected: false,
@@ -375,31 +394,37 @@ export async function runEdgeInference({
         { axis: 'Depth (Bone/Fascia)', value: depth * 100, label: depth ? 'Deep (1)' : 'Superficial (0)' }
       ],
       clinicalProtocol: {
-        recommendation: calculatedSinbad >= 4
+        recommendation: isHighRisk
           ? 'Urgent surgical/vascular specialist escalation required within 24-48 hours.'
-          : calculatedSinbad >= 2
+          : isModerateRisk
             ? 'Schedule a podiatry clinic review within 7 days.'
             : 'Routine home monitoring and protective foot-care regimen.',
-        actionDeadline: calculatedSinbad >= 4 ? 'Within 24-48 hours' : calculatedSinbad >= 2 ? 'Within 7 days' : 'Routine 30-day review',
+        actionDeadline: isHighRisk ? 'Within 24-48 hours' : isModerateRisk ? 'Within 7 days' : 'Routine 30-day review',
         doctorFeedback: 'On-device preliminary screening completed (uncalibrated area estimate). Report queued for cloud synchronization and physician verification. Not a standalone medical diagnosis.',
         medications: []
       },
       actionPlan: {
-        headline: calculatedSinbad >= 4
-          ? 'Standard wound care with urgent multidisciplinary limb salvage intervention.'
-          : 'Outpatient podiatric wound management & offloading footwear.',
-        debridement: isDeep
-          ? 'Operative surgical sharp debridement of necrotic margins.'
-          : 'Mechanical callus and slough reduction.',
-        offloading: isHindfoot
-          ? 'Immediate non-weight bearing Total Contact Casting (TCC) or Pneumatic Walker.'
-          : 'Custom molded neuropathic orthotics with metatarsal relief.',
-        dressing: bacterial
-          ? 'Hydrofiber silver antimicrobials with alginate barrier changed q48h.'
-          : 'Collagen matrix dressing with secondary polyurethane foam.',
-        consultation: calculatedSinbad >= 4
-          ? 'Emergency Vascular Surgery Consult within 24-48 hours.'
-          : 'Routine 2-week podiatry follow-up.'
+        headline: isHighRisk
+          ? 'Urgent multidisciplinary diabetic foot care with specialist evaluation.'
+          : (isAuthenticWound ? 'Outpatient podiatric wound management & protective offloading.' : 'Preventive diabetic foot care (intact skin).'),
+        debridement: !isAuthenticWound
+          ? 'No wound debridement indicated (intact skin).'
+          : hasIschemia
+            ? 'Defer sharp debridement until arterial perfusion is confirmed by vascular exam.'
+            : (isDeep ? 'Evaluate for specialist surgical debridement (confirm adequate perfusion first).' : 'Conservative peri-wound hyperkeratosis management as clinically indicated.'),
+        offloading: !isAuthenticWound
+          ? 'Protective cushioned diabetic footwear.'
+          : (hasIschemia || bacterial === 1 || isDeep)
+            ? 'Removable knee-high offloading walker / protective offloading (non-removable TCC contraindicated with ischemia, active infection, or deep tissue involvement).'
+            : (isHindfoot ? 'Consider non-removable knee-high offloading after confirming absence of ischemia or active infection.' : 'Custom molded neuropathic orthotics with metatarsal relief.'),
+        dressing: !isAuthenticWound
+          ? 'No wound dressing indicated (intact skin).'
+          : (bacterial
+              ? 'Hydrofiber silver antimicrobials with alginate barrier changed q48h.'
+              : 'Moisture-retentive non-adherent dressing with secondary polyurethane foam.'),
+        consultation: (isHighRisk || hasIschemia || isDeep)
+          ? 'Urgent Vascular / Multidisciplinary Consult within 24-48 hours.'
+          : (isModerateRisk ? 'Podiatry clinic review within 7 days.' : 'Routine preventive foot checkup.')
       }
     }
   } finally {

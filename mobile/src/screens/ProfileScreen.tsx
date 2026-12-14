@@ -15,6 +15,7 @@ import { OfflineStorage } from '../services/offlineStorage';
 import { OfflineSyncQueue } from '../services/offlineSyncQueue';
 
 import { IsoDatePickerField } from '../components/common/IsoDatePickerField';
+import { extractApiErrorMessage } from '../utils/errorFormat';
 
 type Props = BottomTabScreenProps<MainTabParamList, 'Profile'>;
 
@@ -116,7 +117,7 @@ export const ProfileScreen = ({ navigation }: Props) => {
       await AppStorage.setProfile(saved);
       Alert.alert('Saved', 'Profile details updated.');
     } catch (e: any) {
-      Alert.alert('Save failed', e?.response?.data?.detail || 'Could not update profile.');
+      Alert.alert('Save failed', extractApiErrorMessage(e, 'Could not update profile.'));
     }
   };
 
@@ -149,7 +150,7 @@ export const ProfileScreen = ({ navigation }: Props) => {
               const root = navigation.getParent<NativeStackNavigationProp<RootStackParamList>>();
               root?.replace(ROUTES.AUTH);
             } catch (e: any) {
-              Alert.alert('Deletion Failed', e?.response?.data?.detail || 'Could not delete account right now. Please try again.');
+              Alert.alert('Deletion Failed', extractApiErrorMessage(e, 'Could not delete account right now. Please try again.'));
             } finally {
               setDeleting(false);
             }

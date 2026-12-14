@@ -10,6 +10,7 @@ import { AppStorage } from '../services/appStorage';
 import { OfflineStorage } from '../services/offlineStorage';
 import { OfflineSyncQueue } from '../services/offlineSyncQueue';
 import { IsoDatePickerField } from '../components/common/IsoDatePickerField';
+import { extractApiErrorMessage } from '../utils/errorFormat';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../navigation/routes';
 
@@ -151,7 +152,7 @@ export const AppointmentScreen = ({ route, navigation }: Props) => {
     } catch (err: any) {
       const status = err?.response?.status;
       if (status && status >= 400 && status < 500 && status !== 408 && status !== 429) {
-        Alert.alert('Request Rejected', err?.response?.data?.detail || 'Please review your appointment details and try again.');
+        Alert.alert('Request Rejected', extractApiErrorMessage(err, 'Please review your appointment details and try again.'));
         return;
       }
       await OfflineSyncQueue.enqueueAppointment({

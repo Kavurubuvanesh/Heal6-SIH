@@ -1,4 +1,5 @@
 import * as ImageManipulator from 'expo-image-manipulator';
+import { CropData } from '../types/sinbad.types';
 
 export interface ScreenBox {
   x: number;
@@ -12,6 +13,15 @@ export interface Size2D {
   height: number;
 }
 
+function normalizePhotoDimensions(viewport: Size2D, photoSize: Size2D): Size2D {
+  const { width: viewW, height: viewH } = viewport;
+  const { width: imgW, height: imgH } = photoSize;
+  if (viewH > viewW && imgW > imgH) {
+    return { width: imgH, height: imgW };
+  }
+  return { width: imgW, height: imgH };
+}
+
 /**
  * Calculates the exact crop rectangle within the captured photo's native resolution
  * corresponding to the on-screen reticle guide box.
@@ -22,16 +32,16 @@ export function calculateReticleCropRect(
   photoSize: Size2D
 ): { originX: number; originY: number; width: number; height: number } {
   const { width: viewW, height: viewH } = viewport;
-  const { width: imgW, height: imgH } = photoSize;
+  const { width: effImgW, height: effImgH } = normalizePhotoDimensions(viewport, photoSize);
 
-  if (!viewW || !viewH || !imgW || !imgH) {
-    return { originX: 0, originY: 0, width: imgW || 1, height: imgH || 1 };
+  if (!viewW || !viewH || !effImgW || !effImgH) {
+    return { originX: 0, originY: 0, width: effImgW || 1, height: effImgH || 1 };
   }
 
   // CameraView with StyleSheet.absoluteFill acts as aspect-fill ("cover")
-  const scale = Math.max(viewW / imgW, viewH / imgH);
-  const renderedW = imgW * scale;
-  const renderedH = imgH * scale;
+  const scale = Math.max(viewW / effImgW, viewH / effImgH);
+  const renderedW = effImgW * scale;
+  const renderedH = effImgH * scale;
 
   const offsetX = (viewW - renderedW) / 2;
   const offsetY = (viewH - renderedH) / 2;
@@ -42,12 +52,29 @@ export function calculateReticleCropRect(
   let height = Math.round(screenBox.height / scale);
 
   // Clamp within image bounds
-  originX = Math.max(0, Math.min(originX, imgW - 10));
-  originY = Math.max(0, Math.min(originY, imgH - 10));
-  width = Math.max(10, Math.min(width, imgW - originX));
-  height = Math.max(10, Math.min(height, imgH - originY));
+  originX = Math.max(0, Math.min(originX, effImgW - 10));
+  originY = Math.max(0, Math.min(originY, effImgH - 10));
+  width = Math.max(10, Math.min(width, effImgW - originX));
+  height = Math.max(10, Math.min(height, effImgH - originY));
 
   return { originX, originY, width, height };
+}
+
+export function buildCropDataPayload(
+  screenBox: ScreenBox,
+  viewport: Size2D,
+  photoSize: Size2D
+): CropData {
+  const normalized = normalizePhotoDimensions(viewport, photoSize);
+  const rect = calculateReticleCropRect(screenBox, viewport, photoSize);
+  return {
+    x: rect.originX,
+    y: rect.originY,
+    width: rect.width,
+    height: rect.height,
+    sourceWidth: normalized.width || 1,
+    sourceHeight: normalized.height || 1,
+  };
 }
 
 /**

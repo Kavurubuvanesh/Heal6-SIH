@@ -215,10 +215,11 @@ def _execute_cv_pipeline_sync(
         except Exception as vol_err:
             print(f"⚠️ [DEPTH METROLOGY ERROR] {vol_err}")
             volumetric_results = {
-                "max_depth_mm": 6.8 if is_deep_bool else 2.4,
-                "mean_depth_mm": 4.1 if is_deep_bool else 1.6,
-                "wound_volume_cm3": 0.42 if is_deep_bool else 0.12,
-                "depth_classification": "Probe-to-Bone / Deep Fascia (Clinically Flagged)" if is_deep_bool else "Superficial Dermal Ulcer (2D Heuristic)",
+                "max_depth_mm": 0.0,
+                "mean_depth_mm": 0.0,
+                "wound_volume_cm3": 0.0,
+                "depth_classification": "Depth Estimate Unavailable (Confirm Clinically)",
+                "depth_is_heuristic": True,
                 "depth_visual_alert": False,
                 "sinbad_depth_points": 1 if is_deep_bool else 0,
                 "cross_section_profile": [],
@@ -278,7 +279,7 @@ async def analyze_wound(
     is_deep: str = Form("false", description="Ulcer probing to deep tendon, fascia, or bone"),
     has_infection: str = Form("false", description="Clinical signs of infection (>=2 IWGDF inflammatory signs or purulence)"),
     patient_name: str = Form("New Patient", description="Full Legal Name"),
-    patient_age: str = Form("58", description="Patient Age"),
+    patient_age: str = Form("", description="Patient Age (optional)"),
     patient_gender: str = Form("Male", description="Patient Gender"),
     diabetes_type: str = Form("Type 2 DM", description="Diabetes history"),
     hba1c: str = Form("", description="Latest HbA1c percentage (optional)"),
@@ -314,7 +315,7 @@ async def analyze_wound(
             patient_id = f"PT-{linked_mobile_uid}" if linked_mobile_uid is not None else f"DFU-{uuid.uuid4().hex[:6].upper()}"
 
         if not location_label or location_label.strip() == "":
-            location_label = "Right Plantar Hindfoot / Heel" if is_hindfoot_bool else "Left Forefoot Metatarsal"
+            location_label = "Plantar Hindfoot / Midfoot" if is_hindfoot_bool else "Plantar Forefoot"
 
         image_bytes = await file.read()
         if len(image_bytes) > MAX_UPLOAD_BYTES:
@@ -377,30 +378,34 @@ async def analyze_wound(
         sinbad_score = site_pt + ischemia_pt + neuropathy_pt + infection_pt + area_pt + depth_pt
         infection_risk_pct = round(ai_infection_prob * 100, 1)
 
-        if sinbad_score >= 4:
+        slough_pct = float(tissue_breakdown.get("slough", 0.0))
+        is_high_risk = (sinbad_score >= 4) or (wound_present and (necrotic_pct >= 30.0 or calculated_area_cm2 >= 5.0))
+        is_moderate_risk = (not is_high_risk) and ((sinbad_score >= 2) or wound_present)
+
+        if is_high_risk:
             tier = "High Risk / Critical"
             triage_label = "CRITICAL SURGICAL EMERGENCY"
             triage_color = "#f43f5e"
             triage_bg = "#fff1f1"
             healing_time = "20 - 28 Weeks"
-            rec = "Immediate Surgical Debridement & Multidisciplinary Limb Salvage Protocol."
+            rec = "Immediate Surgical/Vascular Specialist Escalation & Multidisciplinary Limb Salvage Protocol."
             action_deadline = "In-Person Visit Required within 24 Hours."
-            doctor_feedback = "Severe high-risk diabetic foot presentation requiring urgent specialist evaluation, offloading, and vascular assessment."
+            doctor_feedback = "High-risk diabetic foot presentation requiring urgent specialist evaluation, safe offloading, and vascular assessment."
             medications = []
-        elif sinbad_score >= 2:
+        elif is_moderate_risk:
             tier = "Moderate Risk"
             triage_label = "MODERATE RISK"
             triage_color = "#f59e0b"
             triage_bg = "#fffbeb"
             healing_time = "8 - 12 Weeks" if wound_present else "Intact Skin (Elevated Risk)"
             rec = (
-                "Specialist Offloading Footwear, Antimicrobial Dressings & Bi-Weekly Surveillance."
+                "Specialist Offloading Footwear, Wound Bed Management & Podiatry Surveillance."
                 if wound_present
                 else "Preventive Podiatric Foot Care, Vascular/Neuropathy Surveillance & Protective Footwear."
             )
             action_deadline = "Schedule Consultation within 7 Days."
             doctor_feedback = (
-                "Active ulceration with moderate risk factors detected. Prompt outpatient wound clinic review and pressure offloading advised."
+                "Active ulceration or moderate risk factors detected. Prompt outpatient wound clinic review within 7 days and pressure offloading advised."
                 if wound_present
                 else "No active ulcer detected, but elevated vascular/neuropathy risk factors warrant preventive specialist follow-up."
             )
@@ -410,21 +415,21 @@ async def analyze_wound(
             triage_label = "LOW RISK"
             triage_color = "#10b981"
             triage_bg = "#ecfdf5"
-            healing_time = "3 - 4 Weeks" if wound_present else "Intact Skin (Routine Surveillance)"
-            rec = "Routine Primary Wound Care & Standard Pressure Offloading." if wound_present else "Continue Daily Preventive Foot Care & Moisturization."
+            healing_time = "Intact Skin (Routine Surveillance)"
+            rec = "Continue Daily Preventive Foot Care & Moisturization."
             action_deadline = "Standard Follow-up in 30 Days."
-            doctor_feedback = (
-                "Preliminary AI screening suggests stable superficial margins. Awaiting physician review; not a standalone medical diagnosis."
-                if wound_present
-                else "Preliminary AI screening did not identify an open ulcerative breach. Continue daily preventive foot checks; not a standalone medical diagnosis."
-            )
+            doctor_feedback = "Preliminary AI screening did not identify an open ulcerative breach. Continue daily preventive foot checks; not a standalone medical diagnosis."
             medications = []
 
-        parsed_age = 58
+        parsed_age = 0
         try:
-            parsed_age = int(str(patient_age).replace("Years", "").replace("yrs", "").strip())
+            clean_age_str = str(patient_age).replace("Years", "").replace("yrs", "").strip()
+            if clean_age_str:
+                cand_age = int(clean_age_str)
+                if 1 <= cand_age <= 120:
+                    parsed_age = cand_age
         except Exception:
-            parsed_age = 58
+            parsed_age = 0
 
         now = datetime.now(timezone.utc)
         report_number = f"H6-{now.strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
@@ -511,10 +516,46 @@ async def analyze_wound(
             "actionPlan": {
                 "reportNumber": report_number,
                 "headline": rec,
-                "debridement": "Sharp mechanical debridement of slough margin required." if sinbad_score >= 3 else "Callus and hyperkeratotic rim reduction.",
-                "offloading": "Immediate non-weight bearing Total Contact Casting (TCC) or Pneumatic Walker." if sinbad_score >= 4 else "Custom molded neuropathic orthotics with metatarsal relief.",
-                "dressing": "Hydrofiber silver antimicrobials with alginate barrier changed q48h." if sinbad_score >= 3 else "Collagen matrix dressing with secondary polyurethane foam.",
-                "consultation": "Urgent Vascular Surgery Consult for ABI/Duplex Angiography within 24-48 hours." if sinbad_score >= 4 else "Routine 2-week podiatry follow-up.",
+                "debridement": (
+                    "No ulcer debridement indicated (intact epithelium); routine skin hydration & callus surveillance."
+                    if not wound_present
+                    else (
+                        "Avoid aggressive sharp debridement until arterial perfusion (ABI/Doppler) is confirmed; consult vascular surgery."
+                        if has_ischemia_bool
+                        else (
+                            "Evaluate for conservative/sharp mechanical debridement of non-viable tissue after confirming adequate perfusion (ABI > 0.7)."
+                            if (sinbad_score >= 3 or necrotic_pct >= 10.0 or slough_pct >= 25.0)
+                            else "Conservative peri-wound hyperkeratosis management as clinically indicated."
+                        )
+                    )
+                ),
+                "offloading": (
+                    "Protective cushioned diabetic footwear & preventive insole fitting."
+                    if not wound_present
+                    else (
+                        "Removable knee-high offloading walker / protective offloading (non-removable TCC contraindicated with active ischemia, uncontrolled infection, or deep tissue involvement per IWGDF-2023-OFF-02)."
+                        if (has_ischemia_bool or infection_pt == 1 or is_deep_bool)
+                        else (
+                            "Consider non-removable knee-high offloading (TCC or walker) after confirming absence of ischemia and active infection."
+                            if (is_high_risk or is_hindfoot_bool)
+                            else "Custom pressure-relieving diabetic offloading footwear."
+                        )
+                    )
+                ),
+                "dressing": (
+                    "No wound dressing indicated (intact skin)."
+                    if not wound_present
+                    else (
+                        "Hydrofiber silver antimicrobials with alginate barrier changed q48h (confirm clinical infection)."
+                        if infection_pt == 1
+                        else "Moisture-retentive non-adherent dressing with secondary polyurethane foam."
+                    )
+                ),
+                "consultation": (
+                    "Urgent Vascular / Multidisciplinary Limb Salvage Consult within 24-48 hours."
+                    if (is_high_risk or has_ischemia_bool or is_deep_bool)
+                    else ("Routine podiatry wound review within 7 days." if is_moderate_risk else "Routine preventive podiatry follow-up.")
+                ),
                 "volumetricMetrology": volumetric_results,
                 "gradcamTelemetry": {
                     "overlay": gradcam_results.get("gradcam_overlay_base64", ""),
@@ -534,8 +575,8 @@ async def analyze_wound(
         rel_pdf_key = f"reports/{report_number}.pdf"
         mobile_triage_category = (
             "URGENT_ATTENTION"
-            if sinbad_score >= 4
-            else ("ATTENTION_RECOMMENDED" if sinbad_score >= 2 else "LOW_CONCERN")
+            if is_high_risk
+            else ("ATTENTION_RECOMMENDED" if is_moderate_risk else "LOW_CONCERN")
         )
         base_url = settings.PUBLIC_BASE_URL or str(request.base_url).rstrip('/')
         pdf_sig = create_media_token(report_number, purpose="pdf", expires_minutes=120)
@@ -580,16 +621,18 @@ async def analyze_wound(
                 f"Estimated depth (2D visual heuristic): {volumetric_results.get('depth_classification', 'Intact Epithelium')}"
             ],
             'recommendedActions': [rec],
-            'requiresSpecialistEscalation': sinbad_score >= 4,
+            'requiresSpecialistEscalation': is_high_risk,
             'generatedAt': now.isoformat(),
             'profile': {
                 'name': patient_name,
-                'age': parsed_age,
+                'age': parsed_age if parsed_age > 0 else None,
                 'gender': patient_gender,
-                'diabetesType': diabetes_type
+                'diabetesType': diabetes_type,
+                'hba1c': (hba1c.strip() if hba1c and hba1c.strip() else "Not recorded"),
             },
             'aiDiagnostics': {
                 'task1Classification': pred_label,
+                'segmentationModel': seg_results.get('model_type', 'sota_unetplusplus'),
                 'convnextConfidence': convnext_conf,
                 'infectionRiskPercent': infection_risk_pct,
                 'calculatedAreaCm2': round(calculated_area_cm2, 2),
@@ -680,6 +723,7 @@ async def analyze_wound(
                 "area_is_uncalibrated": not aruco_detected,
                 "depth_is_heuristic": True,
                 "depth_visual_alert": depth_visual_alert,
+                "segmentation_model": seg_results.get("model_type", "sota_unetplusplus"),
                 "ulcer_probability_percent": ulcer_prob_pct,
                 "pixels_per_cm": round(pixels_per_cm, 1),
                 "tissue_breakdown": tissue_breakdown,

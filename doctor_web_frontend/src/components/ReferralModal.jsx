@@ -159,6 +159,19 @@ export default function ReferralModal({
     }
   }, [isOpen, patient?.id, actualScore, actualArea, actualInfection])
 
+  useEffect(() => {
+    if (!isOpen) return
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        setDispatchedReferral(null)
+        setErrorMsg('')
+        onClose?.()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [isOpen, onClose])
+
   if (!isOpen) return null
 
   const selectedService = SPECIALTY_SERVICES.find((s) => s.id === department) || SPECIALTY_SERVICES[0]
@@ -204,7 +217,7 @@ Metrics: SINBAD ${actualScore}/6 | Area ${actualArea.toFixed(2)} cm² | Infectio
 
 Clinical Handover:
 ${ref?.clinicalNotes || clinicalNotes}`
-    navigator.clipboard.writeText(text)
+    navigator.clipboard?.writeText?.(text)?.catch(() => {})
     setCopied(true)
     setTimeout(() => setCopied(false), 2200)
   }
@@ -228,19 +241,6 @@ ${ref?.clinicalNotes || clinicalNotes}`
     setErrorMsg('')
     onClose()
   }
-
-  useEffect(() => {
-    if (!isOpen) return
-    const onKeyDown = (e) => {
-      if (e.key === 'Escape') {
-        setDispatchedReferral(null)
-        setErrorMsg('')
-        onClose?.()
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [isOpen, onClose])
 
   const priorityMeta = {
     stat: {

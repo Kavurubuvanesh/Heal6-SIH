@@ -5,7 +5,6 @@ import {
   AppState,
   AppStateStatus,
   FlatList,
-  Linking,
   ScrollView,
   StyleSheet,
   Text,
@@ -13,20 +12,22 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import * as WebBrowser from 'expo-web-browser';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useIsFocused } from '@react-navigation/native';
 import type { BottomTabScreenProps } from '@react-navigation/bottom-tabs';
+import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { Colors } from '../constants/colors';
-import { MainTabParamList, ROUTES } from '../navigation/routes';
+import { MainTabParamList, RootStackParamList, ROUTES } from '../navigation/routes';
 import { ScreeningService } from '../api/screeningService';
 import { OfflineStorage } from '../services/offlineStorage';
 import { SinbadResponse } from '../types/sinbad.types';
 import { PatientRecord } from '../types/assessment.types';
 import { useApp } from '../context/AppContext';
 import { getDictionary } from '../constants/i18n';
+import { downloadAndShareClinicalPdf } from '../utils/pdfDownload';
+import { extractApiErrorMessage } from '../utils/errorFormat';
 
 type Props = BottomTabScreenProps<MainTabParamList, 'History'>;
 
@@ -306,6 +307,7 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
   const [query, setQuery] = useState('');
   const [selectedFilter, setSelectedFilter] = useState<'ALL' | 'LOW' | 'MODERATE' | 'HIGH'>('ALL');
   const [loading, setLoading] = useState(false);
+  const [downloadingPdfId, setDownloadingPdfId] = useState<string | null>(null);
   const [isAppActive, setIsAppActive] = useState(AppState.currentState === 'active');
   const [activeView, setActiveView] = useState<'list' | 'trajectory'>('list');
   const slideAnim = useRef(new Animated.Value(0)).current;
@@ -559,8 +561,13 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
                     const resolvedUri = freshRemoteUri || (localUri.startsWith('file://') ? localUri : '') || localUri || (item as any)?.imagePath || '';
                     const recordToPass = fullRecord
                       ? { ...fullRecord, imageUri: resolvedUri }
-                      : { id: item.assessmentId, reportNumber: item.reportNumber, patientIdentifier: (item as any).patientIdentifier || item.assessmentId, timestamp: item.generatedAt, imageUri: resolvedUri, clinicalData: { site: item.sinbadBreakdown?.siteScore ? 'hindfoot_or_midfoot' : 'none', ischemia: item.sinbadBreakdown?.ischemiaScore ? 'reduced_or_absent' : 'normal_pulse', neuropathy: item.sinbadBreakdown?.neuropathyScore ? 'loss_of_sensation' : 'protective_sensation_intact', bacterialInfection: item.sinbadBreakdown?.infectionScore ? 'present' : 'none', area: item.sinbadBreakdown?.areaScore ? 'greater_or_equal_1cm' : 'less_than_1cm', depth: item.sinbadBreakdown?.depthScore ? 'deep_ulcer_or_bone' : 'superficial' }, screeningResult: item, triageStatus: item.triageCategory || 'LOW_CONCERN', location: null, syncStatus: 'synced' as const };
-                    navigation.navigate(ROUTES.SCAN as any, { screen: ROUTES.RESULT_SUMMARY, params: { record: recordToPass, response: item } });
+                      : { id: item.assessmentId, reportNumber: item.reportNumber, patientIdentifier: (item as any).patientIdentifier || item.assessmentId, timestamp: item.generatedAt, imageUri: resolvedUri, clinicalData: { site: (item.sinbadBreakdown?.siteScore ? 'midfoot' : 'none') as 'midfoot' | 'none', ischemia: (item.sinbadBreakdown?.ischemiaScore ? 'reduced_or_absent' : 'normal_pulse') as 'reduced_or_absent' | 'normal_pulse', neuropathy: (item.sinbadBreakdown?.neuropathyScore ? 'loss_of_sensation' : 'protective_sensation_intact') as 'loss_of_sensation' | 'protective_sensation_intact', bacterialInfection: (item.sinbadBreakdown?.infectionScore ? 'present' : 'none') as 'present' | 'none', area: (item.sinbadBreakdown?.areaScore ? 'greater_or_equal_1cm' : 'less_than_1cm') as 'greater_or_equal_1cm' | 'less_than_1cm', depth: (item.sinbadBreakdown?.depthScore ? 'deep_ulcer_or_bone' : 'superficial') as 'deep_ulcer_or_bone' | 'superficial' }, screeningResult: item, triageStatus: item.triageCategory || 'LOW_CONCERN', location: null, syncStatus: 'synced' as const };
+                    const rootNav = navigation.getParent<NativeStackNavigationProp<RootStackParamList>>();
+                    if (rootNav) {
+                      rootNav.navigate(ROUTES.RESULT_SUMMARY, { record: recordToPass, response: item });
+                    } else {
+                      navigation.navigate(ROUTES.SCAN as any, { screen: ROUTES.RESULT_SUMMARY, params: { record: recordToPass, response: item } });
+                    }
                   }}
                   activeOpacity={0.8}
                 >
@@ -731,31 +738,39 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
                       const resolvedUri = freshRemoteUri || (localUri.startsWith('file://') ? localUri : '') || localUri || (item as any)?.imagePath || '';
                       const recordToPass = fullRecord
                         ? { ...fullRecord, imageUri: resolvedUri }
-                        : { id: item.assessmentId, reportNumber: item.reportNumber, patientIdentifier: (item as any).patientIdentifier || item.assessmentId, timestamp: item.generatedAt, imageUri: resolvedUri, clinicalData: { site: item.sinbadBreakdown?.siteScore ? 'hindfoot_or_midfoot' : 'none', ischemia: item.sinbadBreakdown?.ischemiaScore ? 'reduced_or_absent' : 'normal_pulse', neuropathy: item.sinbadBreakdown?.neuropathyScore ? 'loss_of_sensation' : 'protective_sensation_intact', bacterialInfection: item.sinbadBreakdown?.infectionScore ? 'present' : 'none', area: item.sinbadBreakdown?.areaScore ? 'greater_or_equal_1cm' : 'less_than_1cm', depth: item.sinbadBreakdown?.depthScore ? 'deep_ulcer_or_bone' : 'superficial' }, screeningResult: item, triageStatus: item.triageCategory || 'LOW_CONCERN', location: null, syncStatus: 'synced' as const };
-                      navigation.navigate(ROUTES.SCAN as any, { screen: ROUTES.RESULT_SUMMARY, params: { record: recordToPass, response: item } });
+                        : { id: item.assessmentId, reportNumber: item.reportNumber, patientIdentifier: (item as any).patientIdentifier || item.assessmentId, timestamp: item.generatedAt, imageUri: resolvedUri, clinicalData: { site: (item.sinbadBreakdown?.siteScore ? 'midfoot' : 'none') as 'midfoot' | 'none', ischemia: (item.sinbadBreakdown?.ischemiaScore ? 'reduced_or_absent' : 'normal_pulse') as 'reduced_or_absent' | 'normal_pulse', neuropathy: (item.sinbadBreakdown?.neuropathyScore ? 'loss_of_sensation' : 'protective_sensation_intact') as 'loss_of_sensation' | 'protective_sensation_intact', bacterialInfection: (item.sinbadBreakdown?.infectionScore ? 'present' : 'none') as 'present' | 'none', area: (item.sinbadBreakdown?.areaScore ? 'greater_or_equal_1cm' : 'less_than_1cm') as 'greater_or_equal_1cm' | 'less_than_1cm', depth: (item.sinbadBreakdown?.depthScore ? 'deep_ulcer_or_bone' : 'superficial') as 'deep_ulcer_or_bone' | 'superficial' }, screeningResult: item, triageStatus: item.triageCategory || 'LOW_CONCERN', location: null, syncStatus: 'synced' as const };
+                      const rootNav = navigation.getParent<NativeStackNavigationProp<RootStackParamList>>();
+                      if (rootNav) {
+                        rootNav.navigate(ROUTES.RESULT_SUMMARY, { record: recordToPass, response: item });
+                      } else {
+                        navigation.navigate(ROUTES.SCAN as any, { screen: ROUTES.RESULT_SUMMARY, params: { record: recordToPass, response: item } });
+                      }
                     }}
                   >
                     <Ionicons name="document-text-outline" size={15} color={Colors.primaryTeal} />
                     <Text style={styles.actionText}>{t.viewSummary || 'View Summary'}</Text>
                   </TouchableOpacity>
                   <TouchableOpacity
-                    style={[styles.actionBtn, styles.pdfActionBtn]}
+                    style={[styles.actionBtn, styles.pdfActionBtn, downloadingPdfId === reportId && { opacity: 0.65 }]}
+                    disabled={Boolean(downloadingPdfId)}
                     onPress={async () => {
+                      if (isLocal) {
+                        Alert.alert('Offline Report', 'Connect to the Heal6 server to download the official PDF report.');
+                        return;
+                      }
+                      setDownloadingPdfId(reportId);
                       try {
-                        const url = await ScreeningService.getPdfLink(item.reportNumber || item.assessmentId);
-                        try {
-                          await WebBrowser.openBrowserAsync(url);
-                        } catch {
-                          await Linking.openURL(url);
-                        }
-                      } catch {
-                        Alert.alert('PDF', 'Could not open the generated PDF report.');
+                        await downloadAndShareClinicalPdf(reportId);
+                      } catch (err: any) {
+                        Alert.alert('PDF Unavailable', extractApiErrorMessage(err, 'Could not download or open the clinical PDF report.'));
+                      } finally {
+                        setDownloadingPdfId(null);
                       }
                     }}
                   >
                     <Ionicons name="download-outline" size={15} color={Colors.white} />
                     <Text style={[styles.actionText, { color: Colors.white }]}>
-                      {t.downloadPdf || 'Download PDF'}
+                      {downloadingPdfId === reportId ? 'Downloading...' : (t.downloadPdf || 'Download PDF')}
                     </Text>
                   </TouchableOpacity>
                 </View>

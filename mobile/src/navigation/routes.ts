@@ -1,4 +1,4 @@
-import { SinbadClinicalData, SinbadResponse } from '../types/sinbad.types';
+import { CropData, SinbadClinicalData, SinbadResponse } from '../types/sinbad.types';
 import { PatientRecord } from '../types/assessment.types';
 
 export const ROUTES = {
@@ -24,6 +24,7 @@ export type RootStackParamList = {
   ProfileSetup: undefined;
   MainApp: { screen?: keyof MainTabParamList } | undefined;
   Appointment: { isPriority?: boolean; patientIdentifier?: string } | undefined;
+  ResultSummary: { record: PatientRecord; response: SinbadResponse };
 };
 
 export type MainTabParamList = {
@@ -37,8 +38,8 @@ export type MainTabParamList = {
 export type ScanStackParamList = {
   ScannerInstructions: undefined;
   CameraScan: undefined;
-  ImageReview: { imageUri: string; originalUri?: string };
-  ClinicalIntake: { imageUri: string; originalUri?: string };
-  AnalysisLoading: { imageUri: string; patientId: string; clinicalData: SinbadClinicalData };
+  ImageReview: { imageUri: string; originalUri?: string; cropData?: CropData };
+  ClinicalIntake: { imageUri: string; originalUri?: string; cropData?: CropData };
+  AnalysisLoading: { imageUri: string; patientId: string; clinicalData: SinbadClinicalData; cropData?: CropData };
   ResultSummary: { record: PatientRecord; response: SinbadResponse };
 };

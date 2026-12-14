@@ -5,7 +5,6 @@ import {
   AppStateStatus,
   Image,
   KeyboardAvoidingView,
-  Linking,
   Modal,
   Platform,
   ScrollView,
@@ -15,20 +14,27 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import * as WebBrowser from 'expo-web-browser';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useIsFocused } from '@react-navigation/native';
-import type { NativeStackScreenProps, NativeStackNavigationProp } from '@react-navigation/native-stack';
+import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { Colors } from '../constants/colors';
-import { ScanStackParamList, RootStackParamList, ROUTES } from '../navigation/routes';
+import { RootStackParamList, ROUTES } from '../navigation/routes';
+import { SinbadResponse } from '../types/sinbad.types';
+import { PatientRecord } from '../types/assessment.types';
 import { TriageCard } from '../components/common/TriageCard';
 import { ScreeningService, PatientReferral } from '../api/screeningService';
 import { useApp } from '../context/AppContext';
 import { getDictionary } from '../constants/i18n';
+import { downloadAndShareClinicalPdf } from '../utils/pdfDownload';
+import { extractApiErrorMessage } from '../utils/errorFormat';
 
-type Props = NativeStackScreenProps<ScanStackParamList, 'ResultSummary'>;
+type ResultSummaryParams = { record: PatientRecord; response: SinbadResponse };
+type Props = {
+  route: { params: ResultSummaryParams };
+  navigation: any;
+};
 
 export const ResultSummaryScreen = ({ route, navigation }: Props) => {
   const insets = useSafeAreaInsets();
@@ -47,7 +53,11 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
   const [referrals, setReferrals] = useState<PatientReferral[]>([]);
   const { language } = useApp();
   const t = getDictionary(language);
-  const root = navigation.getParent()?.getParent<NativeStackNavigationProp<RootStackParamList>>();
+  const tabNav = navigation.getParent?.();
+  const rootFromParent = tabNav?.getParent?.() as NativeStackNavigationProp<RootStackParamList> | undefined;
+  const root = (rootFromParent || navigation) as NativeStackNavigationProp<RootStackParamList>;
+  const isInsideScanStack = Boolean(rootFromParent);
+  const canGoBack = Boolean(navigation.canGoBack?.());
 
   const reportId = response.reportNumber || record.reportNumber || response.assessmentId || '';
   const patientIdentifier = (response as any).patientIdentifier || record.patientIdentifier || '';
@@ -55,7 +65,17 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
 
   useEffect(() => {
     setImgLoadFailed(false);
-  }, [reportId, viewMode]);
+    setDoctorReview(null);
+    setReverifySent(false);
+    setReverifyNotes('');
+    setReverifyModalOpen(false);
+    setShowMask(true);
+    setViewMode('framed');
+  }, [reportId]);
+
+  useEffect(() => {
+    setImgLoadFailed(false);
+  }, [viewMode]);
 
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState: AppStateStatus) => {
@@ -86,6 +106,9 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
               setDoctorReview(rev);
               setReverifySent(false);
             }
+          } else {
+            setDoctorReview(null);
+            setReverifySent(false);
           }
         }
       } catch {
@@ -141,17 +164,19 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
     }
     setOpeningPdf(true);
     try {
-      const url = await ScreeningService.getPdfLink(response.reportNumber || response.assessmentId);
-      try {
-        await WebBrowser.openBrowserAsync(url);
-      } catch {
-        await Linking.openURL(url);
-      }
-    } catch {
-      Alert.alert('PDF unavailable', 'The server could not create or open the PDF report.');
+      await downloadAndShareClinicalPdf(response.reportNumber || response.assessmentId);
+    } catch (err: any) {
+      Alert.alert('PDF unavailable', extractApiErrorMessage(err, 'The server could not create or open the PDF report.'));
     } finally {
       setOpeningPdf(false);
     }
+  };
+
+  const goToTab = (tab: 'History' | 'Home') => {
+    if (isInsideScanStack && navigation.canGoBack?.()) {
+      navigation.popToTop();
+    }
+    root.navigate(ROUTES.MAIN_APP, { screen: tab });
   };
 
   const d = response.aiDiagnostics;
@@ -248,7 +273,19 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
     >
       {/* Header Bar */}
       <View style={styles.headerRow}>
-        <Text style={styles.header}>{t.screeningResult || 'Screening Result'}</Text>
+        <View style={styles.headerTitleGroup}>
+          {canGoBack && (
+            <TouchableOpacity
+              style={styles.backHeaderBtn}
+              onPress={() => navigation.goBack()}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              accessibilityLabel="Go back"
+            >
+              <Ionicons name="chevron-back" size={20} color={Colors.primaryTeal} />
+            </TouchableOpacity>
+          )}
+          <Text style={styles.header}>{t.screeningResult || 'Screening Result'}</Text>
+        </View>
         <View style={styles.completeBadge}>
           <Ionicons name="checkmark-circle" size={16} color={Colors.success} />
           <Text style={styles.completeText}>{t.completed || 'Completed'}</Text>
@@ -867,7 +904,7 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
       <View style={styles.navButtonsRow}>
         <TouchableOpacity
           style={[styles.outlineBtn, { flex: 1, marginRight: 6 }]}
-          onPress={() => root?.navigate(ROUTES.MAIN_APP, { screen: ROUTES.HISTORY })}
+          onPress={() => goToTab('History')}
           activeOpacity={0.85}
         >
           <Ionicons name="time-outline" size={18} color={Colors.primaryTeal} />
@@ -876,7 +913,7 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
 
         <TouchableOpacity
           style={[styles.homeBtn, { flex: 1, marginLeft: 6 }]}
-          onPress={() => root?.navigate(ROUTES.MAIN_APP, { screen: ROUTES.HOME })}
+          onPress={() => goToTab('Home')}
           activeOpacity={0.85}
         >
           <Ionicons name="home-outline" size={18} color={Colors.white} />
@@ -970,7 +1007,18 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     marginBottom: 10,
   },
-  header: { fontSize: 24, fontWeight: '900', color: Colors.textPrimary },
+  headerTitleGroup: { flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 },
+  backHeaderBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    backgroundColor: Colors.white,
+    borderWidth: 1,
+    borderColor: Colors.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  header: { fontSize: 22, fontWeight: '900', color: Colors.textPrimary, flexShrink: 1 },
   completeBadge: {
     flexDirection: 'row',
     alignItems: 'center',

@@ -120,7 +120,12 @@ export default function DiagnosticVisuals({ data, onOpenToolkit }) {
         </div>
 
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5 mb-4">
-          <CircularGauge value={data.ulcerationRisk} color="#f43f5e" label="Ulcer / Infection Signal" subtitle="Confirm Clinically" />
+          <CircularGauge
+            value={isIntact ? data.ulcerationRisk : (Number(data.ulcerProbabilityPercent || 0) > 0 ? data.ulcerProbabilityPercent : data.ulcerationRisk)}
+            color="#f43f5e"
+            label={isIntact ? 'Ulcer / Infection Signal' : 'Ulcer Detection Signal'}
+            subtitle={Number(data.ulcerationRisk || 0) >= 60 ? 'High Biofilm / Confirm Clinically' : 'Confirm Clinically'}
+          />
           <CircularGauge value={isIntact ? 0.0 : data.infectionSpread} color="#eab308" label="Slough Tissue" subtitle="Visual Estimate" />
           <CircularGauge value={isIntact ? 0.0 : data.tissueDamage} color="#f43f5e" label="Necrotic Tissue" subtitle="Visual Estimate" />
           <CircularGauge
@@ -148,7 +153,7 @@ export default function DiagnosticVisuals({ data, onOpenToolkit }) {
               </>
             ) : (
               <>
-                Preliminary visual screening flagged an ulceration/infection risk signal of <span className="font-semibold text-heal6-coral">{Number(data.ulcerationRisk || 0).toFixed(1)}%</span> (visual estimate — clinical exam is required to confirm bacterial infection). Estimated granulation tissue is <span className="font-semibold text-emerald-600">{Number(data.granulationTissue || 0).toFixed(1)}%</span> and necrotic tissue is <span className="font-semibold text-heal6-coral">{Number(data.tissueDamage || 0).toFixed(1)}%</span>. This report has been logged for physician review.
+                Preliminary visual screening flagged an active ulcer signal of <span className="font-semibold text-heal6-coral">{Number((Number(data.ulcerProbabilityPercent || 0) > 0 ? data.ulcerProbabilityPercent : data.ulcerationRisk) || 0).toFixed(1)}%</span> (visual bacterial/biofilm signal: <span className="font-semibold text-slate-800">{Number(data.ulcerationRisk || 0).toFixed(1)}%</span> — clinical exam is required to confirm bacterial infection). Estimated granulation tissue is <span className="font-semibold text-emerald-600">{Number(data.granulationTissue || 0).toFixed(1)}%</span> and necrotic tissue is <span className="font-semibold text-heal6-coral">{Number(data.tissueDamage || 0).toFixed(1)}%</span>. This report has been logged for physician review.
               </>
             )}
           </p>

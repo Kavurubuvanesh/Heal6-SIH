@@ -475,6 +475,26 @@ def test_full_clinical_chain_e2e():
             )
             assert scr2.status_code == 200, scr2.text
             rep_num_2 = scr2.json()["reportNumber"]
+            asmt_id_2 = scr2.json()["assessmentId"]
+
+            # Physician verifies scan 2 before patient requests re-verification on rep_num_2
+            ver2 = client.post(
+                "/api/v1/patients/PT-E2E-01/verify",
+                headers=doc_headers,
+                json={
+                    "assessmentId": asmt_id_2,
+                    "finalScore": 5,
+                    "verifiedSite": True,
+                    "verifiedIschemia": True,
+                    "verifiedNeuropathy": True,
+                    "verifiedBacterial": False,
+                    "verifiedArea": True,
+                    "verifiedDepth": True,
+                    "doctorNotes": "Verified visit 2 baseline.",
+                    "reviewStatus": "Reviewed & Prescribed",
+                },
+            )
+            assert ver2.status_code == 200, ver2.text
 
             hist = client.get("/api/v1/patients/PT-E2E-01/history", headers=doc_headers)
             assert hist.status_code == 200, hist.text
@@ -583,13 +603,19 @@ def test_full_clinical_chain_e2e():
             photo_fetch = client.get(f"/api/v1/patients/PT-E2E-01/reverify-photos/{saved_fname}", headers=doc_headers)
             assert photo_fetch.status_code == 200 and photo_fetch.headers["content-type"].startswith("image/jpeg")
 
-            # Wave 2.6: Re-verification preserves doctor_reviews history as SUPERSEDED instead of deleting rows
+            # Wave 2.6 + Phase A: Re-verification preserves doctor_reviews history as SUPERSEDED
+            # strictly for the target reportNumber while leaving earlier reports intact.
             from app.db.patient_db import fetchall as pdb_fetchall
             superseded_rows = pdb_fetchall(
-                "SELECT review_status FROM doctor_reviews WHERE LOWER(patient_identifier) = LOWER(?)",
-                ("PT-E2E-01",),
+                "SELECT review_status FROM doctor_reviews WHERE LOWER(patient_identifier) = LOWER(?) AND UPPER(report_number) = UPPER(?)",
+                ("PT-E2E-01", rep_num_2),
             )
             assert len(superseded_rows) >= 1 and all(r["review_status"] == "SUPERSEDED" for r in superseded_rows)
+            earlier_rows = pdb_fetchall(
+                "SELECT review_status FROM doctor_reviews WHERE LOWER(patient_identifier) = LOWER(?) AND UPPER(report_number) = UPPER(?)",
+                ("PT-E2E-01", rep_num),
+            )
+            assert len(earlier_rows) >= 1 and all(r["review_status"] != "SUPERSEDED" for r in earlier_rows)
             rev_after_req = client.get(f"/api/v1/screenings/latest-review?report_number={rep_num_2}", headers=pat_headers)
             assert rev_after_req.status_code == 200 and rev_after_req.json().get("reverificationRequested") is True
 

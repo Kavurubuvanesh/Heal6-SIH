@@ -1,12 +1,95 @@
 import base64
 import json
+import os
 from io import BytesIO
+from typing import Tuple
 from xml.sax.saxutils import escape as _xml_escape
 from reportlab.lib import colors
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
 
 
 def _esc(val) -> str:
     return _xml_escape(str(val if val is not None else '—'))
+
+
+_FONT_CACHE: Tuple[str, str] | None = None
+
+
+def _resolve_unicode_fonts() -> Tuple[str, str]:
+    """Registers a Unicode/Indic TrueType font pair so Hindi/Odia/INR symbols render cleanly in PDFs."""
+    global _FONT_CACHE
+    if _FONT_CACHE is not None:
+        return _FONT_CACHE
+
+    candidates = [
+        # Linux (Debian / Ubuntu containers with fonts-noto-core / fonts-dejavu-core)
+        (
+            "Heal6NotoSans",
+            "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+            None,
+            "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
+            None,
+        ),
+        (
+            "Heal6DejaVu",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            None,
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            None,
+        ),
+        # Windows (Nirmala UI covers Devanagari + Odia + Latin + Rupee symbol)
+        (
+            "Heal6Nirmala",
+            r"C:\Windows\Fonts\Nirmala.ttc",
+            0,
+            r"C:\Windows\Fonts\Nirmala.ttc",
+            1,
+        ),
+        (
+            "Heal6Arial",
+            r"C:\Windows\Fonts\arial.ttf",
+            None,
+            r"C:\Windows\Fonts\arialbd.ttf",
+            None,
+        ),
+    ]
+
+    for fam, reg_path, reg_idx, bold_path, bold_idx in candidates:
+        if not os.path.exists(reg_path):
+            continue
+        try:
+            reg_name = f"{fam}-Regular"
+            bold_name = f"{fam}-Bold"
+            if reg_name not in pdfmetrics.getRegisteredFontNames():
+                if reg_idx is not None:
+                    pdfmetrics.registerFont(TTFont(reg_name, reg_path, subfontIndex=reg_idx))
+                else:
+                    pdfmetrics.registerFont(TTFont(reg_name, reg_path))
+            if bold_path and os.path.exists(bold_path):
+                if bold_name not in pdfmetrics.getRegisteredFontNames():
+                    if bold_idx is not None:
+                        pdfmetrics.registerFont(TTFont(bold_name, bold_path, subfontIndex=bold_idx))
+                    else:
+                        pdfmetrics.registerFont(TTFont(bold_name, bold_path))
+            else:
+                bold_name = reg_name
+            pdfmetrics.registerFontFamily(
+                reg_name,
+                normal=reg_name,
+                bold=bold_name,
+                italic=reg_name,
+                boldItalic=bold_name,
+            )
+            _FONT_CACHE = (reg_name, bold_name)
+            return _FONT_CACHE
+        except Exception:
+            continue
+
+    _FONT_CACHE = ("Helvetica", "Helvetica-Bold")
+    return _FONT_CACHE
+
+
 from reportlab.lib.enums import TA_CENTER
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
@@ -20,19 +103,27 @@ from reportlab.platypus import (
     Image as RLImage,
     PageBreak
 )
-from PIL import Image
+from PIL import Image, ImageOps
 
 
 def _img(path: str | None, max_w=16 * cm, max_h=8.5 * cm):
     if not path:
         return None
     try:
-        im = Image.open(path)
-        im.thumbnail((int(max_w), int(max_h)))
-        buf = BytesIO()
-        im.convert('RGB').save(buf, format='JPEG', quality=88)
-        buf.seek(0)
-        return RLImage(buf, width=im.width, height=im.height)
+        with Image.open(path) as raw_im:
+            im = ImageOps.exif_transpose(raw_im).convert('RGB')
+            src_w, src_h = im.size
+            if src_w <= 0 or src_h <= 0:
+                return None
+            scale = min(max_w / float(src_w), max_h / float(src_h), 1.0)
+            disp_w = src_w * scale
+            disp_h = src_h * scale
+            # Keep ~150+ DPI pixel density inside ReportLab points
+            im.thumbnail((int(max_w * 2), int(max_h * 2)), Image.Resampling.LANCZOS)
+            buf = BytesIO()
+            im.save(buf, format='JPEG', quality=88)
+            buf.seek(0)
+            return RLImage(buf, width=disp_w, height=disp_h)
     except Exception:
         return None
 
@@ -44,12 +135,19 @@ def _base64_img(value: str | None, max_w=16 * cm, max_h=8.0 * cm):
         if ',' in value:
             value = value.split(',', 1)[1]
         raw = base64.b64decode(value)
-        im = Image.open(BytesIO(raw))
-        im.thumbnail((int(max_w), int(max_h)))
-        buf = BytesIO()
-        im.save(buf, format='PNG')
-        buf.seek(0)
-        return RLImage(buf, width=im.width, height=im.height)
+        with Image.open(BytesIO(raw)) as raw_im:
+            im = ImageOps.exif_transpose(raw_im)
+            src_w, src_h = im.size
+            if src_w <= 0 or src_h <= 0:
+                return None
+            scale = min(max_w / float(src_w), max_h / float(src_h), 1.0)
+            disp_w = src_w * scale
+            disp_h = src_h * scale
+            im.thumbnail((int(max_w * 2), int(max_h * 2)), Image.Resampling.LANCZOS)
+            buf = BytesIO()
+            im.save(buf, format='PNG')
+            buf.seek(0)
+            return RLImage(buf, width=disp_w, height=disp_h)
     except Exception:
         return None
 
@@ -63,10 +161,14 @@ def build_pdf(output_path: str, report: dict, image_path: str | None):
         topMargin=1.2 * cm,
         bottomMargin=1.2 * cm
     )
+    font_reg, font_bold = _resolve_unicode_fonts()
     styles = getSampleStyleSheet()
+    styles['BodyText'].fontName = font_reg
+    styles['BodyText'].wordWrap = 'CJK'
     styles.add(ParagraphStyle(
         name='HealTitle',
         parent=styles['Title'],
+        fontName=font_bold,
         textColor=colors.HexColor('#015B7E'),
         fontSize=21,
         leading=25,
@@ -76,6 +178,7 @@ def build_pdf(output_path: str, report: dict, image_path: str | None):
     styles.add(ParagraphStyle(
         name='H6',
         parent=styles['Heading2'],
+        fontName=font_bold,
         textColor=colors.HexColor('#015B7E'),
         fontSize=13,
         leading=16,
@@ -85,10 +188,24 @@ def build_pdf(output_path: str, report: dict, image_path: str | None):
     styles.add(ParagraphStyle(
         name='Small',
         parent=styles['BodyText'],
+        fontName=font_reg,
         fontSize=8.5,
         leading=11,
         textColor=colors.HexColor('#5E7181')
     ))
+    cell_style = ParagraphStyle(
+        name='HealCell',
+        parent=styles['BodyText'],
+        fontName=font_reg,
+        fontSize=8.5,
+        leading=11,
+        textColor=colors.HexColor('#0F172A'),
+    )
+    cell_bold_style = ParagraphStyle(
+        name='HealCellBold',
+        parent=cell_style,
+        fontName=font_bold,
+    )
 
     rep_num = report.get('reportNumber') or report.get('report_number') or '—'
     asmt_id = report.get('assessmentId') or report.get('assessment_id') or '—'
@@ -108,22 +225,39 @@ def build_pdf(output_path: str, report: dict, image_path: str | None):
 
     profile = report.get('profile') or {}
     story += [Paragraph('Patient Profile & Baseline', styles['H6'])]
+
+    def _fmt_opt(val, suffix: str = '') -> str:
+        if val in (None, '', '—'):
+            return '—'
+        return f"{val}{suffix}"
+
+    prev_ulcer_raw = profile.get('previousUlcer')
+    prev_ulcer_str = 'Yes' if prev_ulcer_raw is True else ('No' if prev_ulcer_raw is False else '—')
+    raw_p_rows = [
+        ['Name', _fmt_opt(profile.get('name')), 'Age', _fmt_opt(profile.get('age'))],
+        ['Gender', _fmt_opt(profile.get('gender')), 'DOB', _fmt_opt(profile.get('dateOfBirth'))],
+        ['Height', _fmt_opt(profile.get('heightCm'), ' cm'), 'Weight', _fmt_opt(profile.get('weightKg'), ' kg')],
+        ['Diabetes Type', _fmt_opt(profile.get('diabetesType')), 'Duration', _fmt_opt(profile.get('diabetesDurationYears'), ' years')],
+        ['Previous Ulcer', prev_ulcer_str, 'Blood Group', _fmt_opt(profile.get('bloodGroup'))],
+        ['Allergies', _fmt_opt(profile.get('allergies')), 'Phone', _fmt_opt(profile.get('phone'))],
+    ]
     p_rows = [
-        ['Name', str(profile.get('name', '—')), 'Age', str(profile.get('age', '—'))],
-        ['Gender', str(profile.get('gender', '—')), 'DOB', str(profile.get('dateOfBirth', '—'))],
-        ['Height', f"{profile.get('heightCm', '—')} cm", 'Weight', f"{profile.get('weightKg', '—')} kg"],
-        ['Diabetes Type', str(profile.get('diabetesType', '—')), 'Duration', f"{profile.get('diabetesDurationYears', '—')} years"],
-        ['Previous Ulcer', 'Yes' if profile.get('previousUlcer') else 'No', 'Blood Group', str(profile.get('bloodGroup', '—'))],
-        ['Allergies', str(profile.get('allergies', '—')), 'Phone', str(profile.get('phone', '—'))]
+        [
+            Paragraph(_esc(k1), cell_bold_style),
+            Paragraph(_esc(v1), cell_style),
+            Paragraph(_esc(k2), cell_bold_style),
+            Paragraph(_esc(v2), cell_style),
+        ]
+        for k1, v1, k2, v2 in raw_p_rows
     ]
     t = Table(p_rows, colWidths=[3.1 * cm, 5.2 * cm, 3.1 * cm, 5.2 * cm])
     t.setStyle(TableStyle([
         ('GRID', (0, 0), (-1, -1), 0.35, colors.HexColor('#DCEAF0')),
         ('BACKGROUND', (0, 0), (0, -1), colors.HexColor('#EEF7FA')),
         ('BACKGROUND', (2, 0), (2, -1), colors.HexColor('#EEF7FA')),
-        ('FONTNAME', (0, 0), (-1, -1), 'Helvetica'),
-        ('FONTNAME', (0, 0), (0, -1), 'Helvetica-Bold'),
-        ('FONTNAME', (2, 0), (2, -1), 'Helvetica-Bold'),
+        ('FONTNAME', (0, 0), (-1, -1), font_reg),
+        ('FONTNAME', (0, 0), (0, -1), font_bold),
+        ('FONTNAME', (2, 0), (2, -1), font_bold),
         ('FONTSIZE', (0, 0), (-1, -1), 8.5),
         ('VALIGN', (0, 0), (-1, -1), 'TOP'),
         ('LEFTPADDING', (0, 0), (-1, -1), 5),
@@ -137,13 +271,13 @@ def build_pdf(output_path: str, report: dict, image_path: str | None):
     vol = d.get('volumetric') or {}
 
     area_val = float(d.get('calculatedAreaCm2', 0.0) or 0.0)
-    is_intact = area_val <= 0.0
+    is_intact = (d.get('woundDetected') is False) if ('woundDetected' in d) else (area_val <= 0.0)
     max_depth = 0.0 if is_intact else float(vol.get('max_depth_mm', 0.0) or 0.0)
     mean_depth = 0.0 if is_intact else float(vol.get('mean_depth_mm', 0.0) or 0.0)
     volume_cm3 = 0.0 if is_intact else float(vol.get('wound_volume_cm3', 0.0) or 0.0)
     depth_class = 'Intact Epithelium (0.0 mm)' if is_intact else str(vol.get('depth_classification', 'Superficial Dermal Ulcer'))
 
-    summary = [
+    raw_summary = [
         ['Triage Severity', report.get('riskLevel') or report.get('severityTier', '—')],
         ['SINBAD Score', f"{b.get('totalScore', '—')} / {b.get('maxPossibleScore', 6)}"],
         ['Visual Ulcer Classification', str(d.get('task1Classification', '—'))],
@@ -155,11 +289,15 @@ def build_pdf(output_path: str, report: dict, image_path: str | None):
         ['Spatial Calibration Status', 'Calibrated (25mm ArUco Marker)' if d.get('arucoDetected') else 'Uncalibrated — No 25mm Marker Detected'],
         ['Optical Scale Ratio', f"{d.get('pixelsPerCm', 42.0)} px/cm"]
     ]
+    summary = [
+        [Paragraph(_esc(k), cell_bold_style), Paragraph(_esc(v), cell_style)]
+        for k, v in raw_summary
+    ]
     st = Table(summary, colWidths=[6.2 * cm, 11 * cm])
     st.setStyle(TableStyle([
         ('GRID', (0, 0), (-1, -1), 0.35, colors.HexColor('#DCEAF0')),
         ('BACKGROUND', (0, 0), (0, -1), colors.HexColor('#EEF7FA')),
-        ('FONTNAME', (0, 0), (0, -1), 'Helvetica-Bold'),
+        ('FONTNAME', (0, 0), (0, -1), font_bold),
         ('FONTSIZE', (0, 0), (-1, -1), 8.5),
         ('VALIGN', (0, 0), (-1, -1), 'TOP'),
         ('LEFTPADDING', (0, 0), (-1, -1), 5)
@@ -184,19 +322,25 @@ def build_pdf(output_path: str, report: dict, image_path: str | None):
         gran_str = '0.0% (100% Intact Skin)' if is_intact else f"{tissue.get('granulation', 0)}%"
         slough_str = '0.0%' if is_intact else f"{tissue.get('slough', 0)}%"
         necr_str = '0.0%' if is_intact else f"{tissue.get('necrotic', 0)}%"
+        seg_label = (
+            'UNet++ 4-Class Tissue Composition Breakdown'
+            if d.get('segmentationModel', 'sota_unetplusplus') == 'sota_unetplusplus'
+            else 'Attention U-Net + CIELAB Tissue Composition Breakdown'
+        )
         story += [
-            Paragraph('UNet++ 4-Class Tissue Composition Breakdown', styles['H6']),
+            Paragraph(seg_label, styles['H6']),
             Table(
                 [
-                    ['Granulation / Epithelium', 'Slough (Fibrinous)', 'Necrotic (Eschar)'],
-                    [gran_str, slough_str, necr_str]
+                    [Paragraph('Granulation / Epithelium', cell_bold_style), Paragraph('Slough (Fibrinous)', cell_bold_style), Paragraph('Necrotic (Eschar)', cell_bold_style)],
+                    [Paragraph(_esc(gran_str), cell_style), Paragraph(_esc(slough_str), cell_style), Paragraph(_esc(necr_str), cell_style)]
                 ],
                 colWidths=[5.7 * cm] * 3,
                 style=TableStyle([
                     ('GRID', (0, 0), (-1, -1), 0.35, colors.HexColor('#DCEAF0')),
                     ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#EEF7FA')),
                     ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
-                    ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+                    ('FONTNAME', (0, 0), (-1, 0), font_bold),
+                    ('FONTNAME', (0, 1), (-1, -1), font_reg),
                     ('FONTSIZE', (0, 0), (-1, -1), 8.5)
                 ])
             )
@@ -212,18 +356,21 @@ def build_pdf(output_path: str, report: dict, image_path: str | None):
 
     story += [PageBreak(), Paragraph('SINBAD Clinical Scoring Matrix', styles['H6'])]
     sinbad_rows = [
-        ['Site (Forefoot vs Hindfoot)', str(b.get('siteScore', '—'))],
-        ['Ischemia (Pedal Pulses / ABI)', str(b.get('ischemiaScore', '—'))],
-        ['Neuropathy (10g Monofilament)', str(b.get('neuropathyScore', '—'))],
-        ['Bacterial Infection (Clinical / AI)', str(b.get('infectionScore', '—'))],
-        ['Area (>= 1 cm²)', str(b.get('areaScore', '—'))],
-        ['Depth (Subcutaneous / Deep / Bone)', str(b.get('depthScore', '—'))]
+        [Paragraph(_esc(k), cell_bold_style), Paragraph(_esc(v), cell_style)]
+        for k, v in [
+            ['Site (Forefoot vs Hindfoot)', str(b.get('siteScore', '—'))],
+            ['Ischemia (Pedal Pulses / ABI)', str(b.get('ischemiaScore', '—'))],
+            ['Neuropathy (10g Monofilament)', str(b.get('neuropathyScore', '—'))],
+            ['Bacterial Infection (Clinical / AI)', str(b.get('infectionScore', '—'))],
+            ['Area (>= 1 cm²)', str(b.get('areaScore', '—'))],
+            ['Depth (Subcutaneous / Deep / Bone)', str(b.get('depthScore', '—'))]
+        ]
     ]
     sb = Table(sinbad_rows, colWidths=[10 * cm, 7.2 * cm])
     sb.setStyle(TableStyle([
         ('GRID', (0, 0), (-1, -1), 0.35, colors.HexColor('#DCEAF0')),
         ('BACKGROUND', (0, 0), (0, -1), colors.HexColor('#EEF7FA')),
-        ('FONTNAME', (0, 0), (0, -1), 'Helvetica-Bold'),
+        ('FONTNAME', (0, 0), (0, -1), font_bold),
         ('FONTSIZE', (0, 0), (-1, -1), 9)
     ]))
     story += [sb]
@@ -240,12 +387,12 @@ def build_pdf(output_path: str, report: dict, image_path: str | None):
         gen_at = str(report.get('generatedAt') or '')
         if rep_num != '—':
             row = fetchone(
-                "SELECT * FROM doctor_reviews WHERE report_number = ? ORDER BY id DESC LIMIT 1",
+                "SELECT * FROM doctor_reviews WHERE report_number = ? AND review_status != 'SUPERSEDED' ORDER BY id DESC LIMIT 1",
                 (rep_num,)
             )
         if not row and pat_id != '—' and gen_at:
             row = fetchone(
-                "SELECT * FROM doctor_reviews WHERE patient_identifier = ? AND (report_number IS NULL OR report_number = '') AND created_at >= ? ORDER BY id DESC LIMIT 1",
+                "SELECT * FROM doctor_reviews WHERE patient_identifier = ? AND (report_number IS NULL OR report_number = '') AND review_status != 'SUPERSEDED' AND created_at >= ? ORDER BY id DESC LIMIT 1",
                 (pat_id, gen_at)
             )
         if row:
@@ -292,7 +439,7 @@ def build_pdf(output_path: str, report: dict, image_path: str | None):
     loc = report.get('location') or {}
     story += [
         Paragraph('Geographic Telemetry & Context', styles['H6']),
-        Paragraph(f"Latitude: {loc.get('latitude', '—')}   Longitude: {loc.get('longitude', '—')}", styles['Small']),
+        Paragraph(f"Latitude: {_esc(loc.get('latitude', '—'))}   Longitude: {_esc(loc.get('longitude', '—'))}", styles['Small']),
         Spacer(1, 10),
         Paragraph(
             'This automated clinical report was generated by the Heal6 Edge-to-Cloud Diagnostic Engine. It serves as an assistive triage aid and should be correlated with comprehensive physical and clinical evaluation by an accredited medical practitioner.',

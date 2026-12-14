@@ -235,13 +235,14 @@ def _run_screening_cv_sync(
     conf = round(float(task1.get('confidence', 90.0)), 1)
 
     # 3. Authenticity Engine Gatekeeper (with real raw_mask_np passed in)
+    # Never let unverified patient checkboxes bypass authenticity gates!
     try:
         is_authentic, auth_reason = verify_ulcer_authenticity(
             seg=seg,
             convnext_is_ulcer=is_classified_ulcer,
             open_cv_bgr=open_cv,
             mask_array=seg.get('raw_mask_np'),
-            has_ulcer_clinical_override=has_ulcer_override,
+            has_ulcer_clinical_override=False,
         )
     except Exception as auth_err:
         print(f"⚠️ [AUTHENTICITY ENGINE WARNING] Veto check error: {auth_err}")
@@ -307,14 +308,13 @@ def _run_screening_cv_sync(
                 )
             except Exception as e:
                 print(f"⚠️ [Depth Metrology Fallback] {e}")
-                calc_max = round(2.1 + min(area * 0.16, 2.4), 1)
-                calc_mean = round(calc_max * 0.58, 1)
-                calc_vol = round(area * (calc_mean / 10.0) * 0.68, 2)
                 volumetric_results = {
-                    "max_depth_mm": calc_max,
-                    "mean_depth_mm": calc_mean,
-                    "wound_volume_cm3": calc_vol,
-                    "depth_classification": "Probe-to-Bone / Deep Fascia" if is_deep_clinical else "Superficial Dermal Ulcer"
+                    "max_depth_mm": 0.0,
+                    "mean_depth_mm": 0.0,
+                    "wound_volume_cm3": 0.0,
+                    "depth_is_heuristic": True,
+                    "depth_visual_alert": False,
+                    "depth_classification": "Depth Estimate Unavailable (Confirm Clinically)"
                 }
 
     return pil, {
@@ -388,7 +388,12 @@ async def create_screening(
     elif clinical.get('has_infection') is not None:
         has_bacterial_override = clinical.get('has_infection') in (True, 'true', '1', 'yes')
     else:
-        has_bacterial_override = bool(isinstance(symptom_flags, dict) and (symptom_flags.get('swelling') or symptom_flags.get('warmth') or symptom_flags.get('redness')))
+        if isinstance(symptom_flags, dict):
+            inf_count = sum(bool(symptom_flags.get(k)) for k in ('swelling', 'warmth', 'redness', 'pus', 'drainage', 'odor', 'pain'))
+            explicit_purulence = bool(symptom_flags.get('pus') or symptom_flags.get('drainage') or symptom_flags.get('purulence'))
+            has_bacterial_override = (inf_count >= 2) or explicit_purulence
+        else:
+            has_bacterial_override = False
 
     if explicit_neuropathy is not None:
         has_neuropathy_override = str(explicit_neuropathy).strip().lower() in ('loss_of_sensation', 'yes', 'true', '1', 'present')
@@ -458,12 +463,14 @@ async def create_screening(
     ischemia_pt = 1 if clinical.get('ischemia') in ('reduced_or_absent', 'reduced', 'yes', True) else 0
     neuropathy_pt = 1 if has_neuropathy_override else 0
     infection_pt = 1 if (has_bacterial_override or (wound_detected and (necrotic_pct >= 30.0 or infection_risk_percent >= 60.0))) else 0
-    area_pt = 1 if (wound_detected and (area >= 1.0 or has_ulcer_override)) else 0
+    area_pt = 1 if (wound_detected and area >= 1.0) else 0
     depth_pt = 1 if (wound_detected and is_deep_clinical) else 0
     depth_visual_alert = bool(volumetric_results.get('depth_visual_alert', False))
 
     score = sum([site_pt, ischemia_pt, neuropathy_pt, infection_pt, area_pt, depth_pt])
     risk, category = risk_from_score(score, wound_detected=wound_detected, necrotic_percent=necrotic_pct, area=area)
+    is_high_risk = (risk == 'High Risk' or score >= 4)
+    is_moderate_risk = (risk == 'Moderate Risk' or score >= 2) and not is_high_risk
 
     findings = [
         pred_label,
@@ -479,14 +486,14 @@ async def create_screening(
     ]
 
     recommendation = (
-        'Urgent surgical/vascular specialist escalation required within 24-48 hours.' if (risk == 'High Risk' or score >= 4) else
-        'Schedule a routine podiatry clinic review within 7 days.' if (risk == 'Moderate Risk' or score >= 2) else
+        'Urgent surgical/vascular specialist escalation required within 24-48 hours.' if is_high_risk else
+        'Schedule a routine podiatry clinic review within 7 days.' if is_moderate_risk else
         'Routine home monitoring and protective foot-care regimen.'
     )
 
     protocol = {
         'recommendation': recommendation,
-        'actionDeadline': 'Within 24-48 hours' if (risk == 'High Risk' or score >= 4) else 'Within 1-2 weeks' if (risk == 'Moderate Risk' or score >= 2) else 'Routine monthly review',
+        'actionDeadline': 'Within 24-48 hours' if is_high_risk else 'Within 1-2 weeks' if is_moderate_risk else 'Routine monthly review',
         'doctorFeedback': (
             'Preliminary AI screening indicates active dermal ulceration with elevated non-viable tissue features. Awaiting attending physician review and clinical correlation.'
             if (wound_detected and necrotic_pct >= 30.0) else
@@ -498,9 +505,21 @@ async def create_screening(
     }
 
     profile = (await run_in_threadpool(profile_dict, user_id) if user_id else {}) or {}
+    if not profile.get('name') and clinical.get('name'):
+        profile['name'] = str(clinical.get('name')).strip()
+    if not profile.get('age') and clinical.get('age') not in (None, '', 0, '0'):
+        profile['age'] = clinical.get('age')
+    if not profile.get('gender') and clinical.get('gender'):
+        profile['gender'] = str(clinical.get('gender')).strip()
+    if not profile.get('diabetesType') and clinical.get('diabetesType'):
+        profile['diabetesType'] = str(clinical.get('diabetesType')).strip()
+    if not profile.get('hba1c') and clinical.get('hba1c'):
+        profile['hba1c'] = str(clinical.get('hba1c')).strip()
+    if not profile.get('phone') and clinical.get('phone'):
+        profile['phone'] = str(clinical.get('phone')).strip()
 
     healing_estimate = (
-        "20 - 28 Weeks" if score >= 4 else ("8 - 12 Weeks" if score >= 2 else ("3 - 4 Weeks" if wound_detected else "Intact Skin"))
+        "20 - 28 Weeks" if is_high_risk else ("8 - 12 Weeks" if is_moderate_risk else ("3 - 4 Weeks" if wound_detected else "Intact Skin"))
     )
 
     payload = {
@@ -511,6 +530,7 @@ async def create_screening(
         'triageCategory': category,
         'riskLevel': risk,
         'severityTier': risk,
+        'triageColor': '#f43f5e' if is_high_risk else ('#f59e0b' if is_moderate_risk else '#10b981'),
         'healingEstimateWeeks': healing_estimate,
         'healing_time': healing_estimate,
         'sinbadBreakdown': {
@@ -526,11 +546,12 @@ async def create_screening(
         },
         'findings': findings,
         'recommendedActions': [recommendation],
-        'requiresSpecialistEscalation': score >= 4,
+        'requiresSpecialistEscalation': is_high_risk,
         'generatedAt': now.isoformat(),
         'profile': profile,
         'aiDiagnostics': {
             'task1Classification': pred_label,
+            'segmentationModel': seg.get('model_type', 'sota_unetplusplus'),
             'convnextConfidence': conf,
             'infectionRiskPercent': infection_risk_percent,
             'ulcerProbabilityPercent': ulcer_prob_pct,
@@ -639,12 +660,14 @@ async def create_screening(
         mask_data_url = f"data:image/png;base64,{mask_b64}" if mask_b64 and not mask_b64.startswith("data:") else mask_b64
 
         patient_name = clinical.get('name') or profile.get('name') or f"Patient {patient_identifier}"
+        raw_age_val = clinical.get('age') if clinical.get('age') not in (None, '') else profile.get('age')
         try:
-            patient_age = int(clinical.get('age') or profile.get('age') or 55)
+            parsed_age_num = int(str(raw_age_val).strip()) if raw_age_val not in (None, '') else 0
+            patient_age = parsed_age_num if 1 <= parsed_age_num <= 120 else 0
         except Exception:
-            patient_age = 55
+            patient_age = 0
         patient_gender = clinical.get('gender') or profile.get('gender') or "Unknown"
-        patient_diabetes = clinical.get('diabetesType') or profile.get('diabetesType') or "Type 2"
+        patient_diabetes = clinical.get('diabetesType') or profile.get('diabetesType') or "Not recorded"
         patient_hba1c = clinical.get('hba1c') or profile.get('hba1c') or "Not recorded"
 
         gradcam_hotspot = gradcam_results.get("hotspot_coordinates") or {
@@ -662,7 +685,7 @@ async def create_screening(
             "gender": patient_gender,
             "diabetesType": patient_diabetes,
             "hba1c": patient_hba1c,
-            "locationLabel": clinical.get('locationLabel') or clinical.get('site') or ("Right Plantar Hindfoot / Heel" if site_pt == 1 else "Forefoot Metatarsal"),
+            "locationLabel": clinical.get('locationLabel') or ("Plantar Hindfoot / Midfoot" if site_pt == 1 else "Plantar Forefoot"),
             "siteScore": site_pt,
             "ischemiaScore": ischemia_pt,
             "neuropathyScore": neuropathy_pt,
@@ -673,8 +696,8 @@ async def create_screening(
             "triageCategory": category,
             "triageStatus": category,
             "triageLevel": category,
-            "triageColor": "#f43f5e" if score >= 4 else ("#f59e0b" if score >= 2 else "#10b981"),
-            "triageBg": "#fff1f1" if score >= 4 else ("#fffbeb" if score >= 2 else "#ecfdf5"),
+            "triageColor": "#f43f5e" if is_high_risk else ("#f59e0b" if is_moderate_risk else "#10b981"),
+            "triageBg": "#fff1f1" if is_high_risk else ("#fffbeb" if is_moderate_risk else "#ecfdf5"),
             "woundAreaCm2": round(area, 2),
             "arucoCalibration": round(float(pixels_per_cm), 1),
             "arucoDetected": aruco_detected,
@@ -688,7 +711,7 @@ async def create_screening(
             "croppedImage": f"data:image/jpeg;base64,{seg.get('cropped_image_base64', '')}" if seg.get('cropped_image_base64') else orig_img_data_url,
             "croppedMaskImage": f"data:image/png;base64,{seg.get('cropped_mask_base64', '')}" if seg.get('cropped_mask_base64') else mask_data_url,
             "woundRoi": seg.get('wound_roi', {}),
-            "healingEstimateWeeks": "20 - 28 Weeks" if score >= 4 else ("8 - 12 Weeks" if score >= 2 else "3 - 4 Weeks"),
+            "healingEstimateWeeks": healing_estimate,
             "generatedAt": now.isoformat(),
             "status": "Awaiting Doctor Review",
             "findings": findings,
@@ -700,15 +723,19 @@ async def create_screening(
                 {"axis": "Area (>=1cm²)", "value": 90 if area >= 1.0 else 30, "label": f"{round(area, 2)}cm² ({area_pt})"},
                 {"axis": "Depth (Bone/Fascia)", "value": 100 if depth_pt else 20, "label": f"{'Deep' if depth_pt else 'Superficial'} ({depth_pt})"},
             ],
-            "trajectoryData": [
-                {"week": "W0 (Today)", "actual": round(area, 2), "projectedStandard": round(area, 2), "projectedMulti": round(area, 2)},
-                {"week": "W2", "projectedStandard": round(area * 0.94, 2), "projectedMulti": round(area * 0.80, 2)},
-                {"week": "W4", "projectedStandard": round(area * 0.86, 2), "projectedMulti": round(area * 0.57, 2)},
-                {"week": "W6", "projectedStandard": round(area * 0.75, 2), "projectedMulti": round(area * 0.36, 2)},
-                {"week": "W8", "projectedStandard": round(area * 0.63, 2), "projectedMulti": round(area * 0.18, 2)},
-                {"week": "W10", "projectedStandard": round(area * 0.49, 2), "projectedMulti": round(area * 0.06, 2)},
-                {"week": "W12", "projectedStandard": round(area * 0.36, 2), "projectedMulti": 0.00},
-            ],
+            "trajectoryData": (
+                []
+                if not wound_detected
+                else [
+                    {"week": "W0 (Today)", "actual": round(area, 2), "projectedStandard": round(area, 2), "projectedMulti": round(area, 2)},
+                    {"week": "W2", "projectedStandard": round(area * (0.98 if is_high_risk else 0.94), 2), "projectedMulti": round(area * (0.90 if is_high_risk else 0.80), 2)},
+                    {"week": "W4", "projectedStandard": round(area * (0.94 if is_high_risk else 0.86), 2), "projectedMulti": round(area * (0.80 if is_high_risk else 0.57), 2)},
+                    {"week": "W6", "projectedStandard": round(area * (0.89 if is_high_risk else 0.75), 2), "projectedMulti": round(area * (0.70 if is_high_risk else 0.36), 2)},
+                    {"week": "W8", "projectedStandard": round(area * (0.83 if is_high_risk else 0.63), 2), "projectedMulti": round(area * (0.60 if is_high_risk else 0.18), 2)},
+                    {"week": "W10", "projectedStandard": round(area * (0.76 if is_high_risk else 0.49), 2), "projectedMulti": round(area * (0.50 if is_high_risk else 0.08), 2)},
+                    {"week": "W12", "projectedStandard": round(area * (0.68 if is_high_risk else 0.36), 2), "projectedMulti": round(area * (0.40 if is_high_risk else 0.04), 2)},
+                ]
+            ),
             "gradcamHeatmap": gradcam_results.get("gradcam_heatmap_base64", ""),
             "gradcamOverlay": gradcam_results.get("gradcam_overlay_base64", ""),
             "gradcamHotspot": gradcam_hotspot,

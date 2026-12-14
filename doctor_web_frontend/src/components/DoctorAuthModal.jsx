@@ -13,10 +13,20 @@ import {
   ShieldCheck
 } from 'lucide-react'
 import Heal6Logo from './Heal6Logo'
-import { loginDoctor, registerDoctor } from '../services/api'
+import { loginDoctor, registerDoctor, requestDoctorPasswordReset, confirmDoctorPasswordReset } from '../services/api'
 
 export default function DoctorAuthModal({ isOpen, onClose, onLoginSuccess, noticeMessage = '' }) {
   const [authMode, setAuthMode] = useState('signin')
+
+  // Forgot-password state
+  const [resetEmail, setResetEmail] = useState('')
+  const [resetCode, setResetCode] = useState('')
+  const [resetNewPass, setResetNewPass] = useState('')
+  const [resetConfirmPass, setResetConfirmPass] = useState('')
+  const [resetStep, setResetStep] = useState('request')
+  const [resetLoading, setResetLoading] = useState(false)
+  const [resetError, setResetError] = useState('')
+  const [resetBanner, setResetBanner] = useState('')
 
   // Sign In state (never pre-fill credentials in client code)
   const [email, setEmail] = useState('')
@@ -45,6 +55,67 @@ export default function DoctorAuthModal({ isOpen, onClose, onLoginSuccess, notic
     setAuthMode(mode)
     setErrorMessage('')
     setSignupError('')
+    setResetError('')
+    setResetBanner('')
+  }
+
+  const handleRequestReset = async (e) => {
+    e.preventDefault()
+    setResetError('')
+    setResetBanner('')
+    if (!resetEmail.trim() || !resetEmail.includes('@')) {
+      setResetError('Please enter your registered clinician email address.')
+      return
+    }
+    setResetLoading(true)
+    try {
+      const res = await requestDoctorPasswordReset(resetEmail.trim())
+      if (res.success) {
+        const d = res.data || {}
+        const devHint = d.devResetCode ? ` (Local dev reset code: ${d.devResetCode})` : ''
+        setResetBanner((d.message || 'Verification code sent if the clinician account exists.') + devHint)
+        setResetStep('confirm')
+      } else {
+        setResetError(res.error || 'Could not initiate password reset.')
+      }
+    } finally {
+      setResetLoading(false)
+    }
+  }
+
+  const handleConfirmReset = async (e) => {
+    e.preventDefault()
+    setResetError('')
+    if (!resetCode.trim() || resetCode.trim().length < 6) {
+      setResetError('Enter the 6-digit verification code sent to your email.')
+      return
+    }
+    if (resetNewPass.length < 8) {
+      setResetError('Clinician password must be at least 8 characters.')
+      return
+    }
+    if (resetNewPass !== resetConfirmPass) {
+      setResetError('Passwords do not match.')
+      return
+    }
+    setResetLoading(true)
+    try {
+      const res = await confirmDoctorPasswordReset(resetEmail.trim(), resetCode.trim(), resetNewPass)
+      if (res.success) {
+        setEmail(resetEmail.trim())
+        setPassword('')
+        setResetCode('')
+        setResetNewPass('')
+        setResetConfirmPass('')
+        setResetStep('request')
+        setAuthMode('signin')
+        setResetBanner('Password updated successfully. Please sign in with your new password.')
+      } else {
+        setResetError(res.error || 'Invalid or expired verification code.')
+      }
+    } finally {
+      setResetLoading(false)
+    }
   }
 
   const handleSignIn = async (e) => {
@@ -188,6 +259,12 @@ export default function DoctorAuthModal({ isOpen, onClose, onLoginSuccess, notic
 
         {authMode === 'signin' && (
           <form onSubmit={handleSignIn} className="p-8 pt-4 space-y-4">
+            {resetBanner && authMode === 'signin' && (
+              <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-300 text-xs font-semibold flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 shrink-0" />
+                <span>{resetBanner}</span>
+              </div>
+            )}
             {noticeMessage && !errorMessage && (
               <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300 text-xs font-semibold flex items-center gap-2">
                 <AlertCircle className="w-4 h-4 shrink-0" />
@@ -220,9 +297,22 @@ export default function DoctorAuthModal({ isOpen, onClose, onLoginSuccess, notic
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
-                Medical Portal Password
-              </label>
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300">
+                  Medical Portal Password
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setResetEmail(email.trim())
+                    setResetStep('request')
+                    switchMode('reset')
+                  }}
+                  className="text-[11px] font-bold text-[#0d9488] hover:underline cursor-pointer"
+                >
+                  Forgot Password?
+                </button>
+              </div>
               <div className="relative">
                 <KeyRound className="w-4 h-4 text-slate-400 dark:text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
@@ -261,6 +351,105 @@ export default function DoctorAuthModal({ isOpen, onClose, onLoginSuccess, notic
                 </>
               )}
             </button>
+          </form>
+        )}
+
+        {authMode === 'reset' && (
+          <form onSubmit={resetStep === 'request' ? handleRequestReset : handleConfirmReset} className="p-8 pt-4 space-y-4">
+            {resetError && (
+              <div className="p-3 rounded-xl bg-[#fff1f2] dark:bg-rose-950/50 border border-[#f43f5e]/40 text-[#f43f5e] dark:text-rose-400 text-xs font-semibold flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{resetError}</span>
+              </div>
+            )}
+            {resetBanner && (
+              <div className="p-3 rounded-xl bg-teal-50 dark:bg-teal-950/50 border border-teal-300 dark:border-teal-700 text-teal-800 dark:text-teal-300 text-xs font-semibold">
+                {resetBanner}
+              </div>
+            )}
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                Registered Clinician Email
+              </label>
+              <div className="relative">
+                <Mail className="w-4 h-4 text-slate-400 dark:text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="email"
+                  required
+                  value={resetEmail}
+                  onChange={(e) => setResetEmail(e.target.value)}
+                  disabled={resetStep === 'confirm'}
+                  placeholder="clinician@hospital.org"
+                  className={inputClass}
+                />
+              </div>
+            </div>
+            {resetStep === 'confirm' && (
+              <>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                    6-Digit Verification Code
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={resetCode}
+                    onChange={(e) => setResetCode(e.target.value)}
+                    placeholder="Enter 6-digit code"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/90 dark:bg-slate-800 text-slate-900 dark:text-slate-100 text-xs font-mono font-bold tracking-widest"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                    New Password (Min. 8 characters)
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    value={resetNewPass}
+                    onChange={(e) => setResetNewPass(e.target.value)}
+                    placeholder="At least 8 characters"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/90 dark:bg-slate-800 text-slate-900 dark:text-slate-100 text-xs font-semibold"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                    Confirm New Password
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    value={resetConfirmPass}
+                    onChange={(e) => setResetConfirmPass(e.target.value)}
+                    placeholder="Re-enter new password"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/90 dark:bg-slate-800 text-slate-900 dark:text-slate-100 text-xs font-semibold"
+                  />
+                </div>
+              </>
+            )}
+            <button
+              type="submit"
+              disabled={resetLoading}
+              className="w-full py-3.5 px-6 rounded-2xl bg-gradient-to-r from-[#0d9488] via-[#0f766e] to-[#0284c7] text-white font-bold text-xs shadow-lg flex items-center justify-center gap-2 disabled:opacity-75 cursor-pointer"
+            >
+              {resetLoading ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>{resetStep === 'request' ? 'Sending Code...' : 'Updating Password...'}</span>
+                </>
+              ) : (
+                <span>{resetStep === 'request' ? 'Send Verification Code' : 'Confirm Password Reset'}</span>
+              )}
+            </button>
+            <div className="text-center">
+              <button
+                type="button"
+                onClick={() => switchMode('signin')}
+                className="text-xs font-bold text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 cursor-pointer"
+              >
+                ← Back to Sign In
+              </button>
+            </div>
           </form>
         )}
 

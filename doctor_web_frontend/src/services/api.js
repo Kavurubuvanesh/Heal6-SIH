@@ -300,6 +300,50 @@ export async function fetchDoctorProfile() {
   }
 }
 
+export async function requestDoctorPasswordReset(email) {
+  const response = await fetch(`${API_BASE_URL}/api/v1/auth/password-reset-request`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email })
+  })
+  if (!response.ok) {
+    const msg = await extractApiError(response, `HTTP ${response.status}`)
+    return { success: false, error: msg }
+  }
+  const data = await response.json()
+  return { success: true, data }
+}
+
+export async function confirmDoctorPasswordReset(email, code, newPassword) {
+  const response = await fetch(`${API_BASE_URL}/api/v1/auth/password-reset-confirm`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, code, new_password: newPassword })
+  })
+  if (!response.ok) {
+    const msg = await extractApiError(response, `HTTP ${response.status}`)
+    return { success: false, error: msg }
+  }
+  const data = await response.json()
+  return { success: true, data }
+}
+
+export async function fetchPatientById(patientId) {
+  try {
+    const response = await fetch(`${API_BASE_URL}/api/v1/patients/${encodeURIComponent(patientId)}`, {
+      headers: getAuthHeaders(),
+    })
+    if (!response.ok) {
+      const msg = await extractApiError(response, `HTTP ${response.status}`)
+      return { success: false, data: null, error: msg }
+    }
+    const data = await response.json()
+    return { success: true, data }
+  } catch (error) {
+    return { success: false, data: null, error: error?.message || 'Failed to load patient chart.' }
+  }
+}
+
 /**
  * Send wound photograph + physician clinical factors to FastAPI backend for
  * ConvNeXt infection detection, ArUco fiducial calibration, and U-Net wound boundary segmentation.
@@ -310,10 +354,11 @@ export async function analyzeWoundWithBackend({
   hasIschemia = false,
   hasNeuropathy = false,
   isDeep = false,
+  hasInfection = false,
   patientName = 'Walk-In Patient',
-  patientAge = '58',
+  patientAge = '',
   patientGender = 'Male',
-  diabetesType = 'Type 2 DM (14 yrs)',
+  diabetesType = 'Type 2 DM',
   hba1c = '',
   patientId = null,
   patientEmail = '',
@@ -335,8 +380,9 @@ export async function analyzeWoundWithBackend({
     formData.append('has_ischemia', String(hasIschemia))
     formData.append('has_neuropathy', String(hasNeuropathy))
     formData.append('is_deep', String(isDeep))
+    formData.append('has_infection', String(hasInfection))
     formData.append('patient_name', String(patientName))
-    formData.append('patient_age', String(patientAge))
+    formData.append('patient_age', String(patientAge ?? ''))
     formData.append('patient_gender', String(patientGender))
     formData.append('diabetes_type', String(diabetesType))
     if (hba1c) formData.append('hba1c', String(hba1c))
@@ -496,8 +542,8 @@ export async function generateClinicalScribeNote(patientData) {
     const payload = {
       patient_id: patientData.id || patientData.patient_id || 'PT-UNKNOWN',
       patient_name: patientData.name || 'Anonymous Patient',
-      age: Number(patientData.age) || 58,
-      gender: patientData.gender || 'Not specified',
+      age: patientData.age != null && Number(patientData.age) > 0 ? Number(patientData.age) : null,
+      gender: patientData.gender || 'Unknown',
       diabetes_type: patientData.diabetesType || patientData.diabetes_type || 'Type 2 DM',
       hba1c: patientData.hba1c || 'Not recorded',
       wound_location: patientData.locationLabel || patientData.wound_location || 'Plantar Foot',
@@ -728,8 +774,8 @@ export async function dispatchVascularReferral(patientId, payload) {
     }
   )
   if (!response.ok) {
-    const errText = await response.text().catch(() => '')
-    throw new Error(errText || `Referral dispatch failed (HTTP ${response.status})`)
+    const msg = await extractApiError(response, `Referral dispatch failed (HTTP ${response.status})`)
+    throw new Error(msg)
   }
   return await response.json()
 }

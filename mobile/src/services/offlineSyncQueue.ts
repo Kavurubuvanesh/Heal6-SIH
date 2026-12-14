@@ -6,6 +6,8 @@ import { ScreeningService } from '../api/screeningService';
 import { OfflineStorage } from './offlineStorage';
 import { AppStorage } from './appStorage';
 import { PatientRecord } from '../types/assessment.types';
+import { CropData } from '../types/sinbad.types';
+import { extractApiErrorMessage } from '../utils/errorFormat';
 
 type QueuedClinicalData = PatientRecord['clinicalData'];
 
@@ -21,6 +23,7 @@ export interface PendingScanItem {
   imageUri: string;
   fallbackBase64?: string;
   clinicalData: QueuedClinicalData;
+  cropData?: CropData;
   latitude?: number;
   longitude?: number;
   queuedAt: string;
@@ -100,6 +103,7 @@ export const OfflineSyncQueue = {
     patientIdentifier: string;
     imageUri: string;
     clinicalData: QueuedClinicalData;
+    cropData?: CropData;
     latitude?: number | null;
     longitude?: number | null;
   }): Promise<PendingScanItem> {
@@ -131,6 +135,7 @@ export const OfflineSyncQueue = {
       imageUri: input.imageUri,
       fallbackBase64,
       clinicalData: input.clinicalData,
+      cropData: input.cropData,
       latitude: typeof input.latitude === 'number' ? input.latitude : undefined,
       longitude: typeof input.longitude === 'number' ? input.longitude : undefined,
       queuedAt: new Date().toISOString(),
@@ -252,6 +257,7 @@ export const OfflineSyncQueue = {
               patientIdentifier: scan.patientIdentifier,
               image: { uri: scan.imageUri, type: 'image/jpeg', name: 'foot_scan.jpg' },
               clinicalData: scan.clinicalData,
+              cropData: scan.cropData,
               latitude: scan.latitude,
               longitude: scan.longitude,
             });
@@ -263,6 +269,7 @@ export const OfflineSyncQueue = {
                 patientIdentifier: scan.patientIdentifier,
                 image: { uri: scan.fallbackBase64, type: 'image/jpeg', name: 'foot_scan.jpg' },
                 clinicalData: scan.clinicalData,
+                cropData: scan.cropData,
                 latitude: scan.latitude,
                 longitude: scan.longitude,
               });
@@ -295,7 +302,7 @@ export const OfflineSyncQueue = {
           if (!status || status === 401 || status === 408 || status === 429 || status >= 500) {
             remainingScans.push({
               ...scan,
-              lastError: err?.response?.data?.detail || err?.message || 'Network unavailable',
+              lastError: extractApiErrorMessage(err, 'Network unavailable'),
             });
             continue;
           }
@@ -307,7 +314,7 @@ export const OfflineSyncQueue = {
           remainingScans.push({
             ...scan,
             attempts: nextAttempts,
-            lastError: err?.response?.data?.detail || err?.message || 'Sync error',
+            lastError: extractApiErrorMessage(err, 'Sync error'),
           });
         }
       }
@@ -333,7 +340,7 @@ export const OfflineSyncQueue = {
           if (!status || status === 401 || status === 408 || status === 429 || status >= 500) {
             remainingAppts.push({
               ...appt,
-              lastError: err?.response?.data?.detail || err?.message || 'Network unavailable',
+              lastError: extractApiErrorMessage(err, 'Network unavailable'),
             });
             continue;
           }
@@ -344,7 +351,7 @@ export const OfflineSyncQueue = {
           remainingAppts.push({
             ...appt,
             attempts: nextAttempts,
-            lastError: err?.response?.data?.detail || err?.message || 'Sync error',
+            lastError: extractApiErrorMessage(err, 'Sync error'),
           });
         }
       }

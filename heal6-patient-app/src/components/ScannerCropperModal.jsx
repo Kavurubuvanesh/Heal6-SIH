@@ -25,11 +25,13 @@ export default function ScannerCropperModal({
   const [isDragging, setIsDragging] = useState(false)
   const [dragStart, setDragStart] = useState({ x: 0, y: 0 })
   const [cameraError, setCameraError] = useState(null)
+  const [videoReady, setVideoReady] = useState(false)
   const [isAutoCentering, setIsAutoCentering] = useState(false)
 
   const videoRef = useRef(null)
   const containerRef = useRef(null)
   const fileInputRef = useRef(null)
+  const captureInputRef = useRef(null)
   const cameraStreamRef = useRef(null)
   const pinchStartRef = useRef(null)
 
@@ -44,6 +46,7 @@ export default function ScannerCropperModal({
   }, [isOpen, onClose])
 
   const stopCamera = useCallback(() => {
+    setVideoReady(false)
     if (cameraStreamRef.current) {
       cameraStreamRef.current.getTracks().forEach(track => track.stop())
       cameraStreamRef.current = null
@@ -60,8 +63,7 @@ export default function ScannerCropperModal({
     if (typeof navigator === 'undefined' || !navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
       Promise.resolve().then(() => {
         if (cancelled) return
-        setCameraError('Live camera requires HTTPS or a supported browser. Upload or take a photo using the button below.')
-        setMode('crop')
+        setCameraError('Live camera requires HTTPS or a supported browser. Use "Take Photo" or "Upload Photo" below.')
       })
       return () => {
         cancelled = true
@@ -87,13 +89,13 @@ export default function ScannerCropperModal({
         setCameraError(null)
         if (videoRef.current) {
           videoRef.current.srcObject = stream
+          videoRef.current.play?.().catch(() => {})
         }
       })
       .catch((err) => {
         if (cancelled) return
         console.warn('[Heal6 Scanner] Camera access note:', err)
-        setCameraError('Camera unavailable or permission denied. Please select or upload a photo below to frame it.')
-        setMode('crop')
+        setCameraError('Live camera unavailable or permission denied. Use "Take Photo" or "Select Photo File" below.')
       })
 
     return () => {
@@ -104,12 +106,13 @@ export default function ScannerCropperModal({
 
   if (!isOpen) return null
 
-  // Capture current video frame into cropper
-  const handleCaptureFromVideo = () => {
-    if (!videoRef.current) return
+  // Capture current video frame into cropper (await blob before switching modes to avoid file race)
+  const handleCaptureFromVideo = async () => {
+    if (!videoRef.current || !videoReady) return
     const video = videoRef.current
-    const w = video.videoWidth || 1280
-    const h = video.videoHeight || 720
+    const w = video.videoWidth || 0
+    const h = video.videoHeight || 0
+    if (w <= 0 || h <= 0) return
 
     const tempCanvas = document.createElement('canvas')
     tempCanvas.width = w
@@ -118,11 +121,10 @@ export default function ScannerCropperModal({
     ctx.drawImage(video, 0, 0, w, h)
 
     const capturedDataUrl = tempCanvas.toDataURL('image/jpeg', 0.94)
-    tempCanvas.toBlob((blob) => {
-      if (blob) {
-        setSourceFile(new File([blob], 'camera_foot_scan.jpg', { type: 'image/jpeg' }))
-      }
-    }, 'image/jpeg', 0.94)
+    const blob = await new Promise((resolve) => tempCanvas.toBlob(resolve, 'image/jpeg', 0.94))
+    if (blob) {
+      setSourceFile(new File([blob], 'camera_foot_scan.jpg', { type: 'image/jpeg' }))
+    }
     setImageSrc(capturedDataUrl)
     stopCamera()
     setMode('crop')
@@ -235,13 +237,16 @@ export default function ScannerCropperModal({
           const centroidNormX = (sumX / weightSum) / offCanvas.width - 0.5
           const centroidNormY = (sumY / weightSum) / offCanvas.height - 0.5
 
-          // Offset pan in opposite direction to center the wound
-          const containerSize = 320
+          // Offset pan using actual viewport width, rendered image height, and target zoom
+          const containerSize = containerRef.current?.clientWidth || 320
+          const targetZoom = 1.35
+          const renderedW = containerSize
+          const renderedH = containerSize * ((img.height || 1) / Math.max(1, img.width || 1))
           setPan({
-            x: Math.round(-centroidNormX * containerSize * zoom),
-            y: Math.round(-centroidNormY * containerSize * zoom)
+            x: Math.round(-centroidNormX * renderedW * targetZoom),
+            y: Math.round(-centroidNormY * renderedH * targetZoom)
           })
-          setZoom(1.35)
+          setZoom(targetZoom)
         } else {
           // Default center if no distinct ulcer centroid detected
           setPan({ x: 0, y: 0 })
@@ -317,6 +322,7 @@ export default function ScannerCropperModal({
       if (sourceFile instanceof Blob) {
         onConfirmCrop({
           file: sourceFile,
+          originalDataUrl: imageSrc,
           dataUrl: previewDataUrl,
           previewDataUrl,
           cropData,
@@ -336,6 +342,7 @@ export default function ScannerCropperModal({
         const fullFile = new File([blob], 'clinical_foot_scan.jpg', { type: 'image/jpeg' })
         onConfirmCrop({
           file: fullFile,
+          originalDataUrl: imageSrc,
           dataUrl: previewDataUrl,
           previewDataUrl,
           cropData,
@@ -446,15 +453,25 @@ export default function ScannerCropperModal({
             {/* Content: Mode Camera vs Crop */}
             {mode === 'camera' ? (
               cameraError ? (
-                <div className="p-6 text-center text-slate-400 text-xs">
-                  <WarningCircle weight="fill" className="text-3xl text-amber-400 mx-auto mb-2" />
+                <div className="p-6 text-center text-slate-300 text-xs space-y-2.5 z-30">
+                  <WarningCircle weight="fill" className="text-3xl text-amber-400 mx-auto" />
                   <p>{cameraError}</p>
-                  <button
-                    onClick={() => fileInputRef.current?.click()}
-                    className="mt-3 px-3 py-1.5 rounded-lg bg-teal-600 text-white font-bold text-xs"
-                  >
-                    Select Photo File
-                  </button>
+                  <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => captureInputRef.current?.click()}
+                      className="px-3 py-1.5 rounded-lg bg-teal-600 text-white font-bold text-xs cursor-pointer"
+                    >
+                      Take Photo
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="px-3 py-1.5 rounded-lg bg-slate-700 text-white font-bold text-xs cursor-pointer"
+                    >
+                      Select Photo File
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <video
@@ -462,6 +479,12 @@ export default function ScannerCropperModal({
                   autoPlay
                   playsInline
                   muted
+                  onLoadedMetadata={() => {
+                    if ((videoRef.current?.videoWidth || 0) > 0) setVideoReady(true)
+                  }}
+                  onCanPlay={() => {
+                    if ((videoRef.current?.videoWidth || 0) > 0) setVideoReady(true)
+                  }}
                   className="w-full h-full object-cover pointer-events-none"
                 />
               )
@@ -506,26 +529,42 @@ export default function ScannerCropperModal({
             onChange={handleFileUpload}
             className="hidden"
           />
+          <input
+            type="file"
+            ref={captureInputRef}
+            accept="image/*"
+            capture="environment"
+            onChange={handleFileUpload}
+            className="hidden"
+          />
         </div>
 
         {/* Controls Bar */}
         <div className="p-5 bg-slate-950 border-t border-slate-800 space-y-4">
           {mode === 'camera' ? (
-            <div className="flex gap-3">
+            <div className="flex gap-2.5">
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
                 className="flex-1 py-3 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs rounded-xl transition-colors cursor-pointer"
               >
-                Upload from Gallery
+                Upload Photo
+              </button>
+              <button
+                type="button"
+                onClick={() => captureInputRef.current?.click()}
+                className="flex-1 py-3 bg-slate-800 hover:bg-slate-700 text-teal-300 font-bold text-xs rounded-xl transition-colors cursor-pointer"
+              >
+                Device Camera
               </button>
               <button
                 type="button"
                 onClick={handleCaptureFromVideo}
-                className="flex-1 py-3 bg-teal-600 hover:bg-teal-500 text-white font-bold text-xs rounded-xl shadow-lg transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-95"
+                disabled={!videoReady || Boolean(cameraError)}
+                className="flex-1 py-3 bg-teal-600 hover:bg-teal-500 disabled:bg-slate-700 disabled:text-slate-400 disabled:cursor-not-allowed text-white font-bold text-xs rounded-xl shadow-lg transition-all flex items-center justify-center gap-1.5 cursor-pointer active:scale-95"
               >
                 <Camera weight="bold" className="text-base" />
-                <span>Capture Wound Part</span>
+                <span>{videoReady ? 'Capture' : 'Starting...'}</span>
               </button>
             </div>
           ) : (

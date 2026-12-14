@@ -20,7 +20,7 @@ import { Colors } from '../constants/colors';
 import { ArUcoGuideBox, ReticleLayout } from '../components/camera/ArUcoGuideBox';
 import { FlashControl } from '../components/camera/FlashControl';
 import { ScanStackParamList, ROUTES } from '../navigation/routes';
-import { cropPhotoToReticle, ScreenBox } from '../utils/imageHelpers';
+import { buildCropDataPayload, cropPhotoToReticle, ScreenBox } from '../utils/imageHelpers';
 import { useApp } from '../context/AppContext';
 import { getDictionary } from '../constants/i18n';
 
@@ -151,13 +151,15 @@ export const CameraScanScreen = ({ navigation }: Props) => {
       console.log('📸 [SCAN] Full frame:', nativeSize, '| Reticle:', reticleBox, '| Viewport:', viewport);
 
       const croppedUri = await cropPhotoToReticle(photo.uri, nativeSize, reticleBox, viewport);
-      console.log('✂️ [SCAN] Cropped ROI created:', croppedUri);
+      const cropData = buildCropDataPayload(reticleBox, viewport, nativeSize);
+      console.log('✂️ [SCAN] Cropped ROI created:', croppedUri, '| cropData:', cropData);
 
       try { await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success); } catch { }
 
       navigation.navigate(ROUTES.IMAGE_REVIEW, {
         imageUri: croppedUri,
         originalUri: photo.uri,
+        cropData,
       });
     } catch {
       Alert.alert('Capture Error', 'Failed to capture image. Please ensure the camera has a clear view and try again.');

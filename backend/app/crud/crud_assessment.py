@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from typing import List, Optional, Dict, Any
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, desc, func, update
@@ -252,7 +253,8 @@ async def verify_patient_assessment(
     verified_area: Optional[bool] = None,
     verified_depth: Optional[bool] = None,
     doctor_notes: Optional[str] = None,
-    physician_name: Optional[str] = "Dr. Sharma, MD",
+    physician_name: Optional[str] = "Attending Physician",
+    physician_id: Optional[str] = "ATTENDING",
     review_status: Optional[str] = "Reviewed & Prescribed",
     prescriptions: Optional[list] = None,
     precautions: Optional[list] = None,
@@ -324,7 +326,9 @@ async def verify_patient_assessment(
     validation = existing_res.scalar_one_or_none()
 
     if validation:
-        validation.physician_name = physician_name or "Dr. Sharma, MD"
+        validation.physician_id = physician_id or "ATTENDING"
+        validation.physician_name = physician_name or "Attending Physician"
+        validation.verified_at = datetime.now(timezone.utc)
         validation.verified_ischemia = resolved_ischemia
         validation.verified_depth = resolved_depth
         validation.final_verified_score = resolved_score
@@ -337,7 +341,9 @@ async def verify_patient_assessment(
     else:
         validation = PhysicianValidation(
             assessment=assessment,
-            physician_name=physician_name or "Dr. Sharma, MD",
+            physician_id=physician_id or "ATTENDING",
+            physician_name=physician_name or "Attending Physician",
+            verified_at=datetime.now(timezone.utc),
             verified_ischemia=resolved_ischemia,
             verified_depth=resolved_depth,
             final_verified_score=resolved_score,

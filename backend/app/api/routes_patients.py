@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import uuid
 from datetime import datetime, timezone
@@ -34,7 +35,7 @@ class VerificationPayload(BaseModel):
     verifiedBacterial: Optional[bool] = None
     verifiedArea: Optional[bool] = None
     verifiedDepth: Optional[bool] = None
-    physicianName: Optional[str] = "Dr. Sharma, MD"
+    physicianName: Optional[str] = "Attending Physician"
     doctorNotes: Optional[str] = None
     reviewStatus: Optional[str] = "Reviewed & Prescribed"
     prescriptions: Optional[List[str]] = None
@@ -50,23 +51,27 @@ class ReverifyPayload(BaseModel):
     assessmentId: Optional[str] = None
 
 
-def _parse_safe_age(raw_age, default: int = 58) -> int:
+def _parse_safe_age(raw_age, default: int = 0) -> int:
     if raw_age is None or raw_age == "":
         return default
     try:
-        return max(1, min(120, int(raw_age)))
+        v = int(raw_age)
+        return max(1, min(120, v)) if v > 0 else default
     except (ValueError, TypeError):
         m = re.search(r"\d+", str(raw_age))
-        return max(1, min(120, int(m.group(0)))) if m else default
+        if m:
+            v = int(m.group(0))
+            return max(1, min(120, v)) if v > 0 else default
+        return default
 
 
 async def add_or_update_patient_in_db(db: AsyncSession, patient_data: dict) -> dict:
     p_id = str(patient_data.get("id") or f"DFU-{uuid.uuid4().hex[:6].upper()}")[:32]
     name = patient_data.get("name", "New Patient")
-    age = _parse_safe_age(patient_data.get("age", 58))
-    gender = patient_data.get("gender", "Male")
-    diabetes_type = patient_data.get("diabetesType", "Type 2 DM")
-    hba1c = patient_data.get("hba1c", "8.5%")
+    age = _parse_safe_age(patient_data.get("age", 0), default=0)
+    gender = patient_data.get("gender", "Unknown")
+    diabetes_type = patient_data.get("diabetesType") or "Not recorded"
+    hba1c = patient_data.get("hba1c") or "Not recorded"
 
     existing_patient = await fetch_patient_record(db, p_id)
     is_new_patient = existing_patient is None
@@ -360,11 +365,18 @@ async def request_patient_reverify(
 
     if rep_row:
         rep_num = rep_row["report_number"]
-        await run_in_threadpool(
-            execute,
-            "UPDATE doctor_reviews SET review_status = 'SUPERSEDED' WHERE (report_number = ? OR LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?))) AND review_status != 'SUPERSEDED'",
-            (rep_num, patient_id)
-        )
+        if rep_num:
+            await run_in_threadpool(
+                execute,
+                "UPDATE doctor_reviews SET review_status = 'SUPERSEDED' WHERE report_number = ? AND review_status != 'SUPERSEDED'",
+                (rep_num,)
+            )
+        else:
+            await run_in_threadpool(
+                execute,
+                "UPDATE doctor_reviews SET review_status = 'SUPERSEDED' WHERE LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?)) AND (report_number IS NULL OR report_number = '') AND review_status != 'SUPERSEDED'",
+                (patient_id,)
+            )
         try:
             rep_payload = json.loads(rep_row["payload_json"] or "{}")
             rep_payload["verifiedByDoctor"] = False
@@ -379,31 +391,37 @@ async def request_patient_reverify(
                 (json.dumps(rep_payload), rep_num)
             )
 
-            # Rebuild PDF on disk & object storage so downloading PDF never shows a stale "Physician Verified" badge
+            # Rebuild PDF atomically on disk & object storage so downloading PDF never shows a stale "Physician Verified" badge
             base_dir = Path(__file__).resolve().parents[2]
             pdf_path = base_dir / "storage" / "reports" / f"{rep_num}.pdf"
+            tmp_pdf_path = base_dir / "storage" / "reports" / f"_tmp_{uuid.uuid4().hex[:8]}_{rep_num}.pdf"
+            tmp_pdf_path.parent.mkdir(parents=True, exist_ok=True)
             local_img_path = rep_row["image_path"]
             temp_img_path = None
-            if local_img_path and not Path(local_img_path).exists():
-                raw_img = await run_in_threadpool(object_storage.get_bytes, local_img_path)
-                if raw_img:
-                    temp_img_path = base_dir / "storage" / "uploads" / f"_tmp_rev_{rep_num}.jpg"
-                    temp_img_path.parent.mkdir(parents=True, exist_ok=True)
-                    await run_in_threadpool(temp_img_path.write_bytes, raw_img)
-                    local_img_path = str(temp_img_path)
-            await run_in_threadpool(build_pdf, str(pdf_path), rep_payload, local_img_path)
-            if pdf_path.exists():
-                pdf_bytes = await run_in_threadpool(pdf_path.read_bytes)
-                await run_in_threadpool(
-                    object_storage.put_bytes,
-                    f"reports/{rep_num}.pdf",
-                    pdf_bytes,
-                    "application/pdf",
-                )
-                if object_storage.backend != "local":
-                    pdf_path.unlink(missing_ok=True)
-            if temp_img_path and temp_img_path.exists():
-                temp_img_path.unlink(missing_ok=True)
+            try:
+                if local_img_path and not Path(local_img_path).exists():
+                    raw_img = await run_in_threadpool(object_storage.get_bytes, local_img_path)
+                    if raw_img:
+                        temp_img_path = base_dir / "storage" / "uploads" / f"_tmp_{uuid.uuid4().hex[:8]}_{rep_num}.jpg"
+                        temp_img_path.parent.mkdir(parents=True, exist_ok=True)
+                        await run_in_threadpool(temp_img_path.write_bytes, raw_img)
+                        local_img_path = str(temp_img_path)
+                await run_in_threadpool(build_pdf, str(tmp_pdf_path), rep_payload, local_img_path)
+                if tmp_pdf_path.exists():
+                    pdf_bytes = await run_in_threadpool(tmp_pdf_path.read_bytes)
+                    os.replace(str(tmp_pdf_path), str(pdf_path))
+                    await run_in_threadpool(
+                        object_storage.put_bytes,
+                        f"reports/{rep_num}.pdf",
+                        pdf_bytes,
+                        "application/pdf",
+                    )
+                    if object_storage.backend != "local":
+                        pdf_path.unlink(missing_ok=True)
+            finally:
+                tmp_pdf_path.unlink(missing_ok=True)
+                if temp_img_path and temp_img_path.exists():
+                    temp_img_path.unlink(missing_ok=True)
         except Exception as rev_pdf_err:
             print(f"⚠️ [REVERIFY PDF WARNING] Could not rebuild PDF: {rev_pdf_err}")
 
@@ -449,6 +467,7 @@ async def verify_patient_report(
     from pathlib import Path
 
     signing_physician = doctor.get("name") or payload.physicianName or "Attending Physician"
+    signing_physician_id = str(doctor.get("email") or doctor.get("id") or "ATTENDING")
     assessment = await verify_patient_assessment(
         db=db,
         patient_id=patient_id,
@@ -462,6 +481,7 @@ async def verify_patient_report(
         verified_depth=payload.verifiedDepth,
         doctor_notes=payload.doctorNotes,
         physician_name=signing_physician,
+        physician_id=signing_physician_id,
         review_status=payload.reviewStatus,
         prescriptions=payload.prescriptions,
         precautions=payload.precautions,
@@ -483,15 +503,29 @@ async def verify_patient_report(
     verified_triage_color = assessment.triage_color
     verified_healing_weeks = assessment.healing_estimate_weeks
 
-    # Lookup latest mobile report_number for this patient_id if one exists
-    rep_row = await run_in_threadpool(
-        fetchone,
-        "SELECT report_number, image_path, payload_json FROM mobile_reports WHERE patient_identifier = ? ORDER BY id DESC LIMIT 1",
-        (patient_id,)
-    )
-    linked_report_num = rep_row["report_number"] if rep_row else (
-        assessment.action_plan.get("reportNumber") if isinstance(assessment.action_plan, dict) else None
-    )
+    # Honor exact assessmentId / reportNumber before falling back to latest mobile report
+    target_asmt_id = payload.assessmentId or assessment.id
+    target_rep_hint = assessment.action_plan.get("reportNumber") if isinstance(assessment.action_plan, dict) else None
+    rep_row = None
+    if target_asmt_id:
+        rep_row = await run_in_threadpool(
+            fetchone,
+            "SELECT report_number, image_path, payload_json FROM mobile_reports WHERE assessment_id = ? AND LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?)) LIMIT 1",
+            (target_asmt_id, patient_id)
+        )
+    if not rep_row and target_rep_hint:
+        rep_row = await run_in_threadpool(
+            fetchone,
+            "SELECT report_number, image_path, payload_json FROM mobile_reports WHERE report_number = ? AND LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?)) LIMIT 1",
+            (target_rep_hint, patient_id)
+        )
+    if not rep_row:
+        rep_row = await run_in_threadpool(
+            fetchone,
+            "SELECT report_number, image_path, payload_json FROM mobile_reports WHERE LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?)) ORDER BY id DESC LIMIT 1",
+            (patient_id,)
+        )
+    linked_report_num = rep_row["report_number"] if rep_row else target_rep_hint
 
     now_iso = datetime.now(timezone.utc).isoformat()
     try:
@@ -520,7 +554,7 @@ async def verify_patient_report(
             detail="Failed to persist physician review record."
         )
 
-    # Propagate doctor's verified score, triage level, and prescriptions into mobile_reports & rebuilt PDF
+    # Propagate doctor's verified score, triage level, findings, protocol, and prescriptions into mobile_reports & rebuilt PDF
     if rep_row and linked_report_num:
         try:
             rep_payload = json.loads(rep_row["payload_json"] or "{}")
@@ -543,6 +577,37 @@ async def verify_patient_report(
                 rep_payload["sinbadBreakdown"]["infectionScore"] = int(assessment.bacterial_score or 0)
                 rep_payload["sinbadBreakdown"]["areaScore"] = int(assessment.area_score or 0)
                 rep_payload["sinbadBreakdown"]["depthScore"] = int(assessment.depth_score or 0)
+            # Synchronize Clinical Findings & Clinical Protocol with physician overrides so PDF never contradicts itself
+            existing_findings = [
+                f for f in (rep_payload.get("findings") or [])
+                if not str(f).startswith(("SINBAD Score:", "Physician Verified", "No active ulcerative skin breach"))
+            ]
+            rep_payload["findings"] = [
+                f"Physician Verified Summary: SINBAD {effective_score}/6 ({verified_triage_level}) — Reviewed by {signing_physician}",
+                *existing_findings,
+            ]
+            verified_rec = (
+                "Urgent physician-verified diabetic foot escalation. Arrange immediate specialist / vascular evaluation per clinical directives."
+                if effective_score >= 4
+                else (
+                    "Physician-verified moderate foot risk. Follow prescribed dressings, pressure offloading, and scheduled podiatry review."
+                    if effective_score >= 2
+                    else "Physician-verified low current foot risk. Continue preventive foot hygiene and routine surveillance."
+                )
+            )
+            verified_deadline = (
+                f"Scheduled follow-up: {payload.followUpDate}"
+                if payload.followUpDate
+                else ("Within 24-48 hours" if effective_score >= 4 else ("Within 7 days" if effective_score >= 2 else "Routine 30-day review"))
+            )
+            rep_payload["clinicalProtocol"] = {
+                **(rep_payload.get("clinicalProtocol") or {}),
+                "recommendation": verified_rec,
+                "actionDeadline": verified_deadline,
+                "doctorFeedback": payload.doctorNotes or "",
+                "medications": payload.prescriptions or [],
+            }
+            rep_payload["recommendedActions"] = [verified_rec]
             rep_payload["doctorReview"] = {
                 "physicianName": signing_physician,
                 "doctorNotes": payload.doctorNotes or "",
@@ -562,29 +627,35 @@ async def verify_patient_report(
 
             base_dir = Path(__file__).resolve().parents[2]
             pdf_path = base_dir / "storage" / "reports" / f"{linked_report_num}.pdf"
+            tmp_pdf_path = base_dir / "storage" / "reports" / f"_tmp_{uuid.uuid4().hex[:8]}_{linked_report_num}.pdf"
+            tmp_pdf_path.parent.mkdir(parents=True, exist_ok=True)
             from app.services.object_storage import object_storage
             local_img_path = rep_row["image_path"]
             temp_img_path = None
-            if local_img_path and not Path(local_img_path).exists():
-                raw_img = await run_in_threadpool(object_storage.get_bytes, local_img_path)
-                if raw_img:
-                    temp_img_path = base_dir / "storage" / "uploads" / f"_tmp_{linked_report_num}.jpg"
-                    temp_img_path.parent.mkdir(parents=True, exist_ok=True)
-                    await run_in_threadpool(temp_img_path.write_bytes, raw_img)
-                    local_img_path = str(temp_img_path)
-            await run_in_threadpool(build_pdf, str(pdf_path), rep_payload, local_img_path)
-            if pdf_path.exists():
-                pdf_bytes = await run_in_threadpool(pdf_path.read_bytes)
-                await run_in_threadpool(
-                    object_storage.put_bytes,
-                    f"reports/{linked_report_num}.pdf",
-                    pdf_bytes,
-                    "application/pdf",
-                )
-                if object_storage.backend != "local":
-                    pdf_path.unlink(missing_ok=True)
-            if temp_img_path and temp_img_path.exists():
-                temp_img_path.unlink(missing_ok=True)
+            try:
+                if local_img_path and not Path(local_img_path).exists():
+                    raw_img = await run_in_threadpool(object_storage.get_bytes, local_img_path)
+                    if raw_img:
+                        temp_img_path = base_dir / "storage" / "uploads" / f"_tmp_{uuid.uuid4().hex[:8]}_{linked_report_num}.jpg"
+                        temp_img_path.parent.mkdir(parents=True, exist_ok=True)
+                        await run_in_threadpool(temp_img_path.write_bytes, raw_img)
+                        local_img_path = str(temp_img_path)
+                await run_in_threadpool(build_pdf, str(tmp_pdf_path), rep_payload, local_img_path)
+                if tmp_pdf_path.exists():
+                    pdf_bytes = await run_in_threadpool(tmp_pdf_path.read_bytes)
+                    os.replace(str(tmp_pdf_path), str(pdf_path))
+                    await run_in_threadpool(
+                        object_storage.put_bytes,
+                        f"reports/{linked_report_num}.pdf",
+                        pdf_bytes,
+                        "application/pdf",
+                    )
+                    if object_storage.backend != "local":
+                        pdf_path.unlink(missing_ok=True)
+            finally:
+                tmp_pdf_path.unlink(missing_ok=True)
+                if temp_img_path and temp_img_path.exists():
+                    temp_img_path.unlink(missing_ok=True)
         except Exception as pdf_err:
             print(f"⚠️ [PDF UPDATE WARNING] Could not rebuild verified PDF: {pdf_err}")
 
@@ -632,13 +703,84 @@ async def verify_patient_report(
     }
 
 
-@router.get("/{patient_id}/doctor-review", summary="Fetch Latest Doctor Review & Prescriptions for Patient")
+@router.get("/{patient_id}/doctor-review", summary="Fetch Latest or Report-Scoped Doctor Review & Prescriptions for Patient")
 async def get_patient_doctor_review(
     patient_id: str,
+    report_number: Optional[str] = None,
     db: AsyncSession = Depends(get_db),
     actor: Dict[str, Any] = Depends(authorize_doctor_or_patient_access),
 ):
     from app.db.patient_db import fetchone
+
+    if report_number:
+        rep_row = await run_in_threadpool(
+            fetchone,
+            "SELECT report_number, payload_json FROM mobile_reports WHERE UPPER(report_number) = UPPER(?) AND LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?)) LIMIT 1",
+            (report_number.strip(), patient_id),
+        )
+        rep_num = rep_row["report_number"] if rep_row else report_number.strip()
+        rep_payload = {}
+        if rep_row:
+            try:
+                rep_payload = json.loads(rep_row["payload_json"] or "{}")
+            except Exception:
+                rep_payload = {}
+
+        if rep_payload.get("reverificationRequested") and not rep_payload.get("verifiedByDoctor"):
+            return {
+                "patientId": patient_id,
+                "reportNumber": rep_num,
+                "hasReview": False,
+                "verifiedByDoctor": False,
+                "reverificationRequested": True,
+                "reviewStatus": "Re-Verification Requested",
+                "prescriptions": [],
+                "precautions": [],
+            }
+
+        row = await run_in_threadpool(
+            fetchone,
+            "SELECT * FROM doctor_reviews WHERE UPPER(report_number) = UPPER(?) AND LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?)) AND review_status != 'SUPERSEDED' ORDER BY id DESC LIMIT 1",
+            (rep_num, patient_id),
+        )
+        if row:
+            sinbad_bd = rep_payload.get("sinbadBreakdown") or {}
+            doc_rev = rep_payload.get("doctorReview") or {}
+            return {
+                "patientId": patient_id,
+                "reportNumber": rep_num,
+                "hasReview": True,
+                "verifiedByDoctor": True,
+                "finalScore": doc_rev.get("finalScore", sinbad_bd.get("totalScore")),
+                "triageLevel": rep_payload.get("riskLevel") or rep_payload.get("severityTier"),
+                "triageColor": rep_payload.get("triageColor"),
+                "healingEstimateWeeks": rep_payload.get("healingEstimateWeeks"),
+                "verifiedSite": bool(sinbad_bd.get("siteScore") == 1) if "siteScore" in sinbad_bd else None,
+                "verifiedIschemia": bool(sinbad_bd.get("ischemiaScore") == 1) if "ischemiaScore" in sinbad_bd else None,
+                "verifiedNeuropathy": bool(sinbad_bd.get("neuropathyScore") == 1) if "neuropathyScore" in sinbad_bd else None,
+                "verifiedBacterial": bool(sinbad_bd.get("infectionScore") == 1) if "infectionScore" in sinbad_bd else None,
+                "verifiedArea": bool(sinbad_bd.get("areaScore") == 1) if "areaScore" in sinbad_bd else None,
+                "verifiedDepth": bool(sinbad_bd.get("depthScore") == 1) if "depthScore" in sinbad_bd else None,
+                "sinbadBreakdown": sinbad_bd,
+                "physicianName": row["physician_name"] or "Attending Physician",
+                "doctorNotes": row["doctor_notes"],
+                "reviewStatus": row["review_status"],
+                "prescriptions": json.loads(row["prescriptions_json"] or "[]"),
+                "precautions": json.loads(row["precautions_json"] or "[]"),
+                "followUpDate": row["follow_up_date"],
+                "callBackDays": row["call_back_days"],
+                "verifiedAt": row["created_at"],
+            }
+        return {
+            "patientId": patient_id,
+            "reportNumber": rep_num,
+            "hasReview": False,
+            "verifiedByDoctor": False,
+            "reverificationRequested": False,
+            "reviewStatus": "Awaiting Doctor Review",
+            "prescriptions": [],
+            "precautions": [],
+        }
 
     assessment = await get_patient_latest_assessment(db, patient_id)
     if assessment:
@@ -662,7 +804,7 @@ async def get_patient_doctor_review(
                 "verifiedBacterial": bool(assessment.bacterial_score == 1),
                 "verifiedArea": bool(assessment.area_score == 1),
                 "verifiedDepth": bool(assessment.depth_score == 1),
-                "physicianName": assessment.validation.physician_name if assessment.validation else "Dr. Sharma, MD",
+                "physicianName": assessment.validation.physician_name if assessment.validation else "Attending Physician",
                 "doctorNotes": assessment.doctor_verification_notes or (assessment.validation.doctor_notes if assessment.validation else ""),
                 "reviewStatus": assessment.validation.review_status if assessment.validation else "Reviewed & Prescribed",
                 "prescriptions": assessment.validation.prescriptions if (assessment.validation and assessment.validation.prescriptions) else [],
@@ -717,7 +859,7 @@ class ReferralPayload(BaseModel):
     departmentLabel: Optional[str] = None
     priority: str = "expedited"  # stat | expedited | routine
     clinicalNotes: str
-    physicianName: Optional[str] = "Dr. Sharma, MD, FRCP"
+    physicianName: Optional[str] = "Attending Physician"
     patientName: Optional[str] = None
     sinbadScore: Optional[int] = 0
     woundAreaCm2: Optional[float] = 0.0

@@ -13,16 +13,15 @@ type Props = NativeStackScreenProps<ScanStackParamList, 'ImageReview'>;
 
 export const ImageReviewScreen = ({ route, navigation }: Props) => {
   const insets = useSafeAreaInsets();
-  const { imageUri, originalUri } = route.params;
+  const { imageUri, originalUri, cropData } = route.params;
   const { language } = useApp();
   const t = getDictionary(language);
 
   const [activeMode, setActiveMode] = useState<'proper' | 'full'>('proper');
   const activeUri = activeMode === 'proper' ? imageUri : (originalUri || imageUri);
 
-  // Blur check required; ArUco marker is optional so home patients without a printed marker are never blocked
-  const [blurConfirmed, setBlurConfirmed] = useState(true);
-  const [markerConfirmed, setMarkerConfirmed] = useState(false);
+  // Explicit blur check required before proceeding; ArUco marker is optional and detected on the full frame
+  const [blurConfirmed, setBlurConfirmed] = useState(false);
 
   const canProceed = blurConfirmed;
 
@@ -118,20 +117,16 @@ export const ImageReviewScreen = ({ route, navigation }: Props) => {
             </Text>
           </TouchableOpacity>
 
-          <TouchableOpacity
-            style={styles.checkRow}
-            onPress={() => setMarkerConfirmed((v: boolean) => !v)}
-            activeOpacity={0.75}
-          >
+          <View style={styles.infoNoteRow}>
             <Ionicons
-              name={markerConfirmed ? 'checkmark-circle' : 'ellipse-outline'}
-              size={22}
-              color={markerConfirmed ? Colors.primaryTeal : Colors.textMuted}
+              name="qr-code-outline"
+              size={20}
+              color={Colors.primaryTeal}
             />
-            <Text style={[styles.checkLabel, markerConfirmed && styles.checkLabelActive]}>
-              {t.checkMarkerVisible || 'ArUco calibration marker is visible'}
+            <Text style={styles.infoNoteText}>
+              25mm ArUco marker (optional) — automatically detected by the server on the full frame if included.
             </Text>
-          </TouchableOpacity>
+          </View>
         </View>
 
         {/* Buttons */}
@@ -146,7 +141,13 @@ export const ImageReviewScreen = ({ route, navigation }: Props) => {
             title={t.usePhoto || 'Use Photo'}
             variant="primary"
             disabled={!canProceed}
-            onPress={() => navigation.navigate(ROUTES.CLINICAL_INTAKE, { imageUri: activeUri, originalUri })}
+            onPress={() =>
+              navigation.navigate(ROUTES.CLINICAL_INTAKE, {
+                imageUri: originalUri || imageUri,
+                originalUri,
+                cropData: activeMode === 'proper' ? cropData : undefined,
+              })
+            }
             style={{ flex: 1, marginLeft: 8 }}
           />
         </View>
@@ -242,6 +243,16 @@ const styles = StyleSheet.create({
   checkRow: { flexDirection: 'row', alignItems: 'center', marginVertical: 6 },
   checkLabel: { fontSize: 13, color: Colors.textSecondary, marginLeft: 10 },
   checkLabelActive: { color: Colors.textPrimary, fontWeight: '600' },
+  infoNoteRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: 8,
+    paddingTop: 8,
+    borderTopWidth: 1,
+    borderTopColor: '#F1F5F9',
+    gap: 10,
+  },
+  infoNoteText: { flex: 1, fontSize: 12, color: Colors.textSecondary, lineHeight: 17 },
   buttonRow: { flexDirection: 'row', marginTop: 4 },
 });
 

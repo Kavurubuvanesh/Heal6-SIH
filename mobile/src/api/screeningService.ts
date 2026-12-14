@@ -112,6 +112,7 @@ export const ScreeningService = {
 
     formData.append('patient_identifier', request.patientIdentifier);
     formData.append('clinical_data', JSON.stringify(request.clinicalData));
+    if (request.cropData) formData.append('crop_data', JSON.stringify(request.cropData));
     if (request.latitude !== undefined) formData.append('latitude', String(request.latitude));
     if (request.longitude !== undefined) formData.append('longitude', String(request.longitude));
 

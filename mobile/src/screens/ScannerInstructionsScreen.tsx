@@ -61,7 +61,8 @@ export const ScannerInstructionsScreen = ({ navigation }: Props) => {
     }
   };
 
-  const allChecked = Object.values(checklist).every(Boolean);
+  const requiredCheckedCount = [checklist.distance, checklist.lighting, checklist.focus].filter(Boolean).length;
+  const allRequiredChecked = requiredCheckedCount === 3;
 
   return (
     <View style={styles.container}>
@@ -193,7 +194,7 @@ export const ScannerInstructionsScreen = ({ navigation }: Props) => {
             color={checklist.marker ? Colors.primaryTeal : Colors.textMuted}
           />
           <Text style={[styles.checkText, checklist.marker && styles.checkTextActive]}>
-            {t.checkMarker || 'ArUco calibration marker in position'}
+            {t.checkMarker || 'ArUco calibration marker in position'} (Optional)
           </Text>
         </TouchableOpacity>
 
@@ -210,23 +211,23 @@ export const ScannerInstructionsScreen = ({ navigation }: Props) => {
 
         {/* Guarded Clinical Action Button */}
         <TouchableOpacity
-          disabled={!allChecked}
+          disabled={!allRequiredChecked}
           onPress={() => navigation.navigate(ROUTES.CAMERA_SCAN)}
           style={[
             styles.continueBtn,
-            !allChecked && styles.continueBtnDisabled,
+            !allRequiredChecked && styles.continueBtnDisabled,
           ]}
           activeOpacity={0.85}
         >
           <Ionicons
-            name={allChecked ? 'camera' : 'lock-closed'}
+            name={allRequiredChecked ? 'camera' : 'lock-closed'}
             size={19}
             color={Colors.white}
           />
           <Text style={styles.continueBtnText}>
-            {allChecked
+            {allRequiredChecked
               ? (t.continueToCamera || 'Continue to Camera')
-              : `Verify All 4 Checklist Items (${Object.values(checklist).filter(Boolean).length}/4)`}
+              : `Verify 3 Required Items (${requiredCheckedCount}/3)`}
           </Text>
         </TouchableOpacity>
       </ScrollView>

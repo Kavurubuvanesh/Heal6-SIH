@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { Alert, KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { ActivityIndicator, Alert, KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
+import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Colors } from '../constants/colors';
 import { Heal6Logo } from '../components/common/Heal6Logo';
@@ -11,6 +12,7 @@ import { RootStackParamList, ROUTES } from '../navigation/routes';
 import { useApp } from '../context/AppContext';
 import { getDictionary } from '../constants/i18n';
 import { IsoDatePickerField } from '../components/common/IsoDatePickerField';
+import { extractApiErrorMessage } from '../utils/errorFormat';
 
 const BLOOD_GROUPS = ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'];
 
@@ -47,8 +49,9 @@ type Props = NativeStackScreenProps<RootStackParamList, 'ProfileSetup'>;
 
 export const ProfileSetupScreen = ({ navigation }: Props) => {
   const insets = useSafeAreaInsets();
-  const { language, profile: ctxProfile, setProfile: setCtxProfile } = useApp();
+  const { language, profile: ctxProfile, setProfile: setCtxProfile, signOut } = useApp();
   const t = getDictionary(language);
+  const [saving, setSaving] = useState(false);
   const [profile, setProfile] = useState<UserProfile>(() => ({
     ...blank,
     ...(ctxProfile || {}),
@@ -85,6 +88,7 @@ export const ProfileSetupScreen = ({ navigation }: Props) => {
     setProfile((p) => ({ ...p, [key]: value }));
 
   const save = async () => {
+    if (saving) return;
     if (!profile.name.trim() || !profile.age.trim()) {
       return Alert.alert('Missing details', 'Please enter your full name and age to personalize your screening reports.');
     }
@@ -116,14 +120,28 @@ export const ProfileSetupScreen = ({ navigation }: Props) => {
         return Alert.alert('Invalid Phone', 'Please enter a valid phone number (7–15 digits).');
       }
     }
+    setSaving(true);
     try {
       const saved = await AuthService.saveProfile(profile);
       await AppStorage.setProfile(saved);
       setCtxProfile(saved);
       navigation.replace(ROUTES.MAIN_APP);
     } catch (error: any) {
-      Alert.alert('Save failed', error?.response?.data?.detail || 'Could not save your profile.');
+      Alert.alert('Save failed', extractApiErrorMessage(error, 'Could not save your profile.'));
+    } finally {
+      setSaving(false);
     }
+  };
+
+  const handleSwitchAccount = async () => {
+    if (saving) return;
+    try {
+      await AuthService.logout();
+    } catch {
+      // ignore logout network error
+    }
+    await signOut();
+    navigation.replace(ROUTES.AUTH);
   };
 
   return (
@@ -139,7 +157,13 @@ export const ProfileSetupScreen = ({ navigation }: Props) => {
       ]}
       keyboardShouldPersistTaps="handled"
     >
-      <Heal6Logo />
+      <View style={styles.topHeaderRow}>
+        <Heal6Logo />
+        <TouchableOpacity style={styles.switchAcctBtn} onPress={handleSwitchAccount} disabled={saving} activeOpacity={0.8}>
+          <Ionicons name="log-out-outline" size={16} color={Colors.primaryDark} />
+          <Text style={styles.switchAcctText}>Sign Out</Text>
+        </TouchableOpacity>
+      </View>
       <Text style={styles.title}>{t.setupProfileTitle || 'Set up your details'}</Text>
       <Text style={styles.subtitle}>
         {t.setupProfileSubtitle || 'These details are attached to future screening reports and can be modified later in Settings.'}
@@ -277,8 +301,17 @@ export const ProfileSetupScreen = ({ navigation }: Props) => {
         onChange={(v: string) => update('emergencyContact', v)}
       />
 
-      <TouchableOpacity style={styles.save} onPress={save} activeOpacity={0.85}>
-        <Text style={styles.saveText}>{t.continue || 'Save Profile & Continue'}</Text>
+      <TouchableOpacity
+        style={[styles.save, saving && { opacity: 0.7 }]}
+        onPress={save}
+        disabled={saving}
+        activeOpacity={0.85}
+      >
+        {saving ? (
+          <ActivityIndicator color={Colors.white} />
+        ) : (
+          <Text style={styles.saveText}>{t.continue || 'Save Profile & Continue'}</Text>
+        )}
       </TouchableOpacity>
     </ScrollView>
     </KeyboardAvoidingView>
@@ -304,6 +337,19 @@ const Field = ({ label, value, onChange, placeholder, keyboardType, multiline, s
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: Colors.background },
   content: { padding: 22, paddingBottom: 40 },
+  topHeaderRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  switchAcctBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    borderRadius: 10,
+    backgroundColor: Colors.white,
+    borderWidth: 1,
+    borderColor: Colors.border,
+  },
+  switchAcctText: { fontSize: 12, fontWeight: '700', color: Colors.primaryDark },
   title: { color: Colors.textPrimary, fontSize: 26, fontWeight: '800', marginTop: 22 },
   subtitle: { color: Colors.textSecondary, lineHeight: 20, fontSize: 13, marginBottom: 18 },
   label: { fontSize: 12, fontWeight: '800', color: Colors.textSecondary, marginBottom: 6, marginTop: 12 },

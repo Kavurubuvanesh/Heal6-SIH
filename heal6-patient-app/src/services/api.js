@@ -216,16 +216,17 @@ export const submitPatientDiagnostic = async (imageFileOrPayload, clinicalDataAr
     site: clinicalData.isHindfoot ? 'hindfoot' : 'forefoot',
     ischemia: clinicalData.hasIschemia ? 'reduced_or_absent' : 'intact',
     neuropathy: clinicalData.hasNeuropathy ? 'loss_of_sensation' : 'intact',
+    bacterialInfection: clinicalData.hasInfection ? 'present' : 'none',
     depth: clinicalData.isDeep ? 'deep_ulcer_or_bone' : 'superficial',
-    has_infection: false,
+    has_infection: Boolean(clinicalData.hasInfection),
     has_neuropathy: clinicalData.hasNeuropathy ?? false,
     consentAccepted: Boolean(clinicalData.consentAccepted ?? true),
     consentVersion: clinicalData.consentVersion || '2026-12-v1',
     area: 'unknown',
     symptomFlags: {
-      swelling: false,
+      swelling: Boolean(clinicalData.hasInfection),
       warmth: false,
-      redness: false,
+      redness: Boolean(clinicalData.hasInfection),
       numbness: clinicalData.hasNeuropathy ?? false,
       tingling: false,
       ulcer: false,
@@ -290,14 +291,20 @@ export const submitPatientDiagnostic = async (imageFileOrPayload, clinicalDataAr
   }
 };
 
-export const fetchPatientDoctorReview = async (patientId) => {
+export const fetchPatientDoctorReview = async (patientId, reportNumber = null) => {
   const token = getPatientSessionToken();
   const headers = {};
   if (token) headers['Authorization'] = `Bearer ${token}`;
 
-  const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/patients/${encodeURIComponent(patientId)}/doctor-review`, {
+  const qs = reportNumber ? `?report_number=${encodeURIComponent(reportNumber)}` : '';
+  const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/patients/${encodeURIComponent(patientId)}/doctor-review${qs}`, {
     headers,
   }, 15000);
+  if (response.status === 401 || response.status === 403) {
+    const err = new Error('Your session has expired. Please sign in or re-enter your Report Number and Access Code.');
+    err.status = response.status;
+    throw err;
+  }
   if (!response.ok) return null;
   return await response.json();
 };
@@ -405,12 +412,70 @@ export const loginPatientAccount = async (email, password) => {
   return data;
 };
 
+export const registerPatientAccount = async ({ name, email, password, consentAccepted = true }) => {
+  const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      name: String(name || '').trim(),
+      email: String(email || '').trim().toLowerCase(),
+      password: String(password || ''),
+      consent_accepted: Boolean(consentAccepted),
+      consent_version: '2026-12-v1',
+    }),
+  }, 20000);
+  if (!response.ok) {
+    throw new Error(await extractJsonError(response, 'Account registration failed.'));
+  }
+  const data = await response.json();
+  if (data?.accessToken) {
+    setPatientSessionToken(data.accessToken);
+  }
+  if (data?.user) {
+    setSavedWebPatientUser(data.user);
+  }
+  return data;
+};
+
+export const requestPatientPasswordReset = async (email) => {
+  const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/auth/password-reset-request`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: String(email || '').trim().toLowerCase() }),
+  }, 20000);
+  if (!response.ok) {
+    throw new Error(await extractJsonError(response, 'Could not request password reset code.'));
+  }
+  return await response.json();
+};
+
+export const confirmPatientPasswordReset = async (email, code, newPassword) => {
+  const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/auth/password-reset-confirm`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      email: String(email || '').trim().toLowerCase(),
+      code: String(code || '').trim(),
+      new_password: String(newPassword || ''),
+    }),
+  }, 20000);
+  if (!response.ok) {
+    throw new Error(await extractJsonError(response, 'Could not verify reset code or update password.'));
+  }
+  return await response.json();
+};
+
 export const fetchAuthenticatedReports = async () => {
   const token = getPatientSessionToken();
   if (!token) return [];
   const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/reports`, {
     headers: { Authorization: `Bearer ${token}` },
   }, 20000);
+  if (response.status === 401 || response.status === 403) {
+    const err = new Error('Your session expired. Please sign in again.');
+    err.status = response.status;
+    throw err;
+  }
   if (!response.ok) {
     throw new Error(await extractJsonError(response, 'Could not fetch saved screening reports.'));
   }

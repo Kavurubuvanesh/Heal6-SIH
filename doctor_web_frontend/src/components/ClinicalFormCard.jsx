@@ -52,6 +52,8 @@ export default function ClinicalFormCard({
   setNeuropathy,
   depthDeep,
   setDepthDeep,
+  hasInfection = false,
+  setHasInfection,
   onRunAnalysis,
   isAnalyzing,
   analysisStep = ''
@@ -120,6 +122,16 @@ export default function ClinicalFormCard({
       onChange: setDepthDeep,
       icon: Layers,
       altLabel: 'Superficial (0 pt)'
+    },
+    {
+      id: 'infection',
+      label: 'Active Clinical Infection',
+      description: 'Purulence or >=2 IWGDF inflammatory signs (erythema, warmth, edema)',
+      badge: 'Infection: 1 pt',
+      checked: hasInfection,
+      onChange: (val) => setHasInfection && setHasInfection(val),
+      icon: AlertCircle,
+      altLabel: 'None / Subtle (0 pt)'
     }
   ]
 
@@ -265,6 +277,8 @@ export default function ClinicalFormCard({
               </label>
               <input
                 type="number"
+                min="1"
+                max="120"
                 value={patientAge}
                 placeholder="Years"
                 onChange={(e) => setPatientAge && setPatientAge(e.target.value === '' ? '' : Number(e.target.value))}

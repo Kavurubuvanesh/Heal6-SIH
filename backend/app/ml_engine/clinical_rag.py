@@ -201,11 +201,12 @@ def generate_autonomous_clinical_note(patient_data: Dict[str, Any]) -> Dict[str,
 
     p_name = patient_data.get("name") or patient_data.get("patient_name") or "Walk-In Patient"
     p_id = patient_data.get("id") or patient_data.get("patient_id") or "DFU-UNKNOWN"
-    p_age = patient_data.get("age", 60)
-    p_gender = patient_data.get("gender", "Male")
-    diabetes_type = patient_data.get("diabetesType") or patient_data.get("diabetes_type") or "Type 2 DM"
-    hba1c = patient_data.get("hba1c", "8.9%")
-    location = patient_data.get("locationLabel") or patient_data.get("wound_location") or "Right Plantar Forefoot"
+    raw_age = patient_data.get("age")
+    p_age = int(raw_age) if isinstance(raw_age, (int, float)) and raw_age > 0 else None
+    p_gender = patient_data.get("gender") or "Unknown"
+    diabetes_type = patient_data.get("diabetesType") or patient_data.get("diabetes_type") or "Not recorded"
+    hba1c = patient_data.get("hba1c") or "Not recorded"
+    location = patient_data.get("locationLabel") or patient_data.get("wound_location") or "Plantar Foot (site to confirm)"
 
     sinbad_score = int(patient_data.get("calculatedSinbad", 3))
     infection_risk = float(patient_data.get("infectionRiskPercent", 0.0))
@@ -270,8 +271,10 @@ def generate_autonomous_clinical_note(patient_data: Dict[str, Any]) -> Dict[str,
 
     # Subjective — never fabricate uncollected symptoms, malodor, drainage, or missing lab values
     hba1c_clause = f" (recorded HbA1c: {hba1c})" if hba1c and str(hba1c).lower() not in ("not recorded", "none", "n/a") else " (HbA1c: [Clinician to document])"
+    age_phrase = f"{p_age}-year-old " if p_age else ""
+    gender_phrase = p_gender.lower() if str(p_gender).strip().lower() not in ("unknown", "") else "patient"
     subjective_text = (
-        f"{p_name}, a {p_age}-year-old {p_gender.lower()} with {diabetes_type}{hba1c_clause}, "
+        f"{p_name}, a {age_phrase}{gender_phrase} with diabetes ({diabetes_type}){hba1c_clause}, "
         f"presents for evaluation of {'a suspected diabetic foot ulcer' if wound_area > 0 else 'diabetic foot screening'} at the {location}. "
         f"Intake flags: neuropathy={'reported/flagged' if has_neuropathy else 'not reported'}, "
         f"vascular/ischemia={'flagged' if has_ischemia else 'not flagged'}. "
@@ -352,9 +355,18 @@ def generate_autonomous_clinical_note(patient_data: Dict[str, Any]) -> Dict[str,
         )
 
         # Plan
+        debridement_line = (
+            "Defer aggressive sharp debridement until arterial perfusion (ABI/Doppler) is confirmed by Vascular Surgery [IWGDF-2023-WBP-01 / PAD-01]."
+            if has_ischemia
+            else (
+                "Perform urgent operative sharp debridement to resect non-viable slough margin and necrotic tissue to bleeding healthy dermis (after confirming ABI > 0.7)."
+                if tissue_breakdown.get('slough', 0) > 25 or tissue_breakdown.get('necrotic', 0) > 10
+                else "Perform conservative debridement of hyperkeratotic ulcer perimeter."
+            )
+        )
         plan_text = (
             f"1. Surgical & Wound Bed Preparation [IWGDF-2023-WBP-01]:\n"
-            f"   - {'Perform urgent operative sharp debridement to resect non-viable slough margin and necrotic tissue to bleeding healthy dermis.' if tissue_breakdown.get('slough', 0) > 25 or tissue_breakdown.get('necrotic', 0) > 10 else 'Perform conservative debridement of hyperkeratotic ulcer perimeter.'}\n"
+            f"   - {debridement_line}\n"
             f"   - {'Obtain deep soft tissue and bone biopsy specimens for microbiology culture (strictly avoiding superficial swab).' if is_deep else ('Perform sterile blunt Probe-to-Bone exam given 2D visual depth alert [IWGDF-2023-PTB-01] and cleanse with sterile wound wash.' if depth_visual_alert else 'Cleanse with physiological sterile wound wash.')}\n\n"
             f"2. Advanced Topical Dressing Protocol [IWGDF-2023-WBP-02]:\n"
             f"   - {'Apply hydrofiber silver antimicrobial dressing with secondary absorbent polyurethane foam changed every 48 hours.' if has_bacterial_infection else 'Apply non-adherent collagen matrix sheet with moisture-retentive secondary foam dressing changed twice weekly.'}\n\n"
@@ -432,9 +444,27 @@ def query_clinical_guidelines_rag(query: str, patient_context: Optional[Dict[str
     Direct physician question-answering service against the IWGDF 2023 Guidelines corpus.
     """
     retriever = get_rag_retriever()
+    q_lower = (query or "").lower()
+
+    allergy_flag = any(tok in q_lower for tok in ("penicillin", "allergy", "allergic", "beta-lactam", "beta lactam", "anaphylax"))
+    renal_flag = any(tok in q_lower for tok in ("egfr", "renal", "kidney", "creatinine", "ckd", "dialysis"))
+    charcot_flag = any(tok in q_lower for tok in ("charcot", "neuroarthropathy", "rocker bottom"))
+    safety_warnings = []
+    if allergy_flag:
+        safety_warnings.append(
+            "ALLERGY GUARDRAIL: Penicillin / beta-lactam allergy mentioned — avoid piperacillin-tazobactam or amoxicillin-clavulanate; confirm non-beta-lactam alternatives with Infectious Disease / Pharmacy."
+        )
+    if renal_flag:
+        safety_warnings.append(
+            "RENAL GUARDRAIL: Impaired renal function / eGFR mentioned — this deterministic lookup does NOT compute renal dose adjustments; verify antimicrobial dosing with Pharmacy."
+        )
+    if charcot_flag:
+        safety_warnings.append(
+            "CHARCOT GUARDRAIL: Suspected Charcot neuroarthropathy — prioritize urgent immobilization/total non-weight-bearing and X-ray/MRI evaluation rather than standard empiric ulcer antibiotics alone."
+        )
 
     augmented_query = query
-    if patient_context:
+    if patient_context and not safety_warnings:
         ctx_terms = []
         raw_bact = patient_context.get("bacterialScore")
         if raw_bact is not None:
@@ -451,28 +481,40 @@ def query_clinical_guidelines_rag(query: str, patient_context: Optional[Dict[str
 
     matches = retriever.retrieve(augmented_query, top_k=3, threshold=0.05)
 
+    safety_prefix = ("⚠️ CLINICAL SAFETY GUARDRAIL:\n" + "\n".join(f"- {w}" for w in safety_warnings) + "\n\n") if safety_warnings else ""
+
     if not matches:
         return {
             "query": query,
-            "answer": "No exact IWGDF 2023 guideline paragraph matched your query criteria. General clinical guidance recommends adhering to the TIME framework (Tissue, Infection, Moisture, Edge) and consulting a multidisciplinary foot team.",
+            "generation_mode": "deterministic_template_retrieval",
+            "safety_warnings": safety_warnings,
+            "answer": safety_prefix + "No exact IWGDF 2023 guideline paragraph matched your query criteria. General clinical guidance recommends adhering to the TIME framework (Tissue, Infection, Moisture, Edge) and consulting a multidisciplinary foot team.",
             "rule_title": "IWGDF 2023 General Standard of Care",
             "recommendation": "Adhere to the TIME framework (Tissue debridement, Infection control, Moisture balance, Edge advancement) and multidisciplinary offloading.",
             "evidence_grade": "Consensus",
-            "similarity_score": 0.75,
+            "similarity_score": 0.0,
             "matched_chunks_count": 0,
             "citations": []
         }
 
     top_match = matches[0]
-    answer = (
+    base_answer = (
         f"According to IWGDF 2023 Guidelines ({top_match['id']}: {top_match['title']}):\n\n"
         f"\"{top_match['recommendation']}\"\n\n"
         f"Clinical Strength: {top_match['grade']} ({top_match['evidence']})."
     )
+    if safety_warnings:
+        answer = (
+            f"{safety_prefix}"
+            f"Note: General IWGDF excerpt retrieved below is for background only and does NOT override the allergy, renal, or Charcot guardrails above:\n\n{base_answer}"
+        )
+    else:
+        answer = base_answer
 
     return {
         "query": query,
         "generation_mode": "deterministic_template_retrieval",
+        "safety_warnings": safety_warnings,
         "answer": answer,
         "top_guideline_id": top_match["id"],
         "top_guideline_title": top_match["title"],

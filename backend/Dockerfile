@@ -12,10 +12,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     TORCH_NUM_THREADS=2 \
     PYTHONPATH=/app
 
-# Minimal runtime system dependencies for OpenCV + healthcheck
+# Minimal runtime system dependencies for OpenCV + Unicode/Indic PDF fonts + healthcheck
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libgl1 \
     libglib2.0-0 \
+    fonts-dejavu-core \
+    fonts-noto-core \
     curl \
     && rm -rf /var/lib/apt/lists/*
 

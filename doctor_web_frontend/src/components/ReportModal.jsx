@@ -92,15 +92,26 @@ export default function ReportModal({
     }
     setPdfError('')
     setDownloadingPdf(true)
-    // Open tab synchronously before await so Safari/iOS popup blockers never block the PDF
-    const popup = window.open('', '_blank', 'noopener')
+    // Open tab synchronously WITHOUT 'noopener' (passing 'noopener' always returns null per HTML spec!)
+    const popup = window.open('about:blank', '_blank')
+    if (popup) {
+      try { popup.opener = null } catch { }
+    }
     try {
       const pdfUrl = await fetchOfficialPdfLink(patient.reportNumber)
       if (!pdfUrl) throw new Error('Official PDF link was empty.')
       if (popup && !popup.closed) {
-        popup.location.href = pdfUrl
+        popup.location.replace(pdfUrl)
       } else {
-        window.location.assign(pdfUrl)
+        // Fallback: trigger background download / new tab without ever navigating the clinician workstation away
+        const link = document.createElement('a')
+        link.href = pdfUrl
+        link.target = '_blank'
+        link.rel = 'noopener noreferrer'
+        link.download = `Heal6_Report_${patient.reportNumber}.pdf`
+        document.body.appendChild(link)
+        link.click()
+        document.body.removeChild(link)
       }
     } catch (err) {
       if (popup && !popup.closed) popup.close()
@@ -116,6 +127,14 @@ export default function ReportModal({
   const actualSite = patient.siteScore ?? 0
   const actualIschemia = patient.ischemiaScore ?? 0
   const actualNeuropathy = patient.neuropathyScore ?? 0
+  const actualBacterial =
+    patient.bacterialScore !== undefined && patient.bacterialScore !== null
+      ? Number(patient.bacterialScore)
+      : (actualInfection >= 60 ? 1 : 0)
+  const actualAreaScore =
+    patient.areaScore !== undefined && patient.areaScore !== null
+      ? Number(patient.areaScore)
+      : (actualArea >= 1.0 ? 1 : 0)
   const actualDepth = patient.depthScore ?? 0
   const actualReportUuid = patient.reportNumber || `REP-${patient.id || 'CLINICAL'}`
   const displayName = formatName(patient.name)
@@ -132,7 +151,7 @@ export default function ReportModal({
 
   const isCritical = actualScore >= 4
   const isModerate = actualScore >= 2 && actualScore < 4
-  const isHighInfection = actualInfection >= 60
+  const isHighInfection = actualBacterial === 1
 
   const severityBadgeClass = isCritical
     ? 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-800'
@@ -140,10 +159,15 @@ export default function ReportModal({
     ? 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800'
     : 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800'
 
+  const hasTccContraindication = actualIschemia === 1 || isHighInfection || actualDepth === 1
   const clinicalPlanText =
     patient.doctorVerificationNotes ||
     (isCritical
-      ? 'Urgent multidisciplinary diabetic foot care recommended. Initiate non-weight-bearing offloading (Total Contact Cast or knee-high walker), sharp debridement as clinically indicated, deep tissue culture before broad-spectrum systemic antibiotics, and expedited vascular surgery evaluation.'
+      ? `Urgent multidisciplinary diabetic foot care recommended. Initiate ${
+          hasTccContraindication
+            ? 'removable knee-high pressure-offloading walker (non-removable TCC deferred due to ischemia/infection/deep tissue involvement)'
+            : 'non-weight-bearing offloading (Total Contact Cast or knee-high walker)'
+        }, deep tissue culture if infection suspected before broad-spectrum systemic antibiotics, and expedited vascular surgery evaluation.`
       : isModerate || isHighInfection
       ? 'Prompt outpatient wound clinic management advised. Prescribe targeted antimicrobial therapy if clinical infection is confirmed, moist wound-bed dressings, pressure-relieving footwear/offloading, and close glycemic optimization with 7-day reassessment.'
       : 'Routine preventative podiatric care and moist wound maintenance. Continue custom pressure-offloading footwear, daily foot self-inspection, and scheduled outpatient follow-up to confirm complete epithelialization.')
@@ -348,13 +372,13 @@ export default function ReportModal({
                     },
                     {
                       label: 'Ulcer / Infection Signal',
-                      value: `${isHighInfection ? '1 pt' : '0 pt'} (${actualInfection.toFixed(0)}% Visual Signal — Confirm Clinically)`,
-                      positive: isHighInfection
+                      value: `${actualBacterial === 1 ? '1 pt' : '0 pt'} (${actualBacterial === 1 ? 'Clinically / Visually Positive' : `${actualInfection.toFixed(0)}% Visual Signal`})`,
+                      positive: actualBacterial === 1
                     },
                     {
                       label: 'Wound Surface Area',
-                      value: `${actualArea >= 1.0 ? '1 pt' : '0 pt'} (${actualArea.toFixed(2)} cm²${patient.arucoDetected === false ? ' · Uncalibrated' : ''})`,
-                      positive: actualArea >= 1.0
+                      value: `${actualAreaScore === 1 ? '1 pt' : '0 pt'} (${actualArea.toFixed(2)} cm²${patient.arucoDetected === false ? ' · Uncalibrated' : ''})`,
+                      positive: actualAreaScore === 1
                     },
                     {
                       label: 'Tissue Depth',

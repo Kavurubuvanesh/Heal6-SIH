@@ -75,7 +75,19 @@ function MainTabNavigator() {
     };
   }}>
     <Tab.Screen name={ROUTES.HOME} component={HomeScreen} options={{ tabBarLabel: t.home || 'Home' }}/>
-    <Tab.Screen name={ROUTES.SCAN} component={ScanStackNavigator} options={{ tabBarLabel: t.scan || 'Scan' }}/>
+    <Tab.Screen
+      name={ROUTES.SCAN}
+      component={ScanStackNavigator}
+      options={{ tabBarLabel: t.scan || 'Scan' }}
+      listeners={({ navigation, route }) => ({
+        tabPress: () => {
+          const focusedChild = getFocusedRouteNameFromRoute(route);
+          if (focusedChild === ROUTES.RESULT_SUMMARY) {
+            navigation.navigate(ROUTES.SCAN, { screen: ROUTES.SCANNER_INSTRUCTIONS });
+          }
+        },
+      })}
+    />
     <Tab.Screen name={ROUTES.HISTORY} component={PatientHistoryScreen} options={{ tabBarLabel: t.reports || 'Reports' }}/>
     <Tab.Screen name={ROUTES.GUIDE} component={GuideScreen} options={{ tabBarLabel: t.guide || 'Guide' }}/>
     <Tab.Screen name={ROUTES.PROFILE} component={ProfileScreen} options={{ tabBarLabel: t.profile || 'Profile' }}/>
@@ -87,4 +99,5 @@ export const AppNavigator = () => <RootStack.Navigator screenOptions={{ headerSh
   <RootStack.Screen name={ROUTES.PROFILE_SETUP} component={ProfileSetupScreen}/>
   <RootStack.Screen name={ROUTES.MAIN_APP} component={MainTabNavigator}/>
   <RootStack.Screen name={ROUTES.APPOINTMENT} component={AppointmentScreen}/>
+  <RootStack.Screen name={ROUTES.RESULT_SUMMARY} component={ResultSummaryScreen}/>
 </RootStack.Navigator>;

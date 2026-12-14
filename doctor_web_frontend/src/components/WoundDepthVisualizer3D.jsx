@@ -21,7 +21,9 @@ export default function WoundDepthVisualizer3D({
   maxDepthMm = 2.4,
   meanDepthMm = 1.6,
   woundVolumeCm3 = 0.12,
-  depthClassification = "Superficial Dermal Ulcer",
+  depthClassification = "Superficial Dermal Ulcer (2D Heuristic)",
+  isDeep = false,
+  depthVisualAlert = false,
   calibrationPxPerCm = 42.0,
   rawImageSrc = null,
   maskImageSrc = null,
@@ -38,9 +40,11 @@ export default function WoundDepthVisualizer3D({
   const meshRef = useRef(null)
   const wireframeRef = useRef(null)
   const pointsRef = useRef(null)
+  const bonePlaneRef = useRef(null)
   const clipPlaneRef = useRef(null)
   const animFrameIdRef = useRef(null)
   const onProfileGeneratedRef = useRef(onProfileGenerated)
+  const [webglError, setWebglError] = useState(false)
 
   useEffect(() => {
     onProfileGeneratedRef.current = onProfileGenerated
@@ -474,8 +478,14 @@ export default function WoundDepthVisualizer3D({
     camera.lookAt(0, 0, -2)
     cameraRef.current = camera
 
-    // WebGL Renderer with Local Clipping
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true })
+    // WebGL Renderer with Local Clipping (safe fallback if WebGL is disabled on thin clients)
+    let renderer
+    try {
+      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true })
+    } catch {
+      setWebglError(true)
+      return
+    }
     renderer.setSize(width, height)
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
     renderer.localClippingEnabled = true
@@ -526,6 +536,7 @@ export default function WoundDepthVisualizer3D({
     })
     const bonePlane = new THREE.Mesh(bonePlaneGeo, bonePlaneMat)
     bonePlane.position.z = -4.0 * depthExaggeration
+    bonePlaneRef.current = bonePlane
     masterGroup.add(bonePlane)
 
     // Animation Render Loop
@@ -722,14 +733,23 @@ export default function WoundDepthVisualizer3D({
     groupRef.current.add(pointsMesh)
     pointsRef.current = pointsMesh
 
-  }, [meshData, maxDepthMm, depthExaggeration, colorScheme, renderMode, patientTexture, generateMorphologyMesh])
+  }, [meshData, maxDepthMm, depthExaggeration, colorScheme, patientTexture, generateMorphologyMesh])
+
+  useEffect(() => {
+    if (meshRef.current) meshRef.current.visible = renderMode === 'surface'
+    if (wireframeRef.current) wireframeRef.current.visible = renderMode === 'wireframe'
+    if (pointsRef.current) pointsRef.current.visible = renderMode === 'points'
+  }, [renderMode])
 
   // -------------------------------------------------------------
-  // 5. Update Clipping Plane Elevation
+  // 5. Update Clipping Plane & 4mm Fascial Reference Elevation
   // -------------------------------------------------------------
   useEffect(() => {
     if (clipPlaneRef.current) {
       clipPlaneRef.current.constant = sliceDepthMm * depthExaggeration
+    }
+    if (bonePlaneRef.current) {
+      bonePlaneRef.current.position.z = -4.0 * depthExaggeration
     }
   }, [sliceDepthMm, depthExaggeration])
 
@@ -814,23 +834,33 @@ export default function WoundDepthVisualizer3D({
   return (
     <div className={`relative w-full rounded-3xl overflow-hidden bg-slate-950 border border-slate-800 shadow-2xl flex flex-col ${className}`}>
       {/* 3D WebGL Canvas Viewport */}
-      <div
-        ref={mountRef}
-        style={{ touchAction: 'none', overscrollBehavior: 'contain' }}
-        className="w-full h-[340px] sm:h-[400px] md:h-[460px] lg:h-[480px] cursor-grab active:cursor-grabbing relative"
-        onMouseDown={handleMouseDown}
-        onMouseMove={handleMouseMove}
-        onMouseUp={handleMouseUp}
-        onTouchStart={handleTouchStart}
-        onTouchMove={handleTouchMove}
-        onTouchEnd={handleTouchEnd}
-        onTouchCancel={handleTouchEnd}
-        onMouseEnter={() => setIsHovered(true)}
-        onMouseLeave={() => {
-          setIsHovered(false)
-          isDraggingRef.current = false
-        }}
-      />
+      {webglError ? (
+        <div className="w-full h-[340px] sm:h-[400px] md:h-[460px] lg:h-[480px] flex flex-col items-center justify-center p-6 text-center bg-slate-950 text-slate-300 gap-2">
+          <Box className="w-8 h-8 text-amber-400" />
+          <p className="text-sm font-bold text-white">3D WebGL Preview Unavailable on This Display</p>
+          <p className="text-xs text-slate-400 max-w-md">
+            Your browser or workstation graphics driver has WebGL disabled. Use the 2D Transect Profile and Volumetric Metrics panels alongside this viewer.
+          </p>
+        </div>
+      ) : (
+        <div
+          ref={mountRef}
+          style={{ touchAction: 'none', overscrollBehavior: 'contain' }}
+          className="w-full h-[340px] sm:h-[400px] md:h-[460px] lg:h-[480px] cursor-grab active:cursor-grabbing relative"
+          onMouseDown={handleMouseDown}
+          onMouseMove={handleMouseMove}
+          onMouseUp={handleMouseUp}
+          onTouchStart={handleTouchStart}
+          onTouchMove={handleTouchMove}
+          onTouchEnd={handleTouchEnd}
+          onTouchCancel={handleTouchEnd}
+          onMouseEnter={() => setIsHovered(true)}
+          onMouseLeave={() => {
+            setIsHovered(false)
+            isDraggingRef.current = false
+          }}
+        />
+      )}
 
       {/* Top HUD: Spatial Metrology Badge & Real Scan Mapping */}
       {(() => {
@@ -854,16 +884,18 @@ export default function WoundDepthVisualizer3D({
                 )}
               </div>
 
-              {/* Dynamic Risk Tag */}
+              {/* Dynamic Risk Tag (never auto-upgrades 2D heuristic to confirmed Probe-to-Bone unless isDeep=true) */}
               <div className={`px-3 py-1 rounded-xl backdrop-blur-md border text-[11px] font-mono font-bold shadow-lg flex items-center gap-1.5 ${
                 isZeroDepth
                   ? 'bg-emerald-950/80 border-emerald-500/50 text-emerald-300'
-                  : maxDepthMm >= 4.0 || depthClassification.includes("Bone")
+                  : isDeep
                   ? 'bg-rose-950/80 border-rose-500/60 text-rose-300'
+                  : (depthVisualAlert || maxDepthMm >= 4.0)
+                  ? 'bg-amber-950/80 border-amber-500/60 text-amber-300'
                   : 'bg-teal-950/80 border-teal-500/60 text-teal-300'
               }`}>
-                <span className={`w-2 h-2 rounded-full ${isZeroDepth ? 'bg-emerald-400' : maxDepthMm >= 4.0 ? 'bg-rose-500 animate-ping' : 'bg-teal-400'}`} />
-                <span>{depthClassification}</span>
+                <span className={`w-2 h-2 rounded-full ${isZeroDepth ? 'bg-emerald-400' : isDeep ? 'bg-rose-500 animate-ping' : (depthVisualAlert || maxDepthMm >= 4.0) ? 'bg-amber-400' : 'bg-teal-400'}`} />
+                <span>{String(depthClassification || 'Superficial Dermal Ulcer (2D Heuristic)')}</span>
               </div>
             </div>
 

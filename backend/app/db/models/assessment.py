@@ -76,28 +76,15 @@ class WoundAssessment(Base):
         gradcam_telem = act_plan.get("gradcamTelemetry") or {}
         area = float(self.wound_area_cm2 or 0.0)
         is_intact = area <= 0.0
-        is_deep = bool(self.depth_score == 1)
-
-        if is_intact:
-            calc_max_depth = 0.0
-            calc_mean_depth = 0.0
-            calc_volume = 0.0
-            calc_class = "Intact Epithelium"
-        else:
-            necrotic_ratio = float(self.tissue_necrotic_percent or 0.0) / 100.0
-            if is_deep:
-                calc_max_depth = round(5.5 + min(area * 0.18, 3.5) + (necrotic_ratio * 1.2), 1)
-                calc_mean_depth = round(calc_max_depth * 0.62, 1)
-                calc_class = "Probe-to-Bone / Deep Fascia"
-            else:
-                calc_max_depth = round(min(3.8, 2.0 + min(area * 0.16, 1.4) + (necrotic_ratio * 0.4)), 1)
-                calc_mean_depth = round(calc_max_depth * 0.58, 1)
-                calc_class = "Superficial Dermal Ulcer"
-            calc_volume = round(area * (calc_mean_depth / 10.0) * 0.68, 2)
 
         vol_max = vol_metrology.get("max_depth_mm")
         vol_mean = vol_metrology.get("mean_depth_mm")
         vol_cm3 = vol_metrology.get("wound_volume_cm3")
+        default_depth_class = (
+            "Intact Epithelium"
+            if is_intact
+            else ("Probe-to-Bone / Deep Fascia" if self.depth_score == 1 else "Superficial Dermal Ulcer (2D Heuristic)")
+        )
 
         effective_score = self.final_verified_score if (self.verified_by_doctor and self.final_verified_score is not None) else self.sinbad_score
 
@@ -106,10 +93,10 @@ class WoundAssessment(Base):
             "assessmentId": self.id,
             "reportNumber": act_plan.get("reportNumber"),
             "name": p.name if p else "Anonymous",
-            "age": p.age if p else 58,
+            "age": (p.age if (p and p.age and p.age > 0) else None),
             "gender": p.gender if p else "Unknown",
-            "diabetesType": p.diabetes_type if p else "Type 2 DM",
-            "hba1c": p.hba1c if p else "8.5%",
+            "diabetesType": (p.diabetes_type if (p and p.diabetes_type) else "Not recorded"),
+            "hba1c": (p.hba1c if (p and p.hba1c) else "Not recorded"),
             "locationLabel": self.location_label,
             "siteScore": self.site_score,
             "ischemiaScore": self.ischemia_score,
@@ -123,6 +110,9 @@ class WoundAssessment(Base):
             "woundAreaCm2": self.wound_area_cm2,
             "arucoCalibration": self.aruco_calibration,
             "arucoDetected": self.aruco_detected,
+            "areaIsUncalibrated": not bool(self.aruco_detected),
+            "depthIsHeuristic": True,
+            "depthVisualAlert": bool(vol_metrology.get("depth_visual_alert", False)),
             "infectionRiskPercent": self.infection_risk_percent,
             "convnextConfidence": self.convnext_confidence,
             "tissueGranulation": self.tissue_granulation_percent,
@@ -138,10 +128,10 @@ class WoundAssessment(Base):
             "originalImage": self.original_image,
             "maskImage": "" if is_intact else self.mask_image,
             "aiMaskImage": "" if is_intact else self.mask_image,
-            "maxDepthMm": 0.0 if is_intact else (float(vol_max) if vol_max is not None else calc_max_depth),
-            "meanDepthMm": 0.0 if is_intact else (float(vol_mean) if vol_mean is not None else calc_mean_depth),
-            "woundVolumeCm3": 0.0 if is_intact else (float(vol_cm3) if vol_cm3 is not None else calc_volume),
-            "depthClassification": "Intact Epithelium" if is_intact else (vol_metrology.get("depth_classification") or calc_class),
+            "maxDepthMm": 0.0 if is_intact else (float(vol_max) if vol_max is not None else 0.0),
+            "meanDepthMm": 0.0 if is_intact else (float(vol_mean) if vol_mean is not None else 0.0),
+            "woundVolumeCm3": 0.0 if is_intact else (float(vol_cm3) if vol_cm3 is not None else 0.0),
+            "depthClassification": "Intact Epithelium" if is_intact else (vol_metrology.get("depth_classification") or default_depth_class),
             "crossSectionProfile": [] if is_intact else vol_metrology.get("cross_section_profile", []),
             "mesh3d": {} if is_intact else vol_metrology.get("mesh_3d", {}),
             "gradcamOverlay": gradcam_telem.get("overlay", ""),

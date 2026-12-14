@@ -83,8 +83,9 @@ def detect_marker_and_calculate_ratio(
             continue
         avg_width = sum(edges) / 4.0
         px_per_cm = avg_width / float(marker_real_size_cm)
-        # Physical sanity bounds for smartphone/clinic foot photos at 10-80 cm distance
-        if not (15.0 <= px_per_cm <= 260.0):
+        # Physical sanity bounds scaled to high-res camera sensors (up to ~820 px/cm at 4K close-up)
+        max_px_per_cm = max(350.0, max(img_w, img_h) * 0.20)
+        if not (12.0 <= px_per_cm <= max_px_per_cm):
             continue
         valid_candidates.append((sum(edges), idx, pts, avg_width, px_per_cm))
 

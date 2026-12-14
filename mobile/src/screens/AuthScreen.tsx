@@ -26,6 +26,7 @@ import { UserProfile } from '../types/profile.types';
 import { RootStackParamList, ROUTES } from '../navigation/routes';
 import { useApp } from '../context/AppContext';
 import { getDictionary } from '../constants/i18n';
+import { extractApiErrorMessage } from '../utils/errorFormat';
 
 WebBrowser.maybeCompleteAuthSession();
 
@@ -51,9 +52,9 @@ const GOOGLE_IOS_ID = isRealOAuthClientId(process.env.EXPO_PUBLIC_GOOGLE_IOS_CLI
 
 const HAS_GOOGLE_OAUTH_FOR_PLATFORM =
   Platform.OS === 'android'
-    ? Boolean(GOOGLE_ANDROID_ID || GOOGLE_WEB_ID)
+    ? Boolean(GOOGLE_ANDROID_ID)
     : Platform.OS === 'ios'
-      ? Boolean(GOOGLE_IOS_ID || GOOGLE_WEB_ID)
+      ? Boolean(GOOGLE_IOS_ID)
       : Boolean(GOOGLE_WEB_ID);
 
 const isProfileComplete = (profile: UserProfile | null): boolean =>
@@ -61,6 +62,8 @@ const isProfileComplete = (profile: UserProfile | null): boolean =>
 
 interface GoogleSectionProps {
   busy: boolean;
+  consentAccepted: boolean;
+  onRequireConsent: () => void;
   onStartBusy: () => void;
   onStopBusy: () => void;
   onAuthenticated: (profile: UserProfile | null, forceSetup: boolean) => void;
@@ -68,11 +71,13 @@ interface GoogleSectionProps {
 
 const GoogleSignInSection: React.FC<GoogleSectionProps> = ({
   busy,
+  consentAccepted,
+  onRequireConsent,
   onStartBusy,
   onStopBusy,
   onAuthenticated,
 }) => {
-  const [request, response, promptAsync] = Google.useAuthRequest({
+  const [request, response, promptAsync] = Google.useIdTokenAuthRequest({
     webClientId: GOOGLE_WEB_ID,
     androidClientId: GOOGLE_ANDROID_ID,
     iosClientId: GOOGLE_IOS_ID,
@@ -94,7 +99,7 @@ const GoogleSignInSection: React.FC<GoogleSectionProps> = ({
       } catch (error: any) {
         Alert.alert(
           'Google Login Failed',
-          error?.response?.data?.detail || 'The Google account could not be authenticated by the Heal6 server.'
+          extractApiErrorMessage(error, 'The Google account could not be authenticated by the Heal6 server.')
         );
       } finally {
         onStopBusy();
@@ -113,7 +118,20 @@ const GoogleSignInSection: React.FC<GoogleSectionProps> = ({
       <TouchableOpacity
         style={styles.googleButton}
         disabled={!request || busy}
-        onPress={() => promptAsync()}
+        onPress={() => {
+          if (!consentAccepted) {
+            Alert.alert(
+              'Consent Required',
+              'Please review and accept the Privacy Policy & Clinical Screening Consent before continuing with Google.',
+              [
+                { text: 'Cancel', style: 'cancel' },
+                { text: 'Review Policy', onPress: onRequireConsent },
+              ]
+            );
+            return;
+          }
+          promptAsync();
+        }}
         activeOpacity={0.85}
       >
         <Text style={styles.googleG}>G</Text>
@@ -264,7 +282,7 @@ export const AuthScreen = () => {
           };
       await completeNavigation(hydratedProfile, isNewSignup);
     } catch (error: any) {
-      const errorMsg = error?.response?.data?.detail || 'Could not complete authentication.';
+      const errorMsg = extractApiErrorMessage(error, 'Could not complete authentication.');
       if (tab === 'signin' && (errorMsg.includes('Invalid') || errorMsg.includes('check your credentials'))) {
         Alert.alert(
           'Sign In',
@@ -274,12 +292,7 @@ export const AuthScreen = () => {
             {
               text: 'Reset Password',
               onPress: () => {
-                setResetEmail(email.trim());
-                setResetStep('request');
-                setResetCode('');
-                setResetNewPassword('');
-                setResetInfoBanner(null);
-                setResetModalOpen(true);
+                openResetModal();
               },
             },
             {
@@ -334,7 +347,7 @@ export const AuthScreen = () => {
       setResetInfoBanner(res.message);
       setResetStep('confirm');
     } catch (err: any) {
-      Alert.alert('Reset Error', err?.response?.data?.detail || 'Could not request password reset code.');
+      Alert.alert('Reset Error', extractApiErrorMessage(err, 'Could not request password reset code.'));
     } finally {
       setResetBusy(false);
     }
@@ -357,7 +370,7 @@ export const AuthScreen = () => {
       setPassword('');
       Alert.alert('Password Updated', res.message || 'Please sign in with your new password.');
     } catch (err: any) {
-      Alert.alert('Verification Failed', err?.response?.data?.detail || 'Could not verify code or update password.');
+      Alert.alert('Verification Failed', extractApiErrorMessage(err, 'Could not verify code or update password.'));
     } finally {
       setResetBusy(false);
     }
@@ -566,6 +579,8 @@ export const AuthScreen = () => {
           {HAS_GOOGLE_OAUTH_FOR_PLATFORM && (
             <GoogleSignInSection
               busy={busy}
+              consentAccepted={consentAccepted}
+              onRequireConsent={() => setPrivacyModalOpen(true)}
               onStartBusy={() => setBusy(true)}
               onStopBusy={() => setBusy(false)}
               onAuthenticated={(prof, forceSetup) => {
@@ -603,15 +618,23 @@ export const AuthScreen = () => {
                 4. Your Rights: You can permanently delete your account, profile, screening history, and stored scan files at any time from Profile → Delete My Account.
               </Text>
             </ScrollView>
-            <TouchableOpacity
-              style={styles.primaryButton}
-              onPress={() => {
-                setConsentAccepted(true);
-                setPrivacyModalOpen(false);
-              }}
-            >
-              <Text style={styles.primaryText}>Accept & Close</Text>
-            </TouchableOpacity>
+            <View style={{ flexDirection: 'row', gap: 10 }}>
+              <TouchableOpacity
+                style={styles.modalSecondaryBtn}
+                onPress={() => setPrivacyModalOpen(false)}
+              >
+                <Text style={styles.modalSecondaryText}>Close</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.primaryButton, { flex: 1, marginTop: 0 }]}
+                onPress={() => {
+                  setConsentAccepted(true);
+                  setPrivacyModalOpen(false);
+                }}
+              >
+                <Text style={styles.primaryText}>Accept & Close</Text>
+              </TouchableOpacity>
+            </View>
           </View>
         </View>
       </Modal>
@@ -950,6 +973,17 @@ const styles = StyleSheet.create({
   resetInfoText: { flex: 1, fontSize: 12, lineHeight: 17, color: Colors.primaryDark, fontWeight: '600' },
   resetCancelBtn: { alignItems: 'center', paddingVertical: 12, marginTop: 4 },
   resetCancelText: { fontSize: 13, fontWeight: '700', color: Colors.textSecondary },
+  modalSecondaryBtn: {
+    height: 50,
+    paddingHorizontal: 18,
+    borderRadius: 13,
+    borderWidth: 1,
+    borderColor: Colors.border,
+    backgroundColor: '#F8FAFC',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  modalSecondaryText: { fontSize: 14, fontWeight: '700', color: Colors.textSecondary },
   modalScroll: { maxHeight: 320, marginBottom: 14 },
   modalBody: { fontSize: 13, lineHeight: 20, color: Colors.textSecondary },
   sessionSplash: {

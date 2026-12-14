@@ -19,10 +19,20 @@ export interface SinbadClinicalData {
 
 export type TriageCategory = 'LOW_CONCERN' | 'ATTENTION_RECOMMENDED' | 'URGENT_ATTENTION';
 
+export interface CropData {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  sourceWidth: number;
+  sourceHeight: number;
+}
+
 export interface ClinicalRequest {
   patientIdentifier: string;
   image: { uri: string; type: string; name: string };
   clinicalData: SinbadClinicalData;
+  cropData?: CropData;
   latitude?: number;
   longitude?: number;
 }
