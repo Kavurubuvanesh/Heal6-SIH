@@ -311,35 +311,41 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
   const [isAppActive, setIsAppActive] = useState(AppState.currentState === 'active');
   const [activeView, setActiveView] = useState<'list' | 'trajectory'>('list');
   const slideAnim = useRef(new Animated.Value(0)).current;
+  const reportsEtagRef = useRef<string | null>(null);
 
-  const load = useCallback(async (silent = false) => {
+  useEffect(() => {
+    reportsEtagRef.current = null;
+  }, [profile?.email]);
+
+  const load = useCallback(async (silent = false, forceFresh = false) => {
     if (!silent) setLoading(true);
     const userIdentifier = profile?.email || null;
     try {
       const local = await OfflineStorage.getAllAssessments(userIdentifier);
       setLocalRecords(local);
       try {
-        const remote = await ScreeningService.listReports();
-        if (Array.isArray(remote)) {
+        const res = await ScreeningService.listReportsSummary({
+          limit: 30,
+          etag: forceFresh ? null : reportsEtagRef.current,
+        });
+        reportsEtagRef.current = res.etag;
+        if (!res.notModified && Array.isArray(res.reports)) {
+          const remote = res.reports;
           setReports(remote);
-          await Promise.all(
-            remote.map((r) => {
-              const rec: PatientRecord = {
-                id: (r as any).assessmentId,
-                reportNumber: r.reportNumber,
-                patientIdentifier: (r as any).patientIdentifier || (r as any).patient_id || userIdentifier || '',
-                timestamp: r.generatedAt,
-                imageUri: (r as any).imageUri || (r as any).originalImage || '',
-                clinicalData: (r as any).clinicalData || {},
-                screeningResult: r,
-                triageStatus: r.triageCategory,
-                location: { latitude: (r as any).latitude, longitude: (r as any).longitude },
-                syncStatus: 'synced',
-              };
-              return OfflineStorage.saveAssessment(rec, userIdentifier);
-            })
-          );
-        } else {
+          const mappedRecords: PatientRecord[] = remote.map((r) => ({
+            id: (r as any).assessmentId,
+            reportNumber: r.reportNumber,
+            patientIdentifier: (r as any).patientIdentifier || (r as any).patient_id || userIdentifier || '',
+            timestamp: r.generatedAt,
+            imageUri: (r as any).imageUri || (r as any).originalImage || '',
+            clinicalData: (r as any).clinicalData || {},
+            screeningResult: r,
+            triageStatus: r.triageCategory,
+            location: { latitude: (r as any).latitude, longitude: (r as any).longitude },
+            syncStatus: 'synced',
+          }));
+          await OfflineStorage.saveAssessmentsBatch(mappedRecords, userIdentifier);
+        } else if (!res.notModified) {
           setReports(local.map((r) => r.screeningResult));
         }
       } catch {
@@ -352,14 +358,10 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
 
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState: AppStateStatus) => {
-      const active = nextState === 'active';
-      setIsAppActive(active);
-      if (active && isFocused) {
-        load(true);
-      }
+      setIsAppActive(nextState === 'active');
     });
     return () => sub.remove();
-  }, [isFocused, load]);
+  }, []);
 
   useEffect(() => {
     if (isFocused && isAppActive) {
@@ -367,12 +369,12 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
     }
   }, [isFocused, isAppActive, load]);
 
-  // Foreground-only, focused-only silent refresh every 25s (never flickers spinner or polls in background)
+  // Foreground-only, focused-only silent refresh every 45s (never flickers spinner or polls in background)
   useEffect(() => {
     if (!isFocused || !isAppActive) return;
     const timer = setInterval(() => {
       load(true);
-    }, 25000);
+    }, 45000);
     return () => clearInterval(timer);
   }, [isFocused, isAppActive, load]);
 
@@ -439,7 +441,7 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
               {totalScans > 0 ? `${totalScans} screenings · SINBAD avg ${avgSinbad}/6` : 'Every screening generates a unique clinical report'}
             </Text>
           </View>
-          <TouchableOpacity style={styles.refresh} onPress={() => load(false)} activeOpacity={0.75}>
+          <TouchableOpacity style={styles.refresh} onPress={() => load(false, true)} activeOpacity={0.75}>
             <Ionicons name="refresh" size={19} color={Colors.primaryTeal} />
           </TouchableOpacity>
         </View>
@@ -600,7 +602,7 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
           keyExtractor={(item) => item.reportNumber || item.assessmentId}
           contentContainerStyle={[styles.list, { paddingBottom: 40 + insets.bottom }]}
           refreshing={loading}
-          onRefresh={() => load(false)}
+          onRefresh={() => load(false, true)}
           ListEmptyComponent={
             <View style={styles.empty}>
               <LinearGradient colors={['#F0FDFA', '#ECFDF5']} style={styles.emptyIconBg}>

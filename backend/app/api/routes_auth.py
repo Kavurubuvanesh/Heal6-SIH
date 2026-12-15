@@ -616,7 +616,7 @@ async def request_password_reset(body: PasswordResetRequestBody, request: Reques
     if not email_clean or "@" not in email_clean:
         raise HTTPException(status_code=400, detail="Please enter a valid email address.")
 
-    allowed_req, retry_req = rate_limiter.check(f"pwd_req_email:{email_clean}", 5, 900)
+    allowed_req, retry_req = await rate_limiter.check_async(f"pwd_req_email:{email_clean}", 5, 900)
     if not allowed_req:
         raise HTTPException(
             status_code=429,
@@ -729,7 +729,7 @@ async def confirm_password_reset(body: PasswordResetConfirmBody, request: Reques
         rec_id = int(rec["id"])
         attempts = _RESET_CODE_ATTEMPTS.get(rec_id, 0) + 1
         _RESET_CODE_ATTEMPTS[rec_id] = attempts
-        rl_ok, rl_retry = rate_limiter.check(f"pwd_conf_fail:{email_clean}", _MAX_RESET_CODE_ATTEMPTS, 900)
+        rl_ok, rl_retry = await rate_limiter.check_async(f"pwd_conf_fail:{email_clean}", _MAX_RESET_CODE_ATTEMPTS, 900)
         if attempts >= _MAX_RESET_CODE_ATTEMPTS or not rl_ok:
             await run_in_threadpool(execute, "UPDATE password_reset_codes SET used = 1 WHERE id = ?", (rec_id,))
             _RESET_CODE_ATTEMPTS.pop(rec_id, None)
@@ -887,6 +887,7 @@ async def delete_patient_account(
     import json
     from sqlalchemy import select, func
     from app.core.database import AsyncSessionLocal
+    from app.db.models.assessment import WoundAssessment
     from app.db.models.patient import Patient
     from app.db.models.reverify import ReverificationRequest
 
@@ -898,17 +899,25 @@ async def delete_patient_account(
     canonical_pids = {f"PT-{user_id}", f"PT-U{user_id:05d}", *(owned_pids or [])}
     lower_pids = sorted({p.strip().lower() for p in canonical_pids if p and p.strip()})
 
-    # Harvest re-verification storage keys BEFORE deleting SQLAlchemy Patient / ReverificationRequest rows
+    # Harvest re-verification storage keys BEFORE deleting SQLAlchemy Patient / WoundAssessment rows
     extra_storage_keys = []
     try:
         if lower_pids:
             async with AsyncSessionLocal() as session:
+                asmt_res = await session.execute(
+                    select(WoundAssessment).where(func.lower(WoundAssessment.patient_id).in_(lower_pids))
+                )
+                for asmt_row in asmt_res.scalars().all():
+                    ap = asmt_row.action_plan if isinstance(asmt_row.action_plan, dict) else {}
+                    for entry in (ap.get("reverifyPhotos") or []):
+                        if isinstance(entry, dict) and entry.get("storageKey"):
+                            extra_storage_keys.append(str(entry["storageKey"]))
                 req_res = await session.execute(
                     select(ReverificationRequest).where(func.lower(ReverificationRequest.patient_id).in_(lower_pids))
                 )
                 for req_row in req_res.scalars().all():
                     try:
-                        photos = json.loads(req_row.extra_photos_json or "[]")
+                        photos = json.loads(getattr(req_row, "extra_photos_json", "") or "[]")
                         if isinstance(photos, list):
                             for entry in photos:
                                 if isinstance(entry, dict) and entry.get("storageKey"):

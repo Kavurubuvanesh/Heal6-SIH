@@ -11,7 +11,10 @@ export default function TopActionBar({
   onSyncNow,
   onExportFhir,
   pdfUrl,
-  onDownloadPdf
+  onDownloadPdf,
+  webAccountUser = null,
+  onOpenMyReports,
+  onSignOut,
 }) {
   const handlePdfClick = () => {
     if (onDownloadPdf) {
@@ -80,7 +83,25 @@ export default function TopActionBar({
       </div>
 
       {/* Action Controls */}
-      <div className="flex items-center gap-2 md:gap-3">
+      <div className="flex items-center gap-2 md:gap-3 flex-wrap justify-end">
+        {webAccountUser && onOpenMyReports && (
+          <button
+            type="button"
+            onClick={onOpenMyReports}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-200 hover:text-white text-xs font-bold transition-all cursor-pointer border border-slate-700"
+          >
+            <span>My Reports</span>
+          </button>
+        )}
+        {webAccountUser && onSignOut && (
+          <button
+            type="button"
+            onClick={onSignOut}
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-rose-950/60 hover:bg-rose-900 text-rose-200 hover:text-white text-xs font-bold transition-all cursor-pointer border border-rose-800/60"
+          >
+            <span>Sign Out</span>
+          </button>
+        )}
         {onRefreshStatus && !isOfflineEdge && (
           <button
             type="button"

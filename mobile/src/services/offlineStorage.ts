@@ -143,6 +143,20 @@ export const OfflineStorage = {
     next.unshift(compacted);
     await writeAll(key, next);
   },
+  async saveAssessmentsBatch(incoming: PatientRecord[], userIdentifier?: string | null) {
+    if (!Array.isArray(incoming) || incoming.length === 0) return;
+    const key = await resolveStorageKey(userIdentifier);
+    const existing = await readAll(key);
+    const compactedIncoming = incoming.map(compactRecord);
+    const incomingIds = new Set(compactedIncoming.map((r) => r.id).filter(Boolean));
+    const incomingReps = new Set(compactedIncoming.map((r) => r.reportNumber).filter(Boolean));
+    const keptExisting = existing.filter((r) => {
+      if (r.id && incomingIds.has(r.id)) return false;
+      if (r.reportNumber && incomingReps.has(r.reportNumber)) return false;
+      return true;
+    });
+    await writeAll(key, [...compactedIncoming, ...keptExisting]);
+  },
   async clearUserAssessments(userIdentifier?: string | null) {
     const key = await resolveStorageKey(userIdentifier);
     await AsyncStorage.removeItem(key);

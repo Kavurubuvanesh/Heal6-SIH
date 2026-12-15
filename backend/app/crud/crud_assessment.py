@@ -112,14 +112,19 @@ async def get_active_triage_queue(
         if reverify_only and not bool(item.get("reverificationRequested")):
             continue
 
-        # Trim heavy 3D mesh vertices from queue list payload (full chart is loaded via GET /patients/{id})
+        # Trim redundant heavy blobs from queue list payload (full chart is loaded via GET /patients/{id})
         if compact_list:
             item["mesh3d"] = {}
+            for dup_key in ("originalImage", "aiMaskImage", "gradcamHeatmap", "gradcamOverlay"):
+                item[dup_key] = ""
             if isinstance(item.get("actionPlan"), dict):
                 ap_copy = dict(item["actionPlan"])
+                ap_copy.pop("gradcamTelemetry", None)
+                ap_copy.pop("reverifyPhotos", None)
                 if isinstance(ap_copy.get("volumetricMetrology"), dict):
                     vm = dict(ap_copy["volumetricMetrology"])
                     vm.pop("mesh_3d", None)
+                    vm.pop("depth_map_base64", None)
                     ap_copy["volumetricMetrology"] = vm
                 item["actionPlan"] = ap_copy
 
@@ -134,8 +139,8 @@ async def get_active_triage_queue(
 
     if offset > 0:
         queue = queue[offset:]
-    if limit is not None and limit > 0:
-        queue = queue[:limit]
+    effective_limit = 100 if limit is None else max(1, min(int(limit), 250))
+    queue = queue[:effective_limit]
     return queue
 
 

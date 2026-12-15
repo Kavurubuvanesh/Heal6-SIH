@@ -9,6 +9,7 @@ const PROFILE_KEY = '@heal6/profile';
 const LANGUAGE_KEY = '@heal6/language';
 const TUTORIAL_KEY = '@heal6/tutorial_complete';
 const APPOINTMENT_KEY = '@heal6/last_appointment';
+const PUSH_TOKEN_KEY = '@heal6/expo_push_token';
 
 export type Language = 'english' | 'hindi' | 'odia';
 
@@ -61,7 +62,7 @@ export const AppStorage = {
         await SecureStore.deleteItemAsync(SECURE_TOKEN_KEY);
       } catch {}
     }
-    await AsyncStorage.multiRemove([LEGACY_TOKEN_KEY, PROFILE_KEY, APPOINTMENT_KEY]);
+    await AsyncStorage.multiRemove([LEGACY_TOKEN_KEY, PROFILE_KEY, APPOINTMENT_KEY, PUSH_TOKEN_KEY]);
   },
 
   async getProfile(): Promise<UserProfile | null> {
@@ -96,5 +97,21 @@ export const AppStorage = {
 
   async setLastAppointment(data: SavedAppointment) {
     return AsyncStorage.setItem(APPOINTMENT_KEY, JSON.stringify(data));
+  },
+
+  async clearLastAppointment() {
+    return AsyncStorage.removeItem(APPOINTMENT_KEY);
+  },
+
+  async getPushToken(): Promise<string | null> {
+    return AsyncStorage.getItem(PUSH_TOKEN_KEY);
+  },
+
+  async setPushToken(token: string) {
+    return AsyncStorage.setItem(PUSH_TOKEN_KEY, token);
+  },
+
+  async clearPushToken() {
+    return AsyncStorage.removeItem(PUSH_TOKEN_KEY);
   },
 };

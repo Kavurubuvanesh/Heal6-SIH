@@ -10,22 +10,42 @@ function getTodayLocalIso() {
   return `${y}-${m}-${day}`
 }
 
+const TIME_SLOTS = [
+  { label: '09:00 AM', hour24: 9, minute: 0 },
+  { label: '10:00 AM', hour24: 10, minute: 0 },
+  { label: '11:30 AM', hour24: 11, minute: 30 },
+  { label: '02:00 PM', hour24: 14, minute: 0 },
+  { label: '04:00 PM', hour24: 16, minute: 0 },
+]
+
+function isTimeSlotInPastForToday(slotLabel, dateIso, todayIso) {
+  if (dateIso !== todayIso) return false
+  const found = TIME_SLOTS.find((s) => s.label === slotLabel)
+  if (!found) return false
+  const now = new Date()
+  return (found.hour24 * 60 + found.minute) <= (now.getHours() * 60 + now.getMinutes() + 15)
+}
+
 export default function ScheduleModal({ isOpen, onClose, onConfirm, data }) {
   const todayIso = getTodayLocalIso()
-  const [selectedSlot, setSelectedSlot] = useState('urgent_clinic')
+  const isLowRisk = Number(data?.sinbadScore ?? 0) < 2 && Number(data?.ulcerationRisk ?? 0) < 40
+  const [selectedSlot, setSelectedSlot] = useState(() => (isLowRisk ? 'routine_followup' : 'urgent_clinic'))
   const [preferredDate, setPreferredDate] = useState(() => getTodayLocalIso())
   const [preferredTime, setPreferredTime] = useState('10:00 AM')
+  const [clinicalNotes, setClinicalNotes] = useState('')
   const [isBooking, setIsBooking] = useState(false)
   const [bookingError, setBookingError] = useState('')
 
   useEffect(() => {
     if (!isOpen) return
+    setBookingError('')
+    setSelectedSlot(Number(data?.sinbadScore ?? 0) < 2 && Number(data?.ulcerationRisk ?? 0) < 40 ? 'routine_followup' : 'urgent_clinic')
     const onKeyDown = (e) => {
       if (e.key === 'Escape') onClose?.()
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [isOpen, onClose])
+  }, [isOpen, onClose, data?.sinbadScore, data?.ulcerationRisk])
 
   if (!isOpen) return null
 
@@ -67,9 +87,17 @@ export default function ScheduleModal({ isOpen, onClose, onConfirm, data }) {
       setBookingError('Please choose today or a future date for your clinic consultation.')
       return
     }
+    if (isTimeSlotInPastForToday(preferredTime, preferredDate, todayIso)) {
+      setBookingError('That time slot has already passed today. Please pick a later time or tomorrow.')
+      return
+    }
     setIsBooking(true)
     setBookingError('')
     const slotDetails = availableSlots.find(s => s.id === selectedSlot) || availableSlots[0]
+    const combinedNotes = [
+      `Requested from Patient Portal — Triage: ${data?.triageLabel || 'Assessed'}`,
+      clinicalNotes.trim() ? `Patient notes: ${clinicalNotes.trim()}` : '',
+    ].filter(Boolean).join(' | ')
 
     try {
       const saved = await bookPatientAppointment({
@@ -78,7 +106,7 @@ export default function ScheduleModal({ isOpen, onClose, onConfirm, data }) {
         reason: `${slotDetails.title} (${slotDetails.department})`,
         preferredDate,
         preferredTime,
-        notes: `Requested from Patient Portal — Triage: ${data?.triageLabel || 'Assessed'}`
+        notes: combinedNotes
       })
       if (onConfirm) {
         onConfirm({
@@ -214,13 +242,26 @@ export default function ScheduleModal({ isOpen, onClose, onConfirm, data }) {
                 onChange={(e) => setPreferredTime(e.target.value)}
                 className="w-full px-3 py-2.5 rounded-xl border border-slate-300 text-xs font-bold text-slate-800 bg-white focus:outline-none focus:ring-2 focus:ring-teal-500"
               >
-                <option>09:00 AM</option>
-                <option>10:00 AM</option>
-                <option>11:30 AM</option>
-                <option>02:00 PM</option>
-                <option>04:00 PM</option>
+                {TIME_SLOTS.map((slot) => (
+                  <option key={slot.label} value={slot.label} disabled={isTimeSlotInPastForToday(slot.label, preferredDate, todayIso)}>
+                    {slot.label}{isTimeSlotInPastForToday(slot.label, preferredDate, todayIso) ? ' (Past)' : ''}
+                  </option>
+                ))}
               </select>
             </div>
+          </div>
+
+          <div>
+            <label className="text-[11px] font-extrabold text-slate-600 uppercase tracking-wider block mb-1.5">
+              4. Additional Symptoms / Notes (Optional)
+            </label>
+            <textarea
+              rows={2}
+              value={clinicalNotes}
+              onChange={(e) => setClinicalNotes(e.target.value)}
+              placeholder="e.g., Increased swelling, drainage, preferred transport window..."
+              className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-teal-500 resize-none"
+            />
           </div>
 
           <p className="text-[11px] text-slate-500 flex items-center gap-1.5">

@@ -1,7 +1,7 @@
 from typing import Optional, Dict, Any
 from datetime import datetime, timezone
 from pydantic import BaseModel
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
 from fastapi.concurrency import run_in_threadpool
 from app.db.patient_db import (
     execute,
@@ -12,8 +12,12 @@ from app.db.patient_db import (
     resolve_mobile_user_id,
     get_owned_patient_identifiers,
 )
-from app.services.notification_service import notify_patient_clinical_update_sync
+from app.services.notification_service import (
+    notify_clinic_critical_alert_sync,
+    notify_patient_clinical_update_sync,
+)
 from app.core.patient_auth import get_optional_patient_id, get_optional_web_patient_scope
+from app.core.rate_limit import _client_ip
 from app.core.security import (
     assert_patient_identifier_claimable_sync,
     get_current_doctor,
@@ -44,6 +48,7 @@ class AppointmentUpdateRequest(BaseModel):
 async def create_appointment(
     body: AppointmentRequest,
     request: Request,
+    background_tasks: BackgroundTasks,
     user_id: Optional[int] = Depends(get_optional_patient_id),
     web_scope: Optional[Dict[str, Any]] = Depends(get_optional_web_patient_scope),
     doctor: Optional[Dict[str, Any]] = Depends(get_optional_doctor),
@@ -54,6 +59,15 @@ async def create_appointment(
             detail="Authentication required to submit a clinic appointment request.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+    clean_reason = (body.reason or '').strip()[:200]
+    clean_date = (body.preferred_date or '').strip()[:32]
+    clean_time = (body.preferred_time or '').strip()[:32]
+    clean_notes = (body.notes or '').strip()[:1000]
+    if not clean_reason:
+        raise HTTPException(status_code=400, detail="Please enter a clinical reason for the appointment.")
+    if not clean_date:
+        raise HTTPException(status_code=400, detail="Please select a preferred appointment date.")
 
     now = datetime.now(timezone.utc).isoformat()
     resolved_pid = (body.patient_identifier or '').strip()
@@ -92,16 +106,16 @@ async def create_appointment(
             user_id,
             resolved_pid,
             resolved_name,
-            body.reason,
-            body.preferred_date,
-            body.preferred_time or '',
-            body.notes,
+            clean_reason,
+            clean_date,
+            clean_time,
+            clean_notes,
             initial_status,
             now
         )
     )
 
-    combined_text = f"{body.reason} {body.notes}".lower()
+    combined_text = f"{clean_reason} {clean_notes}".lower()
     is_priority = any(k in combined_text for k in ('priority', 'urgent', 'emergency', 'stat', 'ulcer', 'pain', 'infection'))
 
     appointment_event = {
@@ -113,11 +127,11 @@ async def create_appointment(
         'gender': prof.get('gender') or 'Unknown',
         'diabetesType': prof.get('diabetesType') or 'Type 2',
         'phone': prof.get('phone') or '',
-        'reason': body.reason,
-        'preferredDate': body.preferred_date,
-        'preferredTime': body.preferred_time or '',
+        'reason': clean_reason,
+        'preferredDate': clean_date,
+        'preferredTime': clean_time,
         'status': initial_status,
-        'notes': body.notes,
+        'notes': clean_notes,
         'isPriority': is_priority,
         'createdAt': now
     }
@@ -129,18 +143,24 @@ async def create_appointment(
         print(f"⚠️ [EVENT BUS WARNING] Appointment live push notice: {bus_err}")
 
     if doctor is not None and (user_id is not None or resolved_pid):
-        try:
-            slot_txt = f"{body.preferred_date} {body.preferred_time}".strip()
-            await run_in_threadpool(
-                notify_patient_clinical_update_sync,
-                resolved_pid or f"PT-{user_id}",
-                "Clinic Follow-Up Scheduled",
-                f"{doctor.get('name', 'Your clinician')} scheduled a confirmed clinic visit on {slot_txt} ({body.reason}).",
-                {"type": "appointment", "appointmentId": apt_id, "status": initial_status},
-                user_id,
-            )
-        except Exception:
-            pass
+        slot_txt = f"{clean_date} {clean_time}".strip()
+        background_tasks.add_task(
+            notify_patient_clinical_update_sync,
+            resolved_pid or f"PT-{user_id}",
+            "Clinic Follow-Up Scheduled",
+            f"{doctor.get('name', 'Your clinician')} scheduled a confirmed clinic visit on {slot_txt} ({clean_reason}).",
+            {"type": "appointment", "appointmentId": apt_id, "status": initial_status},
+            user_id,
+        )
+    elif is_priority:
+        slot_txt = f"{clean_date} {clean_time}".strip()
+        background_tasks.add_task(
+            notify_clinic_critical_alert_sync,
+            f"Priority Appointment Request — {appointment_event['name']}",
+            f"Patient {appointment_event['name']} ({appointment_event['patientId'] or 'Walk-In'}) requested a priority visit on {slot_txt}: {clean_reason}.",
+            "APPOINTMENT_REQUESTED",
+            appointment_event["patientId"],
+        )
 
     actor_role = "doctor" if doctor else ("patient" if user_id is not None else "web_patient")
     actor_id = doctor["email"] if doctor else (str(user_id) if user_id is not None else resolved_pid)
@@ -149,19 +169,24 @@ async def create_appointment(
         actor_role, actor_id, appointment_event["name"],
         "APPOINTMENT_REQUESTED", "appointment", str(apt_id),
         {"patientId": appointment_event["patientId"], "isPriority": is_priority},
-        request.client.host if request.client else "",
+        _client_ip(request),
     )
 
+    msg = (
+        f"Confirmed clinic visit scheduled for {clean_date}{(' at ' + clean_time) if clean_time else ''}."
+        if doctor is not None
+        else "Your appointment request has been registered and sent live to the clinic for physician confirmation."
+    )
     return {
         'status': initial_status,
         'appointmentId': apt_id,
         'id': apt_id,
         'patientIdentifier': appointment_event['patientId'],
-        'preferredDate': body.preferred_date,
-        'preferredTime': body.preferred_time or '',
+        'preferredDate': clean_date,
+        'preferredTime': clean_time,
         'isPriority': is_priority,
         'appointment': appointment_event,
-        'message': 'Your appointment request has been registered and sent live to the clinic for physician confirmation.'
+        'message': msg
     }
 
 
@@ -194,7 +219,7 @@ async def list_appointments(
     elif doctor is not None and patient_identifier:
         rows = await run_in_threadpool(
             fetchall,
-            'SELECT * FROM appointments WHERE patient_identifier = ? ORDER BY id DESC',
+            'SELECT * FROM appointments WHERE LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?)) ORDER BY id DESC',
             (patient_identifier.strip(),)
         )
     elif doctor is not None:
@@ -247,6 +272,8 @@ def _owns_appointment_sync(existing: Any, user_id: Optional[int], web_scope: Opt
 async def update_appointment(
     appointment_id: int,
     body: AppointmentUpdateRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
     user_id: Optional[int] = Depends(get_optional_patient_id),
     web_scope: Optional[Dict[str, Any]] = Depends(get_optional_web_patient_scope),
     doctor: Optional[Dict[str, Any]] = Depends(get_optional_doctor),
@@ -259,10 +286,16 @@ async def update_appointment(
     if doctor is None and not (await run_in_threadpool(_owns_appointment_sync, existing, user_id, web_scope)):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='You do not have permission to modify this appointment.')
 
-    new_date = body.preferred_date if body.preferred_date is not None else existing['preferred_date']
-    new_time = body.preferred_time if body.preferred_time is not None else (existing['preferred_time'] if 'preferred_time' in existing.keys() else '')
-    new_notes = body.notes if body.notes is not None else existing['notes']
     current_status = (existing['status'] if 'status' in existing.keys() else 'REQUESTED') or 'REQUESTED'
+    if current_status.upper() in ('CANCELLED', 'COMPLETED') and doctor is None:
+        raise HTTPException(status_code=400, detail=f"Cannot modify an appointment that is already {current_status}.")
+
+    new_date = body.preferred_date.strip()[:32] if body.preferred_date is not None else existing['preferred_date']
+    new_time = body.preferred_time.strip()[:32] if body.preferred_time is not None else (existing['preferred_time'] if 'preferred_time' in existing.keys() else '')
+    new_notes = body.notes.strip()[:1000] if body.notes is not None else existing['notes']
+    if not str(new_date or '').strip():
+        raise HTTPException(status_code=400, detail="Preferred date cannot be empty.")
+
     if body.status is not None:
         candidate = body.status.strip().upper()
         if candidate not in _ALLOWED_APPOINTMENT_STATUSES:
@@ -278,9 +311,14 @@ async def update_appointment(
         'UPDATE appointments SET preferred_date = ?, preferred_time = ?, notes = ?, status = ? WHERE id = ?',
         (new_date, new_time, new_notes, new_status, appointment_id)
     )
+    target_uid = existing['user_id'] if 'user_id' in existing.keys() else None
+    target_pid = (existing['patient_identifier'] if 'patient_identifier' in existing.keys() else '') or (f"PT-{target_uid}" if target_uid else '')
+    target_name = existing['patient_name'] if 'patient_name' in existing.keys() else ''
     try:
         await event_bus.broadcast('APPOINTMENT_UPDATED', {
             'id': appointment_id,
+            'patientId': target_pid,
+            'patientName': target_name,
             'status': new_status,
             'preferredDate': new_date,
             'preferredTime': new_time,
@@ -289,63 +327,82 @@ async def update_appointment(
     except Exception:
         pass
     if doctor is not None:
-        try:
-            target_uid = existing['user_id'] if 'user_id' in existing.keys() else None
-            target_pid = existing['patient_identifier'] if 'patient_identifier' in existing.keys() else ''
-            slot_txt = f"{new_date} {new_time}".strip()
-            await run_in_threadpool(
-                notify_patient_clinical_update_sync,
-                str(target_pid or ''),
-                f"Appointment {new_status.title()}",
-                f"Your clinic visit on {slot_txt} is now {new_status}.",
-                {"type": "appointment", "appointmentId": appointment_id, "status": new_status},
-                int(target_uid) if target_uid is not None else None,
-            )
-        except Exception:
-            pass
+        slot_txt = f"{new_date} {new_time}".strip()
+        background_tasks.add_task(
+            notify_patient_clinical_update_sync,
+            str(target_pid or ''),
+            f"Appointment {new_status.title()}",
+            f"Your clinic visit on {slot_txt} is now {new_status}.",
+            {"type": "appointment", "appointmentId": appointment_id, "status": new_status},
+            int(target_uid) if target_uid is not None else None,
+        )
+    actor_role = "doctor" if doctor else ("patient" if user_id is not None else "web_patient")
+    actor_id = doctor["email"] if doctor else (str(user_id) if user_id is not None else (web_scope.get("patient_id") if web_scope else ""))
+    await run_in_threadpool(
+        record_audit_event,
+        actor_role, str(actor_id or ""), str(doctor["name"] if doctor else target_name),
+        "APPOINTMENT_UPDATED", "appointment", str(appointment_id),
+        {"status": new_status, "preferredDate": new_date, "preferredTime": new_time},
+        _client_ip(request),
+    )
     return {'status': new_status, 'appointmentId': appointment_id, 'preferredDate': new_date, 'preferredTime': new_time}
 
 
 @router.delete('/{appointment_id}', summary="Cancel Clinical Appointment")
 async def cancel_appointment(
     appointment_id: int,
+    request: Request,
+    background_tasks: BackgroundTasks,
     user_id: Optional[int] = Depends(get_optional_patient_id),
     web_scope: Optional[Dict[str, Any]] = Depends(get_optional_web_patient_scope),
     doctor: Optional[Dict[str, Any]] = Depends(get_optional_doctor),
 ):
     if doctor is None and user_id is None and web_scope is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required.")
-    existing = await run_in_threadpool(fetchone, 'SELECT id, user_id, patient_identifier, preferred_date, preferred_time FROM appointments WHERE id = ?', (appointment_id,))
+    existing = await run_in_threadpool(fetchone, 'SELECT id, user_id, patient_identifier, patient_name, preferred_date, preferred_time FROM appointments WHERE id = ?', (appointment_id,))
     if not existing:
         raise HTTPException(status_code=404, detail='Appointment not found.')
     if doctor is None and not (await run_in_threadpool(_owns_appointment_sync, existing, user_id, web_scope)):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='You do not have permission to cancel this appointment.')
     await run_in_threadpool(execute, "UPDATE appointments SET status = 'CANCELLED' WHERE id = ?", (appointment_id,))
+    target_uid = existing['user_id'] if 'user_id' in existing.keys() else None
+    target_pid = (existing['patient_identifier'] if 'patient_identifier' in existing.keys() else '') or (f"PT-{target_uid}" if target_uid else '')
+    target_name = existing['patient_name'] if 'patient_name' in existing.keys() else ''
     try:
-        await event_bus.broadcast('APPOINTMENT_UPDATED', {'id': appointment_id, 'status': 'CANCELLED'})
+        await event_bus.broadcast('APPOINTMENT_UPDATED', {
+            'id': appointment_id,
+            'patientId': target_pid,
+            'patientName': target_name,
+            'status': 'CANCELLED',
+        })
     except Exception:
         pass
     if doctor is not None:
-        try:
-            target_uid = existing['user_id'] if 'user_id' in existing.keys() else None
-            target_pid = existing['patient_identifier'] if 'patient_identifier' in existing.keys() else ''
-            slot_txt = f"{existing['preferred_date']} {existing['preferred_time'] or ''}".strip()
-            await run_in_threadpool(
-                notify_patient_clinical_update_sync,
-                str(target_pid or ''),
-                "Appointment Cancelled",
-                f"Your clinic visit scheduled for {slot_txt} was cancelled by the clinic. Open Heal6 to reschedule.",
-                {"type": "appointment", "appointmentId": appointment_id, "status": "CANCELLED"},
-                int(target_uid) if target_uid is not None else None,
-            )
-        except Exception:
-            pass
+        slot_txt = f"{existing['preferred_date']} {existing['preferred_time'] or ''}".strip()
+        background_tasks.add_task(
+            notify_patient_clinical_update_sync,
+            str(target_pid or ''),
+            "Appointment Cancelled",
+            f"Your clinic visit scheduled for {slot_txt} was cancelled by the clinic. Open Heal6 to reschedule.",
+            {"type": "appointment", "appointmentId": appointment_id, "status": "CANCELLED"},
+            int(target_uid) if target_uid is not None else None,
+        )
+    actor_role = "doctor" if doctor else ("patient" if user_id is not None else "web_patient")
+    actor_id = doctor["email"] if doctor else (str(user_id) if user_id is not None else (web_scope.get("patient_id") if web_scope else ""))
+    await run_in_threadpool(
+        record_audit_event,
+        actor_role, str(actor_id or ""), str(doctor["name"] if doctor else target_name),
+        "APPOINTMENT_CANCELLED", "appointment", str(appointment_id),
+        {"patientId": target_pid},
+        _client_ip(request),
+    )
     return {'status': 'CANCELLED', 'appointmentId': appointment_id}
 
 
 @router.get('/doctor', summary="List Clinic Appointments by Date for Doctor")
 async def list_doctor_appointments(
     date: Optional[str] = None,
+    limit: int = Query(default=100, ge=1, le=250),
     doctor: Dict[str, Any] = Depends(get_current_doctor),
 ):
     if date:
@@ -360,8 +417,9 @@ async def list_doctor_appointments(
             LEFT JOIN profiles p ON a.user_id = p.user_id
             WHERE a.preferred_date LIKE ? OR a.preferred_date = ?
             ORDER BY a.id DESC
+            LIMIT ?
             ''',
-            (f"{safe_date}%", safe_date)
+            (f"{safe_date}%", safe_date, limit)
         )
     else:
         rows = await run_in_threadpool(
@@ -373,7 +431,9 @@ async def list_doctor_appointments(
             FROM appointments a
             LEFT JOIN profiles p ON a.user_id = p.user_id
             ORDER BY a.id DESC
-            '''
+            LIMIT ?
+            ''',
+            (limit,)
         )
     return [
         {

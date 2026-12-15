@@ -27,35 +27,68 @@ class EventBus:
         self._redis_enabled = False
 
     async def start_redis_subscriber(self) -> None:
-        """Starts background Redis Pub/Sub fanout listener if REDIS_URL is configured."""
+        """Starts auto-reconnecting background Redis Pub/Sub fanout listener if REDIS_URL is configured."""
         if not settings.REDIS_URL or self._redis_sub_task is not None:
             return
         try:
             import redis.asyncio as aioredis
-            self._redis_pub = aioredis.from_url(settings.REDIS_URL, decode_responses=True)
+            self._redis_pub = aioredis.from_url(
+                settings.REDIS_URL,
+                decode_responses=True,
+                socket_connect_timeout=2.0,
+                socket_timeout=2.0,
+                socket_keepalive=True,
+                health_check_interval=30,
+            )
             await self._redis_pub.ping()
             self._redis_enabled = True
 
             async def _listen_loop():
-                sub_client = aioredis.from_url(settings.REDIS_URL, decode_responses=True)
-                pubsub = sub_client.pubsub()
-                await pubsub.subscribe(_REDIS_CHANNEL)
-                try:
-                    async for raw_msg in pubsub.listen():
-                        if raw_msg and raw_msg.get("type") == "message":
-                            data_str = raw_msg.get("data")
-                            if isinstance(data_str, str):
-                                await self._dispatch_local_json(data_str)
-                except asyncio.CancelledError:
-                    pass
-                except Exception as err:
-                    logger.warning(f"Redis Pub/Sub listener stopped: {err}")
-                finally:
+                backoff_schedule = (1, 2, 5, 15)
+                attempt = 0
+                while True:
+                    sub_client = None
+                    pubsub = None
                     try:
-                        await pubsub.unsubscribe(_REDIS_CHANNEL)
-                        await sub_client.aclose()
-                    except Exception:
-                        pass
+                        sub_client = aioredis.from_url(
+                            settings.REDIS_URL,
+                            decode_responses=True,
+                            socket_connect_timeout=2.0,
+                            socket_keepalive=True,
+                            health_check_interval=30,
+                        )
+                        pubsub = sub_client.pubsub()
+                        await pubsub.subscribe(_REDIS_CHANNEL)
+                        self._redis_enabled = True
+                        attempt = 0
+                        async for raw_msg in pubsub.listen():
+                            if raw_msg and raw_msg.get("type") == "message":
+                                data_str = raw_msg.get("data")
+                                if isinstance(data_str, str):
+                                    await self._dispatch_local_json(data_str)
+                        raise ConnectionError("Redis Pub/Sub stream ended unexpectedly")
+                    except asyncio.CancelledError:
+                        break
+                    except Exception as err:
+                        self._redis_enabled = False
+                        delay = backoff_schedule[min(attempt, len(backoff_schedule) - 1)]
+                        attempt += 1
+                        logger.warning(f"Redis Pub/Sub listener reconnecting in {delay}s: {err}")
+                        try:
+                            await asyncio.sleep(delay)
+                        except asyncio.CancelledError:
+                            break
+                    finally:
+                        try:
+                            if pubsub is not None:
+                                await pubsub.unsubscribe(_REDIS_CHANNEL)
+                        except Exception:
+                            pass
+                        try:
+                            if sub_client is not None:
+                                await sub_client.aclose()
+                        except Exception:
+                            pass
 
             self._redis_sub_task = asyncio.create_task(_listen_loop())
             logger.info("EventBus Redis Pub/Sub multi-worker fanout enabled.")

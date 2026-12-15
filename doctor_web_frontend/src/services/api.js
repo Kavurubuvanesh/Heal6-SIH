@@ -53,6 +53,21 @@ export function getAuthHeaders(extra = {}) {
   return headers
 }
 
+export async function fetchWithTimeout(url, options = {}, timeoutMs = 20000) {
+  const controller = new AbortController()
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetch(url, { ...options, signal: controller.signal })
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new Error('Request timed out — please check your clinic network connection.')
+    }
+    throw err
+  } finally {
+    clearTimeout(timeoutId)
+  }
+}
+
 /**
  * Fetch detailed backend health status (database, modelsReady, storage)
  */
@@ -106,7 +121,7 @@ export async function fetchPatientQueue(params = {}) {
     const queryStr = qs.toString()
     const url = `${API_BASE_URL}/api/v1/patients/queue${queryStr ? `?${queryStr}` : ''}`
 
-    const response = await fetch(url, { headers: getAuthHeaders() })
+    const response = await fetchWithTimeout(url, { headers: getAuthHeaders() }, 20000)
     if (!response.ok) {
       const msg = await extractApiError(response, `Server returned ${response.status}`)
       throw new Error(msg)
@@ -133,7 +148,7 @@ export async function fetchPatientQueue(params = {}) {
 export async function fetchDoctorAppointments(date = null) {
   try {
     const url = date ? `${API_BASE_URL}/api/v1/appointments/doctor?date=${encodeURIComponent(date)}` : `${API_BASE_URL}/api/v1/appointments/doctor`
-    const response = await fetch(url, { headers: getAuthHeaders() })
+    const response = await fetchWithTimeout(url, { headers: getAuthHeaders() }, 15000)
     if (!response.ok) {
       if (response.status === 401) notifyAuthExpired()
       return { success: false, data: [] }
@@ -330,9 +345,9 @@ export async function confirmDoctorPasswordReset(email, code, newPassword) {
 
 export async function fetchPatientById(patientId) {
   try {
-    const response = await fetch(`${API_BASE_URL}/api/v1/patients/${encodeURIComponent(patientId)}`, {
+    const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/patients/${encodeURIComponent(patientId)}`, {
       headers: getAuthHeaders(),
-    })
+    }, 20000)
     if (!response.ok) {
       const msg = await extractApiError(response, `HTTP ${response.status}`)
       return { success: false, data: null, error: msg }
@@ -422,11 +437,11 @@ export async function analyzeWoundWithBackend({
  * Physician Validation / Verification of a Patient Case
  */
 export async function verifyPatientReport(patientId, payload) {
-  const response = await fetch(`${API_BASE_URL}/api/v1/patients/${encodeURIComponent(patientId)}/verify`, {
+  const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/patients/${encodeURIComponent(patientId)}/verify`, {
     method: 'POST',
     headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload)
-  })
+  }, 25000)
 
   if (!response.ok) {
     const msg = await extractApiError(response, `Sign-off failed (HTTP ${response.status})`)
@@ -500,18 +515,19 @@ export function calculateLocalSinbadScore({
  */
 export async function fetchFhirBundle(identifier) {
   try {
-    const headers = {}
-    const token = getAuthToken()
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`
+    const response = await fetchWithTimeout(
+      `${API_BASE_URL}/api/v1/fhir/Bundle/${encodeURIComponent(identifier)}`,
+      { headers: getAuthHeaders() },
+      25000
+    )
+    if (!response.ok) {
+      const msg = await extractApiError(response, `Could not load FHIR Bundle (HTTP ${response.status})`)
+      throw new Error(msg)
     }
-
-    const response = await fetch(`${API_BASE_URL}/api/v1/fhir/Bundle/${identifier}`, { headers })
-    if (!response.ok) throw new Error(`HTTP ${response.status}`)
     const data = await response.json()
     return { success: true, data }
   } catch (error) {
-    console.warn('[Heal6 FHIR] Could not fetch live FHIR bundle, synthesizing fallback:', error)
+    console.warn('[Heal6 FHIR] Could not fetch live FHIR bundle:', error)
     return { success: false, error: error.message }
   }
 }
@@ -520,7 +536,7 @@ export async function fetchFhirBundle(identifier) {
  * Get direct download URL for HL7 FHIR R4 Bundle JSON
  */
 export function getFhirDownloadUrl(identifier) {
-  return `${API_BASE_URL}/api/v1/fhir/Bundle/${identifier}/download`
+  return `${API_BASE_URL}/api/v1/fhir/Bundle/${encodeURIComponent(identifier)}/download`
 }
 
 /**
@@ -765,13 +781,14 @@ export async function dispatchVascularReferral(patientId, payload) {
   const token = getAuthToken()
   if (token) headers['Authorization'] = `Bearer ${token}`
 
-  const response = await fetch(
+  const response = await fetchWithTimeout(
     `${API_BASE_URL}/api/v1/patients/${encodeURIComponent(patientId)}/referrals`,
     {
       method: 'POST',
       headers,
       body: JSON.stringify(payload)
-    }
+    },
+    20000
   )
   if (!response.ok) {
     const msg = await extractApiError(response, `Referral dispatch failed (HTTP ${response.status})`)
@@ -816,13 +833,14 @@ export async function fetchPatientHistory(patientId, limit = 30) {
  */
 export async function updateDoctorAppointment(appointmentId, payload) {
   const headers = { 'Content-Type': 'application/json', ...getAuthHeaders() }
-  const response = await fetch(
+  const response = await fetchWithTimeout(
     `${API_BASE_URL}/api/v1/appointments/${encodeURIComponent(appointmentId)}`,
     {
       method: 'PATCH',
       headers,
       body: JSON.stringify(payload)
-    }
+    },
+    20000
   )
   if (!response.ok) {
     const msg = await extractApiError(response, `Appointment update failed (HTTP ${response.status})`)
@@ -842,7 +860,7 @@ export async function createDoctorAppointment({
   preferredTime = '10:00 AM',
   notes = ''
 }) {
-  const response = await fetch(`${API_BASE_URL}/api/v1/appointments`, {
+  const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/appointments`, {
     method: 'POST',
     headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({
@@ -853,7 +871,7 @@ export async function createDoctorAppointment({
       preferred_time: preferredTime,
       notes
     })
-  })
+  }, 20000)
   if (!response.ok) {
     const msg = await extractApiError(response, `Could not book follow-up (HTTP ${response.status})`)
     throw new Error(msg)

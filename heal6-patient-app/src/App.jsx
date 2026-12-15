@@ -24,6 +24,7 @@ import {
   fetchFreshImageLink,
   fetchPatientAppointments,
   cancelPatientAppointment,
+  reschedulePatientAppointment,
   setPatientSessionToken,
   lookupWalkinReport,
   loginPatientAccount,
@@ -32,6 +33,9 @@ import {
   confirmPatientPasswordReset,
   logoutPatientWebSession,
   fetchAuthenticatedReports,
+  fetchAuthenticatedReportDetail,
+  fetchPatientProfile,
+  fetchServerFhirBundle,
   saveActiveWebReportState,
   loadActiveWebReportState,
   clearActiveWebReportState,
@@ -95,6 +99,7 @@ export default function App() {
     age: "",
     gender: "Male",
     diabetesType: "Type 2 Diabetes",
+    hba1c: "",
     isHindfoot: false,
     hasIschemia: false,
     hasNeuropathy: false,
@@ -145,11 +150,33 @@ export default function App() {
   const [recoveryError, setRecoveryError] = useState('')
   const [webAccountUser, setWebAccountUser] = useState(() => getSavedWebPatientUser())
   const [accountReports, setAccountReports] = useState([])
+  const [loadingReportDetail, setLoadingReportDetail] = useState(false)
   const [copiedCode, setCopiedCode] = useState(false)
   const [isRefreshingStatus, setIsRefreshingStatus] = useState(false)
   const [confirmNewScanOpen, setConfirmNewScanOpen] = useState(false)
   const [cloudUploadError, setCloudUploadError] = useState('')
   const [inlineNotice, setInlineNotice] = useState(null) // { type: 'info' | 'error' | 'success', text: string }
+  const submitAbortRef = useRef(null)
+
+  const applyProfilePrefill = (prof) => {
+    if (!prof || typeof prof !== 'object') return
+    setFormData((prev) => ({
+      ...prev,
+      name: prof.name && String(prof.name).trim() ? String(prof.name).trim() : prev.name,
+      age: prof.age !== undefined && prof.age !== null && String(prof.age).trim() ? String(prof.age).trim() : prev.age,
+      gender: prof.gender && String(prof.gender).trim() ? String(prof.gender).trim() : prev.gender,
+      diabetesType: prof.diabetesType && String(prof.diabetesType).trim() ? String(prof.diabetesType).trim() : prev.diabetesType,
+      hba1c: prof.hba1c && String(prof.hba1c).trim() ? String(prof.hba1c).trim() : prev.hba1c,
+    }))
+  }
+
+  const prefilledAccountRef = useRef(null)
+  useEffect(() => {
+    const email = webAccountUser?.email || ''
+    if (!email || appState !== 'intake' || prefilledAccountRef.current === email) return
+    prefilledAccountRef.current = email
+    fetchPatientProfile().then(applyProfilePrefill).catch(() => {})
+  }, [webAccountUser, appState])
 
   const showNotice = (type, text) => {
     setInlineNotice({ type, text })
@@ -320,6 +347,25 @@ export default function App() {
     setAppState('report')
   }
 
+  const openAccountReportDetail = async (summaryRep) => {
+    if (!summaryRep) return
+    const repNum = summaryRep.reportNumber || summaryRep.report_number
+    if (!repNum) {
+      openRecoveredReport(summaryRep)
+      return
+    }
+    setLoadingReportDetail(true)
+    setRecoveryError('')
+    try {
+      const full = await fetchAuthenticatedReportDetail(repNum)
+      openRecoveredReport(full || summaryRep)
+    } catch {
+      openRecoveredReport(summaryRep)
+    } finally {
+      setLoadingReportDetail(false)
+    }
+  }
+
   const handleLookupWalkinReport = async (e) => {
     e.preventDefault()
     setRecoveryError('')
@@ -359,6 +405,7 @@ export default function App() {
       sessionStorage.removeItem('heal6_web_patient_id')
       setWebAccountUser(authRes.user || null)
       setLoginPassword('')
+      fetchPatientProfile().then(applyProfilePrefill).catch(() => {})
       const reports = await fetchAuthenticatedReports()
       setAccountReports(reports)
       if (reports.length === 0) {
@@ -480,6 +527,7 @@ export default function App() {
       age: "",
       gender: "Male",
       diabetesType: "Type 2 Diabetes",
+      hba1c: "",
       isHindfoot: false,
       hasIschemia: false,
       hasNeuropathy: false,
@@ -645,6 +693,26 @@ export default function App() {
     setConfirmedAppointment(prev => (prev && (prev.rawId === rawId || prev.id === `APPT-${rawId}`) ? { ...prev, status: 'CANCELLED' } : prev))
   }
 
+  const handleReschedulePatientAppointment = async (rawId, { preferredDate, preferredTime, notes }) => {
+    const updated = await reschedulePatientAppointment(rawId, { preferredDate, preferredTime, notes })
+    const nextDate = updated?.preferredDate || preferredDate
+    const nextTime = updated?.preferredTime || preferredTime
+    const nextStatus = updated?.status || 'RESCHEDULED'
+    const nextTimeText = `${nextDate || 'TBD'}${nextTime ? ` at ${nextTime}` : ''}`
+    setAppointmentsList((prev) =>
+      prev.map((a) =>
+        a.id === rawId || a.rawId === rawId
+          ? { ...a, preferredDate: nextDate, preferredTime: nextTime, timeText: nextTimeText, notes: updated?.notes ?? notes, status: nextStatus }
+          : a
+      )
+    )
+    setConfirmedAppointment((prev) =>
+      prev && (prev.rawId === rawId || prev.id === `APPT-${rawId}`)
+        ? { ...prev, preferredDate: nextDate, preferredTime: nextTime, timeText: nextTimeText, status: nextStatus }
+        : prev
+    )
+  }
+
   // --- HANDLERS ---
   const handleInputChange = (e) => {
     const { name, value, type, checked } = e.target
@@ -706,11 +774,55 @@ export default function App() {
     setImagePreview(null)
   }
 
-  const handleExportFhir = () => {
+  const handleExportFhir = async () => {
+    if (aiReport?.queuedWithoutEdgeAi) {
+      showNotice('info', 'FHIR R4 export is available once your queued screening syncs with the cloud AI.')
+      return
+    }
+    const escapeXml = (str) =>
+      String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;')
+    const normalizeFhirGender = (raw) => {
+      const g = String(raw || '').trim().toLowerCase()
+      if (g === 'male' || g === 'm') return 'male'
+      if (g === 'female' || g === 'f') return 'female'
+      if (g === 'other' || g === 'non-binary' || g === 'nonbinary') return 'other'
+      return 'unknown'
+    }
+
+    const currentId = reportMetadata.id || aiReport?.patient_id || aiReport?.patientIdentifier || `DFU-${Math.floor(1000 + Math.random() * 9000)}`
+    const downloadBundle = (bundleObj) => {
+      const blob = new Blob([JSON.stringify(bundleObj, null, 2)], { type: 'application/fhir+json' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `Heal6_FHIR_R4_${currentId}.json`
+      document.body.appendChild(a)
+      a.click()
+      document.body.removeChild(a)
+      URL.revokeObjectURL(url)
+    }
+
+    if (isOnline && !patientData.isOfflineEdge) {
+      try {
+        const lookupId = aiReport?.reportNumber || aiReport?.report_number || reportMetadata.id || aiReport?.patient_id
+        const serverBundle = lookupId ? await fetchServerFhirBundle(lookupId) : null
+        if (serverBundle && serverBundle.resourceType === 'Bundle') {
+          downloadBundle(serverBundle)
+          return
+        }
+      } catch {
+        // Fall through to client synthesis if server unreachable
+      }
+    }
+
     const currentArea = parseFloat(aiReport?.woundAreaCm2 ?? aiReport?.aiDiagnostics?.calculatedAreaCm2 ?? aiReport?.ai_diagnostics?.calculated_area_cm2 ?? 0.0)
     const sinbadScore = aiReport?.sinbadBreakdown?.totalScore ?? aiReport?.calculatedSinbad ?? 0
     const triageLabel = aiReport?.triageLevel ?? aiReport?.riskLevel ?? aiReport?.triageCategory ?? "LOW RISK"
-    const currentId = reportMetadata.id || `DFU-${Math.floor(1000 + Math.random() * 9000)}`
     const isVerified = Boolean(aiReport?.verifiedByDoctor)
     const fhirStatus = isVerified ? "final" : "preliminary"
     const nowIso = new Date().toISOString()
@@ -773,7 +885,7 @@ export default function App() {
           section: [
             {
               title: "Wound Measurements & Clinical Summary",
-              text: { status: "generated", div: `<div>${triageLabel}</div>` },
+              text: { status: "generated", div: `<div xmlns="http://www.w3.org/1999/xhtml">${escapeXml(triageLabel)}</div>` },
               entry: sectionRefs
             }
           ]
@@ -785,7 +897,7 @@ export default function App() {
           resourceType: "Patient",
           id: currentId,
           name: [{ text: formData.name || "Walk-In Patient" }],
-          gender: (formData.gender || "unknown").toLowerCase(),
+          gender: normalizeFhirGender(formData.gender),
           extension: [{ url: "https://heal6.health/fhir/StructureDefinition/diabetes-type", valueString: formData.diabetesType }]
         }
       },
@@ -892,15 +1004,7 @@ export default function App() {
       entry: entries
     }
 
-    const blob = new Blob([JSON.stringify(fhirBundle, null, 2)], { type: 'application/json' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `Heal6_FHIR_R4_${currentId}.json`
-    document.body.appendChild(a)
-    a.click()
-    document.body.removeChild(a)
-    URL.revokeObjectURL(url)
+    downloadBundle(fhirBundle)
   }
 
   const runOfflineEdgeScreening = async () => {
@@ -930,7 +1034,8 @@ export default function App() {
         patientAge: formData.age,
         patientGender: formData.gender,
         diabetesType: formData.diabetesType,
-        patientId: generatedPatientId
+        patientId: generatedPatientId,
+        onProgress: (msg) => setAnalyzingStatus(typeof msg === 'string' ? msg : (msg?.message || 'Running on-device screening...'))
       })
       await saveOfflineAssessment(edgeResult, imageFile, cropData)
       const updatedCount = await getPendingSyncCount()
@@ -956,7 +1061,7 @@ export default function App() {
           id: generatedPatientId,
           patient_id: generatedPatientId,
           patientName: formData.name,
-          patientAge: Number(formData.age) || 58,
+          patientAge: Number(formData.age) || 0,
           patientGender: formData.gender,
           diabetesType: formData.diabetesType,
           locationLabel: formData.isHindfoot ? 'Right Plantar Hindfoot / Heel' : 'Forefoot / Plantar',
@@ -1033,6 +1138,12 @@ export default function App() {
 
     // 2. Cloud Inference — on transient 4G failure, let the user Retry Cloud Upload FIRST instead of blindly downloading 143 MB ONNX weights
     setAnalyzingStatus("Submitting your screening securely to Heal6 Clinic AI...")
+    const abortCtrl = new AbortController()
+    submitAbortRef.current = abortCtrl
+    const idempotencyKey =
+      typeof crypto !== 'undefined' && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `web-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
     try {
       const clinicalDataPayload = {
         id: generatedPatientId,
@@ -1041,6 +1152,7 @@ export default function App() {
         age: formData.age,
         gender: formData.gender,
         diabetesType: formData.diabetesType,
+        hba1c: formData.hba1c || "Not recorded",
         isHindfoot: formData.isHindfoot,
         hasIschemia: formData.hasIschemia,
         hasNeuropathy: formData.hasNeuropathy,
@@ -1051,7 +1163,10 @@ export default function App() {
         cropData
       }
 
-      const response = await submitPatientDiagnostic(imageFile, clinicalDataPayload)
+      const response = await submitPatientDiagnostic(imageFile, clinicalDataPayload, {
+        signal: abortCtrl.signal,
+        idempotencyKey,
+      })
       setAiReport(response)
 
       const resolvedId =
@@ -1071,6 +1186,11 @@ export default function App() {
 
       setAppState('report')
     } catch (cloudError) {
+      if (cloudError?.isCancelled || cloudError?.name === 'AbortError') {
+        showNotice('info', 'Upload cancelled. You can retry whenever ready.')
+        setAppState('intake')
+        return
+      }
       // NEVER fall back to Edge AI when the server explicitly rejected the image (HTTP 400/413/422 quality/validation failure)
       const status = cloudError?.status
       if (status && status >= 400 && status < 500 && status !== 408 && status !== 429) {
@@ -1084,6 +1204,8 @@ export default function App() {
         'Could not reach the Heal6 cloud server right now. Check your 4G/Wi-Fi signal to retry, or run a preliminary offline screening.'
       )
       setAppState('intake')
+    } finally {
+      submitAbortRef.current = null
     }
   }
 
@@ -1835,8 +1957,9 @@ export default function App() {
                           <button
                             key={rep.reportNumber || rep.assessmentId}
                             type="button"
-                            onClick={() => openRecoveredReport(rep)}
-                            className="w-full text-left p-3 rounded-xl border border-slate-200 hover:border-teal-400 hover:bg-teal-50/40 transition-colors cursor-pointer flex items-center justify-between gap-2"
+                            disabled={loadingReportDetail}
+                            onClick={() => openAccountReportDetail(rep)}
+                            className="w-full text-left p-3 rounded-xl border border-slate-200 hover:border-teal-400 hover:bg-teal-50/40 disabled:opacity-60 transition-colors cursor-pointer flex items-center justify-between gap-2"
                           >
                             <div>
                               <div className="text-xs font-mono font-bold text-slate-900">{rep.reportNumber}</div>
@@ -1844,7 +1967,7 @@ export default function App() {
                                 {rep.generatedAt ? new Date(rep.generatedAt).toLocaleDateString() : ''} · {rep.riskLevel || rep.triageLevel}
                               </div>
                             </div>
-                            <span className="text-[11px] font-bold text-teal-700">Open →</span>
+                            <span className="text-[11px] font-bold text-teal-700">{loadingReportDetail ? 'Loading…' : 'Open →'}</span>
                           </button>
                         ))}
                       </div>
@@ -2057,6 +2180,21 @@ export default function App() {
         <div className="animate-spin rounded-full h-16 w-16 border-t-4 border-b-4 border-teal-500 mb-6 shadow-[0_0_20px_#14b8a6]"></div>
         <h2 className="text-2xl font-semibold text-white tracking-wide">Analyzing Telemetry...</h2>
         <p className="text-teal-400 mt-3 opacity-90 text-sm font-mono max-w-md">{analyzingStatus}</p>
+        {isOnline && (
+          <button
+            type="button"
+            onClick={() => {
+              if (submitAbortRef.current) {
+                submitAbortRef.current.abort()
+              } else {
+                setAppState('intake')
+              }
+            }}
+            className="mt-6 px-4 py-2 rounded-xl border border-slate-700 text-slate-300 hover:text-white hover:border-slate-500 text-xs font-bold transition-colors cursor-pointer"
+          >
+            Cancel Upload
+          </button>
+        )}
       </div>
     )
   }
@@ -2074,9 +2212,18 @@ export default function App() {
         isOfflineEdge={patientData.isOfflineEdge}
         pendingSyncCount={pendingSyncCount}
         onSyncNow={handleManualSync}
-        onExportFhir={handleExportFhir}
+        onExportFhir={!aiReport?.queuedWithoutEdgeAi ? handleExportFhir : undefined}
         pdfUrl={aiReport?.pdfUrl || aiReport?.pdf_url}
         onDownloadPdf={handleDownloadOfficialPdf}
+        webAccountUser={webAccountUser}
+        onOpenMyReports={() => {
+          setRecoveryTab('account')
+          setIsRecoveryModalOpen(true)
+          if (webAccountUser) {
+            fetchAuthenticatedReports().then(setAccountReports).catch(() => {})
+          }
+        }}
+        onSignOut={handleWebAccountSignOut}
       />
 
       {inlineNotice && (
@@ -2190,6 +2337,7 @@ export default function App() {
               onOpenAppt={() => setIsAppointmentOpen(true)}
               data={patientData}
               recommendation={aiReport?.clinicalProtocol?.recommendation || aiReport?.clinical_protocol?.recommendation}
+              hasActiveConsult={appointmentsList.some((a) => String(a.status || '').toUpperCase() !== 'CANCELLED')}
             />
           </div>
         </div>
@@ -2225,6 +2373,7 @@ export default function App() {
         appointment={confirmedAppointment}
         appointments={appointmentsList}
         onCancelAppointment={handleCancelPatientAppointment}
+        onRescheduleAppointment={handleReschedulePatientAppointment}
       />
       <ReverifyModal
         isOpen={isReverifyOpen}

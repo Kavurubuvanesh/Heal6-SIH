@@ -40,15 +40,26 @@ function parseIcsWindow(preferredDate, preferredTime, timeText) {
 function getStatusBadgeClass(status) {
   const s = String(status || 'REQUESTED').toUpperCase()
   if (s === 'CONFIRMED') return 'bg-emerald-600 text-white'
+  if (s === 'RESCHEDULED') return 'bg-sky-600 text-white'
   if (s === 'COMPLETED') return 'bg-teal-700 text-white'
   if (s === 'CANCELLED') return 'bg-rose-600 text-white'
   return 'bg-amber-500 text-white'
 }
 
-export default function AppointmentModal({ isOpen, onClose, data, appointment, appointments = [], onCancelAppointment }) {
+function getTodayLocalIso() {
+  const d = new Date()
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
+export default function AppointmentModal({ isOpen, onClose, data, appointment, appointments = [], onCancelAppointment, onRescheduleAppointment }) {
+  const todayIso = getTodayLocalIso()
   const [toast, setToast] = useState(null) // { type: 'success' | 'error', text: string }
   const [cancellingId, setCancellingId] = useState(null)
   const [confirmCancelId, setConfirmCancelId] = useState(null)
+  const [reschedId, setReschedId] = useState(null)
+  const [reschedDate, setReschedDate] = useState(todayIso)
+  const [reschedTime, setReschedTime] = useState('10:00 AM')
+  const [reschedSaving, setReschedSaving] = useState(false)
 
   useEffect(() => {
     if (!isOpen) return
@@ -118,6 +129,24 @@ export default function AppointmentModal({ isOpen, onClose, data, appointment, a
     }
   }
 
+  const handleReschedule = async (rawId) => {
+    if (!onRescheduleAppointment || !rawId) return
+    if (!reschedDate || reschedDate < todayIso) {
+      showToast('error', 'Choose today or a future date when rescheduling.')
+      return
+    }
+    setReschedSaving(true)
+    try {
+      await onRescheduleAppointment(rawId, { preferredDate: reschedDate, preferredTime: reschedTime })
+      setReschedId(null)
+      showToast('success', `Appointment rescheduled to ${reschedDate} at ${reschedTime}.`)
+    } catch (err) {
+      showToast('error', err?.message || 'Could not reschedule appointment. Please try again.')
+    } finally {
+      setReschedSaving(false)
+    }
+  }
+
   return (
     <div
       role="dialog"
@@ -138,7 +167,9 @@ export default function AppointmentModal({ isOpen, onClose, data, appointment, a
             <div>
               <h3 className="font-extrabold text-base tracking-tight">Clinic Appointment Status</h3>
               <p className="text-xs text-teal-200">
-                {appointment ? `Ref ID: ${appointment.id}` : 'No active request in this session'}
+                {activeList.length > 0
+                  ? `${activeList.length} appointment record(s) · Latest Ref: ${activeList[0].id}`
+                  : 'No active request in this session'}
               </p>
             </div>
           </div>
@@ -200,42 +231,97 @@ export default function AppointmentModal({ isOpen, onClose, data, appointment, a
                     </div>
 
                     {!isCancelled && (
-                      <div className="flex flex-wrap gap-2 pt-1">
-                        <button
-                          onClick={() => downloadIcsCalendar(appt)}
-                          className="flex-1 py-2 px-3 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer"
-                        >
-                          <CalendarPlus weight="bold" className="text-base text-teal-600" />
-                          <span>Add to Calendar (.ics)</span>
-                        </button>
-                        {!isCompleted && rawId && onCancelAppointment && (
-                          confirmCancelId === rawId ? (
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => handleCancel(rawId)}
-                                disabled={cancellingId === rawId}
-                                className="py-2 px-3 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold cursor-pointer disabled:opacity-50"
-                              >
-                                {cancellingId === rawId ? 'Cancelling...' : 'Confirm Cancel'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setConfirmCancelId(null)}
-                                className="py-2 px-2.5 bg-slate-100 text-slate-700 rounded-xl text-xs font-bold cursor-pointer"
-                              >
-                                Keep
-                              </button>
-                            </div>
-                          ) : (
+                      <div className="space-y-2 pt-1">
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            onClick={() => downloadIcsCalendar(appt)}
+                            className="flex-1 py-2 px-3 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+                          >
+                            <CalendarPlus weight="bold" className="text-base text-teal-600" />
+                            <span>Add to Calendar (.ics)</span>
+                          </button>
+                          {!isCompleted && rawId && onRescheduleAppointment && (
                             <button
                               type="button"
-                              onClick={() => setConfirmCancelId(rawId)}
-                              className="py-2 px-3 bg-white border border-rose-300 hover:bg-rose-50 text-rose-700 rounded-xl text-xs font-bold transition-all cursor-pointer"
+                              onClick={() => {
+                                if (reschedId === rawId) {
+                                  setReschedId(null)
+                                } else {
+                                  setReschedId(rawId)
+                                  setReschedDate(appt.preferredDate && appt.preferredDate >= todayIso ? appt.preferredDate : todayIso)
+                                  setReschedTime(appt.preferredTime || '10:00 AM')
+                                }
+                              }}
+                              className="py-2 px-3 bg-white border border-teal-300 hover:bg-teal-50 text-teal-800 rounded-xl text-xs font-bold transition-all cursor-pointer"
                             >
-                              Cancel Request
+                              {reschedId === rawId ? 'Close' : 'Reschedule'}
                             </button>
-                          )
+                          )}
+                          {!isCompleted && rawId && onCancelAppointment && (
+                            confirmCancelId === rawId ? (
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleCancel(rawId)}
+                                  disabled={cancellingId === rawId}
+                                  className="py-2 px-3 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold cursor-pointer disabled:opacity-50"
+                                >
+                                  {cancellingId === rawId ? 'Cancelling...' : 'Confirm Cancel'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmCancelId(null)}
+                                  className="py-2 px-2.5 bg-slate-100 text-slate-700 rounded-xl text-xs font-bold cursor-pointer"
+                                >
+                                  Keep
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmCancelId(rawId)}
+                                className="py-2 px-3 bg-white border border-rose-300 hover:bg-rose-50 text-rose-700 rounded-xl text-xs font-bold transition-all cursor-pointer"
+                              >
+                                Cancel Request
+                              </button>
+                            )
+                          )}
+                        </div>
+                        {reschedId === rawId && (
+                          <div className="p-3 rounded-xl bg-white border border-teal-200 grid grid-cols-1 sm:grid-cols-3 gap-2 items-end">
+                            <div>
+                              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">New Date</label>
+                              <input
+                                type="date"
+                                min={todayIso}
+                                value={reschedDate}
+                                onChange={(e) => setReschedDate(e.target.value)}
+                                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs font-bold text-slate-800"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">New Time</label>
+                              <select
+                                value={reschedTime}
+                                onChange={(e) => setReschedTime(e.target.value)}
+                                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs font-bold text-slate-800 bg-white"
+                              >
+                                <option>09:00 AM</option>
+                                <option>10:00 AM</option>
+                                <option>11:30 AM</option>
+                                <option>02:00 PM</option>
+                                <option>04:00 PM</option>
+                              </select>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleReschedule(rawId)}
+                              disabled={reschedSaving}
+                              className="py-2 px-3 bg-teal-600 hover:bg-teal-700 text-white rounded-lg text-xs font-bold cursor-pointer disabled:opacity-50"
+                            >
+                              {reschedSaving ? 'Saving...' : 'Save New Time'}
+                            </button>
+                          </div>
                         )}
                       </div>
                     )}

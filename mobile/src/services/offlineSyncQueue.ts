@@ -1,5 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Platform } from 'react-native';
+import { File, Paths } from 'expo-file-system';
 import * as ImageManipulator from 'expo-image-manipulator';
 import { apiClient, checkBackendHealth } from '../api/client';
 import { ScreeningService } from '../api/screeningService';
@@ -38,10 +39,33 @@ export interface PendingAppointmentItem {
   patientName?: string;
   reason: string;
   preferredDate: string;
+  preferredTime?: string;
   notes: string;
   queuedAt: string;
   attempts: number;
   lastError?: string;
+}
+
+async function materializeDataUriToTempFile(
+  dataUri: string
+): Promise<{ uri: string; cleanup: () => void }> {
+  const base64Body = dataUri.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, '');
+  const tempFile = new File(
+    Paths.cache,
+    `heal6_retry_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.jpg`
+  );
+  tempFile.create({ intermediates: true, overwrite: true });
+  await tempFile.write(base64Body, { encoding: 'base64' });
+  return {
+    uri: tempFile.uri,
+    cleanup: () => {
+      try {
+        tempFile.delete();
+      } catch {
+        // ignore cleanup failure
+      }
+    },
+  };
 }
 
 export interface PendingSyncCounts {
@@ -153,6 +177,7 @@ export const OfflineSyncQueue = {
     patientName?: string;
     reason: string;
     preferredDate: string;
+    preferredTime?: string;
     notes: string;
   }): Promise<PendingAppointmentItem> {
     const scope = await resolveScope(input.userEmail);
@@ -166,6 +191,7 @@ export const OfflineSyncQueue = {
       patientName: input.patientName,
       reason: input.reason,
       preferredDate: input.preferredDate,
+      preferredTime: input.preferredTime,
       notes: input.notes,
       queuedAt: new Date().toISOString(),
       attempts: 0,
@@ -174,6 +200,16 @@ export const OfflineSyncQueue = {
     const next = [item, ...existing].slice(0, 20);
     await writeList(key, next);
     return item;
+  },
+
+  async removePendingAppointment(id: string, userEmail?: string | null): Promise<void> {
+    const scope = await resolveScope(userEmail);
+    const key = `${PENDING_APPTS_PREFIX}${scope}`;
+    const existing = await readList<PendingAppointmentItem>(key);
+    await writeList(
+      key,
+      existing.filter((item) => item.id !== id)
+    );
   },
 
   async getPendingScans(userEmail?: string | null): Promise<PendingScanItem[]> {
@@ -260,19 +296,38 @@ export const OfflineSyncQueue = {
               cropData: scan.cropData,
               latitude: scan.latitude,
               longitude: scan.longitude,
+              idempotencyKey: scan.id,
             });
           } catch (primaryErr: any) {
-            // If ephemeral camera cache URI was evicted by the OS and we saved a fallback snapshot, retry with it
+            // If ephemeral camera cache URI was evicted by the OS and we saved a fallback snapshot, retry with a real temp file:// URI
             const primaryStatus = primaryErr?.response?.status;
             if (!primaryStatus && scan.fallbackBase64) {
-              result = await ScreeningService.submit({
-                patientIdentifier: scan.patientIdentifier,
-                image: { uri: scan.fallbackBase64, type: 'image/jpeg', name: 'foot_scan.jpg' },
-                clinicalData: scan.clinicalData,
-                cropData: scan.cropData,
-                latitude: scan.latitude,
-                longitude: scan.longitude,
-              });
+              if (Platform.OS !== 'web' && scan.fallbackBase64.startsWith('data:')) {
+                const materialized = await materializeDataUriToTempFile(scan.fallbackBase64);
+                try {
+                  result = await ScreeningService.submit({
+                    patientIdentifier: scan.patientIdentifier,
+                    image: { uri: materialized.uri, type: 'image/jpeg', name: 'foot_scan.jpg' },
+                    clinicalData: scan.clinicalData,
+                    cropData: scan.cropData,
+                    latitude: scan.latitude,
+                    longitude: scan.longitude,
+                    idempotencyKey: scan.id,
+                  });
+                } finally {
+                  materialized.cleanup();
+                }
+              } else {
+                result = await ScreeningService.submit({
+                  patientIdentifier: scan.patientIdentifier,
+                  image: { uri: scan.fallbackBase64, type: 'image/jpeg', name: 'foot_scan.jpg' },
+                  clinicalData: scan.clinicalData,
+                  cropData: scan.cropData,
+                  latitude: scan.latitude,
+                  longitude: scan.longitude,
+                  idempotencyKey: scan.id,
+                });
+              }
             } else {
               throw primaryErr;
             }
@@ -326,6 +381,7 @@ export const OfflineSyncQueue = {
           await apiClient.post('/api/v1/appointments', {
             reason: appt.reason,
             preferred_date: appt.preferredDate,
+            preferred_time: appt.preferredTime || undefined,
             notes: appt.notes,
             patient_identifier: appt.patientIdentifier || undefined,
             patient_name: appt.patientName || undefined,

@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { Alert, LogBox } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { CommonActions, NavigationContainer, createNavigationContainerRef } from '@react-navigation/native';
@@ -7,6 +7,10 @@ import { AppProvider, useApp } from './src/context/AppContext';
 import { AppNavigator } from './src/navigation/AppNavigator';
 import { RootStackParamList, ROUTES } from './src/navigation/routes';
 import { registerUnauthorizedHandler } from './src/api/client';
+import {
+  registerDeviceForPushNotificationsAsync,
+  subscribeToPushNotificationTaps,
+} from './src/services/pushNotifications';
 
 LogBox.ignoreLogs([
   'source.uri should not be an empty string',
@@ -42,6 +46,49 @@ function SessionExpiryBridge() {
   return null;
 }
 
+function PushNotificationBridge() {
+  const { profile } = useApp();
+  const registeredEmailRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const email = profile?.email ? String(profile.email).trim().toLowerCase() : '';
+    if (!email) {
+      registeredEmailRef.current = null;
+      return;
+    }
+    if (registeredEmailRef.current === email) return;
+    registeredEmailRef.current = email;
+    registerDeviceForPushNotificationsAsync().catch(() => {});
+  }, [profile?.email]);
+
+  useEffect(() => {
+    const handleTapRoute = (data: Record<string, any>) => {
+      if (!data || !profile?.email) return;
+      const dispatchRoute = () => {
+        if (!navigationRef.isReady()) return false;
+        const kind = String(data.type || '').toLowerCase();
+        if (kind === 'appointment_updated' || kind === 'appointment_booked') {
+          navigationRef.navigate(ROUTES.APPOINTMENT);
+        } else if (data.reportNumber) {
+          navigationRef.navigate(ROUTES.MAIN_APP, { screen: ROUTES.HISTORY });
+        } else {
+          navigationRef.navigate(ROUTES.MAIN_APP, { screen: ROUTES.HOME });
+        }
+        return true;
+      };
+      if (!dispatchRoute()) {
+        setTimeout(() => {
+          dispatchRoute();
+        }, 450);
+      }
+    };
+
+    return subscribeToPushNotificationTaps(handleTapRoute);
+  }, [profile?.email]);
+
+  return null;
+}
+
 export default function App() {
   return (
     <SafeAreaProvider>
@@ -49,6 +96,7 @@ export default function App() {
         <NavigationContainer ref={navigationRef}>
           <StatusBar style="dark" />
           <SessionExpiryBridge />
+          <PushNotificationBridge />
           <AppNavigator />
         </NavigationContainer>
       </AppProvider>

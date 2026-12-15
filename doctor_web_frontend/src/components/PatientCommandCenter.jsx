@@ -346,10 +346,8 @@ export default function PatientCommandCenter({
   const isCritical = calculatedScore >= 4
 
   const triageLabel =
-    calculatedScore >= 5
+    calculatedScore >= 4
       ? 'CRITICAL SURGICAL EMERGENCY'
-      : calculatedScore >= 3
-      ? 'URGENT TRIAGE'
       : calculatedScore >= 2
       ? 'MODERATE RISK'
       : 'LOW RISK'

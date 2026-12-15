@@ -79,6 +79,7 @@ export const HomeScreen = ({ navigation }: Props) => {
   const [isAppActive, setIsAppActive] = useState(AppState.currentState === 'active');
   const lastSeenReferralRef = useRef<string | null>(null);
   const hasInitializedReferralsRef = useRef(false);
+  const reportsEtagRef = useRef<string | null>(null);
   const healthPulseAnim = useRef(new Animated.Value(1)).current;
 
   const [doctorReview, setDoctorReview] = useState<{
@@ -121,7 +122,7 @@ export const HomeScreen = ({ navigation }: Props) => {
     }
 
     const [reportsRes, reviewRes, referralsRes, apptsRes] = await Promise.allSettled([
-      ScreeningService.listReports(),
+      ScreeningService.listReportsSummary({ limit: 30, etag: reportsEtagRef.current }),
       ScreeningService.getLatestDoctorReview(),
       ScreeningService.getMyReferralsResult(),
       apiClient.get('/api/v1/appointments'),
@@ -152,25 +153,28 @@ export const HomeScreen = ({ navigation }: Props) => {
       hasInitializedReferralsRef.current = true;
     }
 
-    if (reportsRes.status === 'fulfilled' && Array.isArray(reportsRes.value)) {
-      const remoteReports = reportsRes.value;
-      if (remoteReports.length > 0) {
-        const mapped: PatientRecord[] = remoteReports.map((r: any) => ({
-          id: r.assessmentId,
-          reportNumber: r.reportNumber,
-          patientIdentifier: r.patientIdentifier || r.patient_id || userIdentifier || '',
-          timestamp: r.generatedAt,
-          imageUri: r.imageUri || r.originalImage || '',
-          clinicalData: r.clinicalData || {},
-          screeningResult: r,
-          triageStatus: r.triageCategory,
-          location: { latitude: r.latitude, longitude: r.longitude },
-          syncStatus: 'synced',
-        }));
-        setRecords(mapped);
-        await Promise.all(mapped.map((rec) => OfflineStorage.saveAssessment(rec, userIdentifier)));
-      } else {
-        setRecords([]);
+    if (reportsRes.status === 'fulfilled') {
+      reportsEtagRef.current = reportsRes.value.etag;
+      if (!reportsRes.value.notModified && Array.isArray(reportsRes.value.reports)) {
+        const remoteReports = reportsRes.value.reports;
+        if (remoteReports.length > 0) {
+          const mapped: PatientRecord[] = remoteReports.map((r: any) => ({
+            id: r.assessmentId,
+            reportNumber: r.reportNumber,
+            patientIdentifier: r.patientIdentifier || r.patient_id || userIdentifier || '',
+            timestamp: r.generatedAt,
+            imageUri: r.imageUri || r.originalImage || '',
+            clinicalData: r.clinicalData || {},
+            screeningResult: r,
+            triageStatus: r.triageCategory,
+            location: { latitude: r.latitude, longitude: r.longitude },
+            syncStatus: 'synced',
+          }));
+          setRecords(mapped);
+          await OfflineStorage.saveAssessmentsBatch(mapped, userIdentifier);
+        } else {
+          setRecords([]);
+        }
       }
     } else {
       setRecords(local);
@@ -190,10 +194,11 @@ export const HomeScreen = ({ navigation }: Props) => {
           timestamp: activeAppt.createdAt || new Date().toISOString(),
         };
         await AppStorage.setLastAppointment(syncedAppt).catch(() => {});
+        setLastAppointment(syncedAppt);
+      } else {
+        await AppStorage.clearLastAppointment().catch(() => {});
+        setLastAppointment(null);
       }
-    }
-    if (syncedAppt) {
-      setLastAppointment(syncedAppt);
     } else {
       const appt = await AppStorage.getLastAppointment();
       setLastAppointment(appt);
@@ -230,15 +235,15 @@ export const HomeScreen = ({ navigation }: Props) => {
   };
 
   useEffect(() => {
+    reportsEtagRef.current = null;
+  }, [profile?.email]);
+
+  useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState: AppStateStatus) => {
-      const active = nextState === 'active';
-      setIsAppActive(active);
-      if (active && isFocused) {
-        load();
-      }
+      setIsAppActive(nextState === 'active');
     });
     return () => sub.remove();
-  }, [isFocused, load]);
+  }, []);
 
   useEffect(() => {
     if (isFocused && isAppActive) {
@@ -246,12 +251,12 @@ export const HomeScreen = ({ navigation }: Props) => {
     }
   }, [isFocused, isAppActive, load]);
 
-  // Foreground-only, focused-only clinical sync (15s interval — completely paused in background or other tabs)
+  // Foreground-only, focused-only clinical sync (30s interval — paused in background or other tabs)
   useEffect(() => {
     if (!isFocused || !isAppActive) return;
     const timer = setInterval(() => {
       load();
-    }, 15000);
+    }, 30000);
     return () => clearInterval(timer);
   }, [isFocused, isAppActive, load]);
 

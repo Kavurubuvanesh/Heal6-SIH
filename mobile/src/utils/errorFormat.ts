@@ -45,12 +45,23 @@ export function extractApiErrorMessage(
     }
   }
 
+  const status = err?.response?.status;
   if (typeof rawDetail === 'string' && rawDetail.trim()) {
     const trimmed = rawDetail.trim();
     if (/<(!doctype|html|head|body)\b/i.test(trimmed)) {
+      if (status === 502 || status === 503 || status === 504) {
+        return 'Clinical server is temporarily busy. Please retry in a moment.';
+      }
       return fallback;
     }
     return trimmed.slice(0, 260);
+  }
+
+  if (status === 429) {
+    return 'Too many requests — please wait a moment and try again.';
+  }
+  if (status === 502 || status === 503 || status === 504) {
+    return 'Clinical server is temporarily busy. Please retry in a moment.';
   }
 
   const msg = typeof err?.message === 'string' ? err.message.trim() : '';

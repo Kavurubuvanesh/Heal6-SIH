@@ -12,6 +12,7 @@ export interface UserProfile {
   bloodGroup: string;
   diabetesType: DiabetesType;
   diabetesDurationYears: string;
+  hba1c?: string;
   previousUlcer: boolean;
   symptoms: string;
   allergies: string;

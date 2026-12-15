@@ -18,7 +18,7 @@ const IMAGENET_STD = [0.229, 0.224, 0.225]
 
 async function loadOrtRuntime() {
   if (ortModule) return ortModule
-  const ort = await import('onnxruntime-web')
+  const ort = await import('onnxruntime-web/wasm')
   const isIsolated = typeof window !== 'undefined' && window.crossOriginIsolated
   ort.env.wasm.numThreads = isIsolated ? Math.min(4, navigator.hardwareConcurrency || 2) : 1
   ort.env.wasm.simd = true
@@ -27,21 +27,32 @@ async function loadOrtRuntime() {
   return ort
 }
 
+const EDGE_MODELS_BASE = (import.meta.env.VITE_EDGE_MODELS_BASE_URL || '/models').replace(/\/+$/, '')
 const EDGE_MODEL_URLS = [
-  '/models/wound_detect_convnext.onnx',
-  '/models/wound_segment_edge_unet.onnx'
+  `${EDGE_MODELS_BASE}/wound_detect_convnext.onnx`,
+  `${EDGE_MODELS_BASE}/wound_segment_edge_unet.onnx`
 ]
+
+function isIosOrLowMemoryBrowser() {
+  if (typeof navigator === 'undefined') return false
+  if (navigator.deviceMemory && navigator.deviceMemory <= 2) return true
+  const ua = navigator.userAgent || ''
+  return /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+}
+
+function isConstrainedCellularConnection() {
+  if (typeof navigator === 'undefined' || !navigator.onLine) return false
+  const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection
+  if (!conn) return false
+  if (conn.saveData) return true
+  const eff = String(conn.effectiveType || '').toLowerCase()
+  return eff === 'slow-2g' || eff === '2g' || eff === '3g'
+}
 
 export async function checkEdgeModelsAvailable() {
   if (typeof window === 'undefined') return { available: false, reason: 'No browser environment' }
-  if (typeof navigator !== 'undefined' && navigator.deviceMemory && navigator.deviceMemory <= 2) {
-    return {
-      available: false,
-      reason: 'Low-memory device detected (<=2 GB RAM); photo will be queued safely for cloud AI instead of loading large WASM models.'
-    }
-  }
   try {
-    // Check Service Worker cache first when offline
+    // Check Service Worker cache first when offline or on metered cellular
     if (typeof caches !== 'undefined') {
       let allCached = true
       for (const url of EDGE_MODEL_URLS) {
@@ -60,12 +71,26 @@ export async function checkEdgeModelsAvailable() {
         reason: 'On-device AI models are not cached offline yet. Your photo will be queued safely and analyzed automatically when signal returns.'
       }
     }
-    const res = await fetch(EDGE_MODEL_URLS[0], { method: 'HEAD' })
-    const ctype = (res.headers.get('content-type') || '').toLowerCase()
-    if (!res.ok || ctype.includes('text/html')) {
+    if (isIosOrLowMemoryBrowser()) {
       return {
         available: false,
-        reason: 'Offline ONNX weights are not hosted on this deployment. Your photo will be queued safely for cloud clinic AI sync.'
+        reason: 'Mobile Safari / low-RAM device detected; photo will be queued safely for cloud clinic AI instead of downloading large WASM weights.'
+      }
+    }
+    if (isConstrainedCellularConnection()) {
+      return {
+        available: false,
+        reason: 'Data-saver or slow cellular connection detected; photo will be queued safely for cloud sync instead of downloading ~140 MB offline AI models.'
+      }
+    }
+    for (const modelUrl of EDGE_MODEL_URLS) {
+      const res = await fetch(modelUrl, { method: 'HEAD' })
+      const ctype = (res.headers.get('content-type') || '').toLowerCase()
+      if (!res.ok || ctype.includes('text/html')) {
+        return {
+          available: false,
+          reason: 'Offline ONNX weights are not hosted on this deployment. Your photo will be queued safely for cloud clinic AI sync.'
+        }
       }
     }
     return { available: true, source: 'network' }
@@ -252,10 +277,11 @@ export async function runEdgeInference({
   patientGender = 'Male',
   diabetesType = 'Type 2 DM',
   patientId = null,
-  locationLabel = null
+  locationLabel = null,
+  onProgress = null
 }) {
   const startTime = performance.now()
-  const { ort, convnextSession: convnext, unetSession: unet } = await initializeEdgeModels()
+  const { ort, convnextSession: convnext, unetSession: unet } = await initializeEdgeModels(onProgress)
   const { tensor, rgbPixels224, originalWidth, originalHeight } = await preprocessImageToTensor(ort, imageSource)
 
   let convnextResults = null

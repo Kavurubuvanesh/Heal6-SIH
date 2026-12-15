@@ -20,13 +20,16 @@ else:
     # Supabase Supavisor / PgBouncer transaction pooler (:6543) requires disabling prepared statement caches
     connect_args["statement_cache_size"] = 0
     connect_args["prepared_statement_cache_size"] = 0
+    connect_args["timeout"] = 15.0
+    connect_args["command_timeout"] = 30.0
     if settings.postgres_ssl_required:
         connect_args["ssl"] = "require"
 
     # Cloud-safe connection pool limits (respects Supabase Free/Starter & Render/Railway connection caps)
     engine_kwargs.update({
-        "pool_size": 4,
-        "max_overflow": 6,
+        "pool_size": 3,
+        "max_overflow": 4,
+        "pool_timeout": 15,
         "pool_pre_ping": True,
         "pool_recycle": 300,
     })

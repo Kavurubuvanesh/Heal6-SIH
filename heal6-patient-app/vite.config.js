@@ -5,7 +5,7 @@ import tailwindcss from '@tailwindcss/vite'
 import { defineConfig } from 'vite'
 
 const ORT_DIST_DIR = path.resolve(process.cwd(), 'node_modules/onnxruntime-web/dist')
-const ORT_WASM_PATTERN = /^ort-wasm-simd-threaded.*\.(wasm|mjs)$/
+const ORT_WASM_PATTERN = /^ort-wasm-simd-threaded\.(wasm|mjs)$/
 
 /**
  * Serves ONNX Runtime Web WASM/MJS binaries at /ort-wasm/ in dev AND copies
@@ -34,6 +34,13 @@ function ortWasmAssetsPlugin() {
       })
     },
     closeBundle() {
+      // Omit heavy unquantized .onnx weights from static web dist by default (host via CDN/VITE_EDGE_MODELS_BASE_URL)
+      if (process.env.VITE_BUNDLE_EDGE_MODELS !== 'true') {
+        const distModelsDir = path.resolve(process.cwd(), 'dist/models')
+        if (fs.existsSync(distModelsDir)) {
+          fs.rmSync(distModelsDir, { recursive: true, force: true })
+        }
+      }
       if (!fs.existsSync(ORT_DIST_DIR)) return
       const outDir = path.resolve(process.cwd(), 'dist/ort-wasm')
       fs.mkdirSync(outDir, { recursive: true })
@@ -71,6 +78,6 @@ export default defineConfig({
     },
   },
   optimizeDeps: {
-    exclude: ['onnxruntime-web'],
+    exclude: ['onnxruntime-web', 'onnxruntime-web/wasm'],
   },
 })

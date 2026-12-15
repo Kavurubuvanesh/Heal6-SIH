@@ -4,21 +4,23 @@ import io
 import json
 import re
 import secrets
+import threading
+import time as _time
 import uuid
 import base64
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Optional, Tuple, Dict, Any
 
-from fastapi import APIRouter, Body, Depends, File, Form, Header, HTTPException, Query, UploadFile, Request
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, File, Form, Header, HTTPException, Query, UploadFile, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 from PIL import Image, ImageOps
 import cv2
 import numpy as np
 
-from app.core.config import settings
+from app.core.config import resolve_public_base_url, settings
 from app.db.patient_db import (
     delete_walkin_report_data,
     execute,
@@ -33,13 +35,14 @@ from app.services.object_storage import (
     downscale_pil_for_inference,
     make_db_thumbnail_data_url,
 )
+from app.services.notification_service import notify_clinic_critical_alert_sync
 from app.core.patient_auth import (
     get_current_patient_id,
     get_optional_patient_id,
     get_optional_web_patient_scope,
     _patient_session_valid_sync,
 )
-from app.core.rate_limit import rate_limiter
+from app.core.rate_limit import _client_ip, rate_limiter
 from app.core.upload_safety import (
     InvalidImageUploadError,
     read_upload_bounded,
@@ -349,9 +352,64 @@ def _run_screening_cv_sync(
     }
 
 
+_SCREENING_IDEMPOTENCY_TTL_S = 600.0
+_SCREENING_IDEMPOTENCY_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_SCREENING_IDEMPOTENCY_LOCK = threading.Lock()
+
+
+def _get_cached_idempotent_screening(cache_key: str) -> Optional[Dict[str, Any]]:
+    if not cache_key:
+        return None
+    now_m = _time.monotonic()
+    with _SCREENING_IDEMPOTENCY_LOCK:
+        stale = [k for k, (exp, _) in _SCREENING_IDEMPOTENCY_CACHE.items() if exp < now_m]
+        for k in stale:
+            _SCREENING_IDEMPOTENCY_CACHE.pop(k, None)
+        hit = _SCREENING_IDEMPOTENCY_CACHE.get(cache_key)
+        if hit and hit[0] >= now_m:
+            return dict(hit[1])
+    return None
+
+
+def _store_idempotent_screening(cache_key: str, payload: Dict[str, Any]) -> None:
+    if not cache_key:
+        return
+    now_m = _time.monotonic()
+    with _SCREENING_IDEMPOTENCY_LOCK:
+        if len(_SCREENING_IDEMPOTENCY_CACHE) >= 500:
+            oldest = sorted(_SCREENING_IDEMPOTENCY_CACHE.items(), key=lambda kv: kv[1][0])[:100]
+            for k, _ in oldest:
+                _SCREENING_IDEMPOTENCY_CACHE.pop(k, None)
+        _SCREENING_IDEMPOTENCY_CACHE[cache_key] = (now_m + _SCREENING_IDEMPOTENCY_TTL_S, dict(payload))
+
+
+def _compact_report_for_summary(item: Dict[str, Any]) -> Dict[str, Any]:
+    """Strips heavy inline base64 masks, Grad-CAMs, and 3D meshes for lightweight 4G/5G polling."""
+    out = dict(item)
+    if isinstance(out.get("aiDiagnostics"), dict):
+        diag = dict(out["aiDiagnostics"])
+        for heavy_key in ("maskImageBase64", "croppedImageBase64", "croppedMaskBase64"):
+            if heavy_key in diag:
+                diag[heavy_key] = ""
+        if isinstance(diag.get("volumetric"), dict):
+            vol = dict(diag["volumetric"])
+            vol.pop("depth_map_base64", None)
+            vol.pop("mesh_3d", None)
+            vol.pop("cross_section_profile", None)
+            diag["volumetric"] = vol
+        if isinstance(diag.get("gradcam"), dict):
+            gc = dict(diag["gradcam"])
+            gc.pop("gradcam_heatmap_base64", None)
+            gc.pop("gradcam_overlay_base64", None)
+            diag["gradcam"] = gc
+        out["aiDiagnostics"] = diag
+    return out
+
+
 @router.post('/screenings', summary="Submit Mobile Clinical Foot Screening")
 async def create_screening(
     request: Request,
+    background_tasks: BackgroundTasks,
     image: UploadFile = File(..., description="High-resolution clinical wound photograph"),
     patient_identifier: str = Form(..., description="Patient Identifier or MRN"),
     clinical_data: str = Form(..., description="JSON-encoded clinical observation checklist"),
@@ -359,9 +417,18 @@ async def create_screening(
     longitude: Optional[float] = Form(None),
     crop_data: Optional[str] = Form(None, description="Optional JSON-encoded reticle crop window {x, y, width, height}"),
     authorization: Optional[str] = Header(default=None),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
     user_id: Optional[int] = Depends(get_optional_patient_id),
     web_scope: Optional[Dict[str, Any]] = Depends(get_optional_web_patient_scope),
 ):
+    idem_clean = (idempotency_key or "").strip()[:96]
+    idem_actor = f"u:{user_id}" if user_id is not None else (f"w:{web_scope['patient_id']}" if web_scope else f"ip:{_client_ip(request)}")
+    idem_cache_key = f"{idem_actor}:{idem_clean}" if idem_clean else ""
+    if idem_cache_key:
+        cached_resp = _get_cached_idempotent_screening(idem_cache_key)
+        if cached_resp is not None:
+            return cached_resp
+
     try:
         clinical = json.loads(clinical_data)
     except Exception:
@@ -598,230 +665,252 @@ async def create_screening(
     rel_image_key = f"uploads/{safe_identifier}/{report_number}.jpg"
     rel_pdf_key = f"reports/{report_number}.pdf"
     try:
-        img_bytes = await run_in_threadpool(image_path.read_bytes) if image_path.exists() else raw
-        rel_image_key = await run_in_threadpool(object_storage.put_bytes, rel_image_key, img_bytes, "image/jpeg")
-    except Exception as img_store_err:
-        print(f"⚠️ [STORAGE WARNING] Scan upload sync: {img_store_err}")
-
-    try:
-        await run_in_threadpool(build_pdf, str(pdf_path), payload, str(image_path))
-        if pdf_path.exists():
-            pdf_bytes = await run_in_threadpool(pdf_path.read_bytes)
-            await run_in_threadpool(object_storage.put_bytes, rel_pdf_key, pdf_bytes, "application/pdf")
-    except Exception as pdf_err:
-        print(f"⚠️ [PDF WARNING] PDF compilation: {pdf_err}")
-
-    base_url = settings.PUBLIC_BASE_URL or str(request.base_url).rstrip('/')
-    if effective_user_id is None:
-        # Scoped session token + human-friendly 6-char recovery access code so Patient Web users
-        # can close Safari/Chrome and return days later to view their report, doctor review, & appointments.
-        web_tok = create_web_patient_token(patient_identifier)
-        session_jti = _extract_session_jti(web_tok)
-        payload['sessionToken'] = web_tok
-        lookup_code = _generate_lookup_code()
-        access_code_hash = _hash_lookup_code(report_number, lookup_code)
-        payload['lookupCode'] = lookup_code
-    else:
-        session_jti = _extract_session_jti(extract_bearer_token(authorization))
-        access_code_hash = None
-
-    pdf_sig = create_media_token(
-        report_number,
-        purpose="pdf",
-        expires_minutes=120,
-        session_jti=session_jti,
-        owner_user_id=effective_user_id,
-    )
-    img_sig = create_media_token(
-        report_number,
-        purpose="image",
-        expires_minutes=120,
-        session_jti=session_jti,
-        owner_user_id=effective_user_id,
-    )
-    payload['patient_id'] = patient_identifier
-    payload['patientIdentifier'] = patient_identifier
-    payload['pdfUrl'] = f"{base_url}/api/v1/reports/{report_number}/pdf?token={pdf_sig}"
-    payload['pdf_url'] = payload['pdfUrl']
-    payload['originalImage'] = f"{base_url}/api/v1/reports/{report_number}/image?token={img_sig}"
-
-    # 7. Store compact report record in unified DB (portable relative image key + persisted consent timestamp)
-    consent_accepted_flag = bool(clinical.get('consentAccepted') or clinical.get('consent_accepted'))
-    consent_version = str(clinical.get('consentVersion') or clinical.get('consent_version') or ('2026-12-v1' if consent_accepted_flag else '')).strip()[:64]
-    consent_accepted_at = now.isoformat() if consent_accepted_flag else ''
-
-    db_payload = json.loads(json.dumps(payload))
-    db_payload.pop('sessionToken', None)
-    db_payload.pop('lookupCode', None)
-    if consent_accepted_at:
-        db_payload['consentAcceptedAt'] = consent_accepted_at
-        db_payload['consentVersion'] = consent_version
-    try:
-        await run_in_threadpool(
-            execute,
-            '''INSERT INTO mobile_reports(user_id, report_number, assessment_id, patient_identifier,
-                                         generated_at, image_path, latitude, longitude, access_code_hash,
-                                         consent_accepted_at, consent_version, payload_json)
-               VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-            (effective_user_id, report_number, assessment_id, patient_identifier, now.isoformat(),
-             rel_image_key, latitude, longitude, access_code_hash,
-             consent_accepted_at, consent_version, json.dumps(db_payload))
-        )
-    except Exception:
-        raise HTTPException(
-            status_code=500,
-            detail="Failed to persist clinical screening report."
-        )
-    if consent_accepted_at and effective_user_id is None:
-        await run_in_threadpool(
-            record_audit_event,
-            "web_patient", patient_identifier, str(clinical.get("name") or ""),
-            "WALKIN_CONSENT_ACCEPTED", "consent", report_number,
-            {"version": consent_version}, request.client.host if request.client else "",
-        )
-
-    # 8. Real-time Hospital Doctor Queue Ingestion & Event Bus Broadcast
-    try:
-        # Store compact 640px JPEG thumbnail (~25-45 KB instead of 4.2 MB raw camera photo!) in DB row;
-        # full-resolution scan remains accessible in Object Storage under `rel_image_key`.
-        def _build_compact_thumb() -> str:
-            with Image.open(image_path) as im:
-                return make_db_thumbnail_data_url(im, max_dim=640, quality=74)
-
-        orig_img_data_url = await run_in_threadpool(_build_compact_thumb) if image_path.exists() else f"data:image/jpeg;base64,{base64.b64encode(raw).decode('utf-8')}"
-        mask_b64 = seg.get('mask_image_base64', '')
-        mask_data_url = f"data:image/png;base64,{mask_b64}" if mask_b64 and not mask_b64.startswith("data:") else mask_b64
-
-        patient_name = clinical.get('name') or profile.get('name') or f"Patient {patient_identifier}"
-        raw_age_val = clinical.get('age') if clinical.get('age') not in (None, '') else profile.get('age')
         try:
-            parsed_age_num = int(str(raw_age_val).strip()) if raw_age_val not in (None, '') else 0
-            patient_age = parsed_age_num if 1 <= parsed_age_num <= 120 else 0
+            img_bytes = await run_in_threadpool(image_path.read_bytes) if image_path.exists() else raw
+            rel_image_key = await run_in_threadpool(object_storage.put_bytes, rel_image_key, img_bytes, "image/jpeg")
+        except Exception as img_store_err:
+            if object_storage.backend != "local":
+                raise HTTPException(
+                    status_code=503,
+                    detail="Clinical cloud media storage is temporarily unavailable. Please retry.",
+                ) from img_store_err
+            print(f"⚠️ [STORAGE WARNING] Scan upload sync: {img_store_err}")
+
+        try:
+            await run_in_threadpool(build_pdf, str(pdf_path), payload, str(image_path))
+            if pdf_path.exists():
+                pdf_bytes = await run_in_threadpool(pdf_path.read_bytes)
+                await run_in_threadpool(object_storage.put_bytes, rel_pdf_key, pdf_bytes, "application/pdf")
+        except Exception as pdf_err:
+            if object_storage.backend != "local" and pdf_path.exists():
+                raise HTTPException(
+                    status_code=503,
+                    detail="Clinical cloud report storage is temporarily unavailable. Please retry.",
+                ) from pdf_err
+            print(f"⚠️ [PDF WARNING] PDF compilation: {pdf_err}")
+
+        base_url = resolve_public_base_url(request)
+        if effective_user_id is None:
+            # Scoped session token + human-friendly 6-char recovery access code so Patient Web users
+            # can close Safari/Chrome and return days later to view their report, doctor review, & appointments.
+            web_tok = create_web_patient_token(patient_identifier)
+            session_jti = _extract_session_jti(web_tok)
+            payload['sessionToken'] = web_tok
+            lookup_code = _generate_lookup_code()
+            access_code_hash = _hash_lookup_code(report_number, lookup_code)
+            payload['lookupCode'] = lookup_code
+        else:
+            session_jti = _extract_session_jti(extract_bearer_token(authorization))
+            access_code_hash = None
+
+        pdf_sig = create_media_token(
+            report_number,
+            purpose="pdf",
+            expires_minutes=120,
+            session_jti=session_jti,
+            owner_user_id=effective_user_id,
+        )
+        img_sig = create_media_token(
+            report_number,
+            purpose="image",
+            expires_minutes=120,
+            session_jti=session_jti,
+            owner_user_id=effective_user_id,
+        )
+        payload['patient_id'] = patient_identifier
+        payload['patientIdentifier'] = patient_identifier
+        payload['pdfUrl'] = f"{base_url}/api/v1/reports/{report_number}/pdf?token={pdf_sig}"
+        payload['pdf_url'] = payload['pdfUrl']
+        payload['originalImage'] = f"{base_url}/api/v1/reports/{report_number}/image?token={img_sig}"
+
+        # 7. Store compact report record in unified DB (portable relative image key + persisted consent timestamp)
+        consent_accepted_flag = bool(clinical.get('consentAccepted') or clinical.get('consent_accepted'))
+        consent_version = str(clinical.get('consentVersion') or clinical.get('consent_version') or ('2026-12-v1' if consent_accepted_flag else '')).strip()[:64]
+        consent_accepted_at = now.isoformat() if consent_accepted_flag else ''
+
+        db_payload = json.loads(json.dumps(payload))
+        db_payload.pop('sessionToken', None)
+        db_payload.pop('lookupCode', None)
+        if consent_accepted_at:
+            db_payload['consentAcceptedAt'] = consent_accepted_at
+            db_payload['consentVersion'] = consent_version
+        try:
+            await run_in_threadpool(
+                execute,
+                '''INSERT INTO mobile_reports(user_id, report_number, assessment_id, patient_identifier,
+                                             generated_at, image_path, latitude, longitude, access_code_hash,
+                                             consent_accepted_at, consent_version, payload_json)
+                   VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                (effective_user_id, report_number, assessment_id, patient_identifier, now.isoformat(),
+                 rel_image_key, latitude, longitude, access_code_hash,
+                 consent_accepted_at, consent_version, json.dumps(db_payload))
+            )
         except Exception:
-            patient_age = 0
-        patient_gender = clinical.get('gender') or profile.get('gender') or "Unknown"
-        patient_diabetes = clinical.get('diabetesType') or profile.get('diabetesType') or "Not recorded"
-        patient_hba1c = clinical.get('hba1c') or profile.get('hba1c') or "Not recorded"
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to persist clinical screening report."
+            )
+        if consent_accepted_at and effective_user_id is None:
+            await run_in_threadpool(
+                record_audit_event,
+                "web_patient", patient_identifier, str(clinical.get("name") or ""),
+                "WALKIN_CONSENT_ACCEPTED", "consent", report_number,
+                {"version": consent_version}, _client_ip(request),
+            )
 
-        gradcam_hotspot = gradcam_results.get("hotspot_coordinates") or {
-            "x": gradcam_results.get("hotspot_x", 210),
-            "y": gradcam_results.get("hotspot_y", 150),
-            "normalized_x": gradcam_results.get("normalized_x", 0.525),
-            "normalized_y": gradcam_results.get("normalized_y", 0.5)
-        }
+        # 8. Real-time Hospital Doctor Queue Ingestion & Event Bus Broadcast
+        try:
+            # Store compact 640px JPEG thumbnail (~25-45 KB instead of 4.2 MB raw camera photo!) in DB row;
+            # full-resolution scan remains accessible in Object Storage under `rel_image_key`.
+            def _build_compact_thumb() -> str:
+                with Image.open(image_path) as im:
+                    return make_db_thumbnail_data_url(im, max_dim=640, quality=74)
 
-        patient_record_dict = {
-            "id": patient_identifier,
-            "reportNumber": report_number,
-            "name": patient_name,
-            "age": patient_age,
-            "gender": patient_gender,
-            "diabetesType": patient_diabetes,
-            "hba1c": patient_hba1c,
-            "locationLabel": clinical.get('locationLabel') or ("Plantar Hindfoot / Midfoot" if site_pt == 1 else "Plantar Forefoot"),
-            "siteScore": site_pt,
-            "ischemiaScore": ischemia_pt,
-            "neuropathyScore": neuropathy_pt,
-            "bacterialScore": infection_pt,
-            "areaScore": area_pt,
-            "depthScore": depth_pt,
-            "calculatedSinbad": score,
-            "triageCategory": category,
-            "triageStatus": category,
-            "triageLevel": category,
-            "triageColor": "#f43f5e" if is_high_risk else ("#f59e0b" if is_moderate_risk else "#10b981"),
-            "triageBg": "#fff1f1" if is_high_risk else ("#fffbeb" if is_moderate_risk else "#ecfdf5"),
-            "woundAreaCm2": round(area, 2),
-            "arucoCalibration": round(float(pixels_per_cm), 1),
-            "arucoDetected": aruco_detected,
-            "areaIsUncalibrated": not aruco_detected,
-            "infectionRiskPercent": infection_risk_percent,
-            "convnextConfidence": conf,
-            "tissueBreakdown": tissue_breakdown,
-            "originalImage": orig_img_data_url,
-            "aiMaskImage": mask_data_url,
-            "maskImage": mask_data_url,
-            "croppedImage": f"data:image/jpeg;base64,{seg.get('cropped_image_base64', '')}" if seg.get('cropped_image_base64') else orig_img_data_url,
-            "croppedMaskImage": f"data:image/png;base64,{seg.get('cropped_mask_base64', '')}" if seg.get('cropped_mask_base64') else mask_data_url,
-            "woundRoi": seg.get('wound_roi', {}),
-            "healingEstimateWeeks": healing_estimate,
-            "generatedAt": now.isoformat(),
-            "status": "Awaiting Doctor Review",
-            "findings": findings,
-            "radarData": [
-                {"axis": f"Site ({'Hindfoot' if site_pt else 'Forefoot'})", "value": 100 if site_pt else 20, "label": f"{'Hindfoot' if site_pt else 'Forefoot'} ({site_pt})"},
-                {"axis": "Ischemia", "value": 100 if ischemia_pt else 10, "label": f"{'Reduced' if ischemia_pt else 'Intact'} ({ischemia_pt})"},
-                {"axis": "Neuropathy", "value": 100 if neuropathy_pt else 10, "label": f"{'Present' if neuropathy_pt else 'Intact'} ({neuropathy_pt})"},
-                {"axis": "Bacterial Load", "value": round(infection_risk_percent), "label": f"{infection_risk_percent}% ({infection_pt})"},
-                {"axis": "Area (>=1cm²)", "value": 90 if area >= 1.0 else 30, "label": f"{round(area, 2)}cm² ({area_pt})"},
-                {"axis": "Depth (Bone/Fascia)", "value": 100 if depth_pt else 20, "label": f"{'Deep' if depth_pt else 'Superficial'} ({depth_pt})"},
-            ],
-            "trajectoryData": (
-                []
-                if not wound_detected
-                else [
-                    {"week": "W0 (Today)", "actual": round(area, 2), "projectedStandard": round(area, 2), "projectedMulti": round(area, 2)},
-                    {"week": "W2", "projectedStandard": round(area * (0.98 if is_high_risk else 0.94), 2), "projectedMulti": round(area * (0.90 if is_high_risk else 0.80), 2)},
-                    {"week": "W4", "projectedStandard": round(area * (0.94 if is_high_risk else 0.86), 2), "projectedMulti": round(area * (0.80 if is_high_risk else 0.57), 2)},
-                    {"week": "W6", "projectedStandard": round(area * (0.89 if is_high_risk else 0.75), 2), "projectedMulti": round(area * (0.70 if is_high_risk else 0.36), 2)},
-                    {"week": "W8", "projectedStandard": round(area * (0.83 if is_high_risk else 0.63), 2), "projectedMulti": round(area * (0.60 if is_high_risk else 0.18), 2)},
-                    {"week": "W10", "projectedStandard": round(area * (0.76 if is_high_risk else 0.49), 2), "projectedMulti": round(area * (0.50 if is_high_risk else 0.08), 2)},
-                    {"week": "W12", "projectedStandard": round(area * (0.68 if is_high_risk else 0.36), 2), "projectedMulti": round(area * (0.40 if is_high_risk else 0.04), 2)},
-                ]
-            ),
-            "gradcamHeatmap": gradcam_results.get("gradcam_heatmap_base64", ""),
-            "gradcamOverlay": gradcam_results.get("gradcam_overlay_base64", ""),
-            "gradcamHotspot": gradcam_hotspot,
-            "gradcamPeakIntensity": gradcam_results.get("peak_intensity", 0.0),
-            "maxDepthMm": volumetric_results.get("max_depth_mm", 0.0),
-            "meanDepthMm": volumetric_results.get("mean_depth_mm", 0.0),
-            "woundVolumeCm3": volumetric_results.get("wound_volume_cm3", 0.0),
-            "depthClassification": volumetric_results.get("depth_classification", "Intact Epithelium"),
-            "depthMapBase64": volumetric_results.get("depth_map_base64", ""),
-            "crossSectionProfile": volumetric_results.get("cross_section_profile", []),
-            "mesh3d": volumetric_results.get("mesh_3d", {}),
-            "actionPlan": {
+            orig_img_data_url = await run_in_threadpool(_build_compact_thumb) if image_path.exists() else f"data:image/jpeg;base64,{base64.b64encode(raw).decode('utf-8')}"
+            mask_b64 = seg.get('mask_image_base64', '')
+            mask_data_url = f"data:image/png;base64,{mask_b64}" if mask_b64 and not mask_b64.startswith("data:") else mask_b64
+
+            patient_name = clinical.get('name') or profile.get('name') or f"Patient {patient_identifier}"
+            raw_age_val = clinical.get('age') if clinical.get('age') not in (None, '') else profile.get('age')
+            try:
+                parsed_age_num = int(str(raw_age_val).strip()) if raw_age_val not in (None, '') else 0
+                patient_age = parsed_age_num if 1 <= parsed_age_num <= 120 else 0
+            except Exception:
+                patient_age = 0
+            patient_gender = clinical.get('gender') or profile.get('gender') or "Unknown"
+            patient_diabetes = clinical.get('diabetesType') or profile.get('diabetesType') or "Not recorded"
+            patient_hba1c = clinical.get('hba1c') or profile.get('hba1c') or "Not recorded"
+
+            gradcam_hotspot = gradcam_results.get("hotspot_coordinates") or {
+                "x": gradcam_results.get("hotspot_x", 210),
+                "y": gradcam_results.get("hotspot_y", 150),
+                "normalized_x": gradcam_results.get("normalized_x", 0.525),
+                "normalized_y": gradcam_results.get("normalized_y", 0.5)
+            }
+
+            patient_record_dict = {
+                "id": patient_identifier,
                 "reportNumber": report_number,
-                "headline": recommendation,
-                "protocol": protocol,
-                "volumetricMetrology": volumetric_results,
-                "gradcamTelemetry": {
-                    "overlay": gradcam_results.get("gradcam_overlay_base64", ""),
-                    "heatmap": gradcam_results.get("gradcam_heatmap_base64", ""),
-                    "hotspot": gradcam_hotspot,
-                    "peakIntensity": gradcam_results.get("peak_intensity", 0.0)
+                "name": patient_name,
+                "age": patient_age,
+                "gender": patient_gender,
+                "diabetesType": patient_diabetes,
+                "hba1c": patient_hba1c,
+                "locationLabel": clinical.get('locationLabel') or ("Plantar Hindfoot / Midfoot" if site_pt == 1 else "Plantar Forefoot"),
+                "siteScore": site_pt,
+                "ischemiaScore": ischemia_pt,
+                "neuropathyScore": neuropathy_pt,
+                "bacterialScore": infection_pt,
+                "areaScore": area_pt,
+                "depthScore": depth_pt,
+                "calculatedSinbad": score,
+                "triageCategory": category,
+                "triageStatus": category,
+                "triageLevel": category,
+                "triageColor": "#f43f5e" if is_high_risk else ("#f59e0b" if is_moderate_risk else "#10b981"),
+                "triageBg": "#fff1f1" if is_high_risk else ("#fffbeb" if is_moderate_risk else "#ecfdf5"),
+                "woundAreaCm2": round(area, 2),
+                "arucoCalibration": round(float(pixels_per_cm), 1),
+                "arucoDetected": aruco_detected,
+                "areaIsUncalibrated": not aruco_detected,
+                "infectionRiskPercent": infection_risk_percent,
+                "convnextConfidence": conf,
+                "tissueBreakdown": tissue_breakdown,
+                "originalImage": orig_img_data_url,
+                "aiMaskImage": mask_data_url,
+                "maskImage": mask_data_url,
+                "croppedImage": f"data:image/jpeg;base64,{seg.get('cropped_image_base64', '')}" if seg.get('cropped_image_base64') else orig_img_data_url,
+                "croppedMaskImage": f"data:image/png;base64,{seg.get('cropped_mask_base64', '')}" if seg.get('cropped_mask_base64') else mask_data_url,
+                "woundRoi": seg.get('wound_roi', {}),
+                "healingEstimateWeeks": healing_estimate,
+                "generatedAt": now.isoformat(),
+                "status": "Awaiting Doctor Review",
+                "findings": findings,
+                "radarData": [
+                    {"axis": f"Site ({'Hindfoot' if site_pt else 'Forefoot'})", "value": 100 if site_pt else 20, "label": f"{'Hindfoot' if site_pt else 'Forefoot'} ({site_pt})"},
+                    {"axis": "Ischemia", "value": 100 if ischemia_pt else 10, "label": f"{'Reduced' if ischemia_pt else 'Intact'} ({ischemia_pt})"},
+                    {"axis": "Neuropathy", "value": 100 if neuropathy_pt else 10, "label": f"{'Present' if neuropathy_pt else 'Intact'} ({neuropathy_pt})"},
+                    {"axis": "Bacterial Load", "value": round(infection_risk_percent), "label": f"{infection_risk_percent}% ({infection_pt})"},
+                    {"axis": "Area (>=1cm²)", "value": 90 if area >= 1.0 else 30, "label": f"{round(area, 2)}cm² ({area_pt})"},
+                    {"axis": "Depth (Bone/Fascia)", "value": 100 if depth_pt else 20, "label": f"{'Deep' if depth_pt else 'Superficial'} ({depth_pt})"},
+                ],
+                "trajectoryData": (
+                    []
+                    if not wound_detected
+                    else [
+                        {"week": "W0 (Today)", "actual": round(area, 2), "projectedStandard": round(area, 2), "projectedMulti": round(area, 2)},
+                        {"week": "W2", "projectedStandard": round(area * (0.98 if is_high_risk else 0.94), 2), "projectedMulti": round(area * (0.90 if is_high_risk else 0.80), 2)},
+                        {"week": "W4", "projectedStandard": round(area * (0.94 if is_high_risk else 0.86), 2), "projectedMulti": round(area * (0.80 if is_high_risk else 0.57), 2)},
+                        {"week": "W6", "projectedStandard": round(area * (0.89 if is_high_risk else 0.75), 2), "projectedMulti": round(area * (0.70 if is_high_risk else 0.36), 2)},
+                        {"week": "W8", "projectedStandard": round(area * (0.83 if is_high_risk else 0.63), 2), "projectedMulti": round(area * (0.60 if is_high_risk else 0.18), 2)},
+                        {"week": "W10", "projectedStandard": round(area * (0.76 if is_high_risk else 0.49), 2), "projectedMulti": round(area * (0.50 if is_high_risk else 0.08), 2)},
+                        {"week": "W12", "projectedStandard": round(area * (0.68 if is_high_risk else 0.36), 2), "projectedMulti": round(area * (0.40 if is_high_risk else 0.04), 2)},
+                    ]
+                ),
+                "gradcamHeatmap": gradcam_results.get("gradcam_heatmap_base64", ""),
+                "gradcamOverlay": gradcam_results.get("gradcam_overlay_base64", ""),
+                "gradcamHotspot": gradcam_hotspot,
+                "gradcamPeakIntensity": gradcam_results.get("peak_intensity", 0.0),
+                "maxDepthMm": volumetric_results.get("max_depth_mm", 0.0),
+                "meanDepthMm": volumetric_results.get("mean_depth_mm", 0.0),
+                "woundVolumeCm3": volumetric_results.get("wound_volume_cm3", 0.0),
+                "depthClassification": volumetric_results.get("depth_classification", "Intact Epithelium"),
+                "depthMapBase64": volumetric_results.get("depth_map_base64", ""),
+                "crossSectionProfile": volumetric_results.get("cross_section_profile", []),
+                "mesh3d": volumetric_results.get("mesh_3d", {}),
+                "actionPlan": {
+                    "reportNumber": report_number,
+                    "headline": recommendation,
+                    "protocol": protocol,
+                    "volumetricMetrology": volumetric_results,
+                    "gradcamTelemetry": {
+                        "overlay": gradcam_results.get("gradcam_overlay_base64", ""),
+                        "heatmap": gradcam_results.get("gradcam_heatmap_base64", ""),
+                        "hotspot": gradcam_hotspot,
+                        "peakIntensity": gradcam_results.get("peak_intensity", 0.0)
+                    }
                 }
             }
-        }
-        async with AsyncSessionLocal() as session:
-            saved_record = await add_or_update_patient_in_db(session, patient_record_dict)
-    except Exception:
-        raise HTTPException(
-            status_code=500,
-            detail="Failed to ingest screening into hospital triage queue."
-        )
-
-    try:
-        await event_bus.broadcast_patient_intake(saved_record)
-        print(
-            f"⚡ [EVENT BUS] Live pushed PATIENT_INTAKE_PROCESSED for {saved_record.get('id')} "
-            f"(new={saved_record.get('isNewPatient')}, ws={len(event_bus.active_websockets)}, sse={len(event_bus.sse_queues)})"
-        )
-    except Exception as bus_err:
-        print(f"⚠️ [EVENT BUS WARNING] Live doctor sync notice: {bus_err}")
-        payload["liveBroadcastWarning"] = True
-
-    # Clean up temporary local files after cloud upload so ephemeral cloud disks never fill up
-    if object_storage.backend != "local":
-        try:
-            if image_path.exists():
-                image_path.unlink(missing_ok=True)
-            if pdf_path.exists():
-                pdf_path.unlink(missing_ok=True)
+            async with AsyncSessionLocal() as session:
+                saved_record = await add_or_update_patient_in_db(session, patient_record_dict)
         except Exception:
-            pass
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to ingest screening into hospital triage queue."
+            )
 
-    return payload
+        try:
+            await event_bus.broadcast_patient_intake(saved_record)
+            print(
+                f"⚡ [EVENT BUS] Live pushed PATIENT_INTAKE_PROCESSED for {saved_record.get('id')} "
+                f"(new={saved_record.get('isNewPatient')}, ws={len(event_bus.active_websockets)}, sse={len(event_bus.sse_queues)})"
+            )
+        except Exception as bus_err:
+            print(f"⚠️ [EVENT BUS WARNING] Live doctor sync notice: {bus_err}")
+            payload["liveBroadcastWarning"] = True
+
+        if score >= 4 or is_high_risk:
+            background_tasks.add_task(
+                notify_clinic_critical_alert_sync,
+                f"Critical Foot Screening (SINBAD {score}/6) — {patient_identifier}",
+                f"Report {report_number} ({patient_identifier}) scored SINBAD {score}/6 ({risk}), wound area {round(area, 2) if wound_detected else 0.0} cm².",
+                "CRITICAL_TRIAGE_ALERT",
+                patient_identifier,
+            )
+
+        if idem_cache_key:
+            _store_idempotent_screening(idem_cache_key, payload)
+        return payload
+    finally:
+        # Clean up temporary local files in non-local cloud storage mode so container disks never fill up
+        if object_storage.backend != "local":
+            try:
+                if image_path.exists():
+                    image_path.unlink(missing_ok=True)
+                if pdf_path.exists():
+                    pdf_path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
 
 @router.post('/screenings/lookup', summary="Recover Walk-In Screening Report & Re-Issue Session via Report Number + Access Code")
@@ -841,7 +930,7 @@ async def lookup_walkin_screening(body: ScreeningLookupRequest, request: Request
 
     expected_hash = _hash_lookup_code(row["report_number"], code_raw)
     if not hmac.compare_digest(expected_hash, str(row["access_code_hash"])):
-        rl_ok, rl_retry = rate_limiter.check(f"lookup_rep_fail:{row['report_number']}", 8, 900)
+        rl_ok, rl_retry = await rate_limiter.check_async(f"lookup_rep_fail:{row['report_number']}", 8, 900)
         if not rl_ok:
             raise HTTPException(
                 status_code=429,
@@ -854,7 +943,7 @@ async def lookup_walkin_screening(body: ScreeningLookupRequest, request: Request
     report_number = str(row["report_number"]).strip()
     item = json.loads(row["payload_json"] or "{}")
 
-    base_url = settings.PUBLIC_BASE_URL or str(request.base_url).rstrip('/')
+    base_url = resolve_public_base_url(request)
     new_session_tok = create_web_patient_token(pid, expires_hours=24)
     session_jti = _extract_session_jti(new_session_tok)
     pdf_sig = create_media_token(report_number, purpose="pdf", expires_minutes=120, session_jti=session_jti)
@@ -871,7 +960,7 @@ async def lookup_walkin_screening(body: ScreeningLookupRequest, request: Request
         record_audit_event,
         "web_patient", pid, "",
         "WALKIN_REPORT_RECOVERED", "report", report_number, {},
-        request.client.host if request.client else "",
+        _client_ip(request),
     )
     return item
 
@@ -930,7 +1019,7 @@ async def delete_walkin_screening(
         if hmac.compare_digest(expected_hash, str(row["access_code_hash"])):
             authorized = True
         else:
-            rl_ok, rl_retry = rate_limiter.check(f"lookup_rep_fail:{row['report_number']}", 8, 900)
+            rl_ok, rl_retry = await rate_limiter.check_async(f"lookup_rep_fail:{row['report_number']}", 8, 900)
             if not rl_ok:
                 raise HTTPException(
                     status_code=429,
@@ -947,15 +1036,24 @@ async def delete_walkin_screening(
     extra_storage_keys = []
     if pid:
         from sqlalchemy import select as sa_select, func as sa_func
+        from app.db.models.assessment import WoundAssessment as OrmAssessment
         from app.db.models.reverify import ReverificationRequest
         try:
             async with AsyncSessionLocal() as session:
+                asmt_res = await session.execute(
+                    sa_select(OrmAssessment).where(sa_func.lower(OrmAssessment.patient_id) == pid.lower())
+                )
+                for asmt_row in asmt_res.scalars().all():
+                    ap = asmt_row.action_plan if isinstance(asmt_row.action_plan, dict) else {}
+                    for entry in (ap.get("reverifyPhotos") or []):
+                        if isinstance(entry, dict) and entry.get("storageKey"):
+                            extra_storage_keys.append(str(entry["storageKey"]))
                 req_res = await session.execute(
                     sa_select(ReverificationRequest).where(sa_func.lower(ReverificationRequest.patient_id) == pid.lower())
                 )
                 for req_row in req_res.scalars().all():
                     try:
-                        photos = json.loads(req_row.extra_photos_json or "[]")
+                        photos = json.loads(getattr(req_row, "extra_photos_json", "") or "[]")
                         if isinstance(photos, list):
                             for entry in photos:
                                 if isinstance(entry, dict) and entry.get("storageKey"):
@@ -989,7 +1087,7 @@ async def delete_walkin_screening(
         "web_patient", pid, "",
         "WALKIN_PHI_DELETED", "report", row["report_number"],
         {"deletedFiles": summary.get("deletedFiles", 0), "deletedClinicalCharts": deleted_charts},
-        request.client.host if request.client else "",
+        _client_ip(request),
     )
     return {
         "success": True,
@@ -1004,19 +1102,48 @@ async def delete_walkin_screening(
 @router.get('/reports', summary="List Screening Reports for Current Patient")
 async def list_reports(
     request: Request,
+    summary: bool = Query(default=False, description="When true, omits heavy inline base64 masks/meshes for lightweight 4G/5G polling"),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    if_none_match: Optional[str] = Header(default=None, alias="If-None-Match"),
     authorization: Optional[str] = Header(default=None),
     user_id: int = Depends(get_current_patient_id),
 ):
     rows = await run_in_threadpool(
         fetchall,
-        'SELECT report_number, payload_json FROM mobile_reports WHERE user_id = ? ORDER BY id DESC',
-        (user_id,)
+        'SELECT id, report_number, payload_json FROM mobile_reports WHERE user_id = ? ORDER BY id DESC LIMIT ? OFFSET ?',
+        (user_id, limit, offset)
     )
-    base_url = settings.PUBLIC_BASE_URL or str(request.base_url).rstrip('/')
+    rev_row = await run_in_threadpool(
+        fetchone,
+        """
+        SELECT COALESCE(MAX(id), 0) AS max_rev
+        FROM doctor_reviews
+        WHERE LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?))
+           OR report_number IN (SELECT report_number FROM mobile_reports WHERE user_id = ?)
+        """,
+        (f"PT-{user_id}", user_id),
+    )
+    max_rev_id = int(rev_row["max_rev"]) if rev_row and rev_row["max_rev"] is not None else 0
+
+    hasher = hashlib.sha256()
+    hasher.update(f"u={user_id}:s={int(summary)}:l={limit}:o={offset}:r={max_rev_id}:t={int(_time.time() // 1800)}".encode("utf-8"))
+    for r in rows:
+        hasher.update(str(r["id"]).encode("utf-8"))
+        hasher.update((r["report_number"] or "").encode("utf-8"))
+        hasher.update(hashlib.sha1((r["payload_json"] or "").encode("utf-8")).digest())
+    etag = f'W/"{hasher.hexdigest()[:24]}"'
+
+    if if_none_match and if_none_match.strip() == etag:
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-store, private"})
+
+    base_url = resolve_public_base_url(request)
     session_jti = _extract_session_jti(extract_bearer_token(authorization))
     results = []
     for r in rows:
         item = json.loads(r['payload_json'])
+        if summary:
+            item = _compact_report_for_summary(item)
         rep_num = r['report_number'] or item.get('reportNumber')
         if item.get('triageCategory') == 'MODERATE_CONCERN':
             item['triageCategory'] = 'ATTENTION_RECOMMENDED'
@@ -1033,7 +1160,44 @@ async def list_reports(
             item['pdfUrl'] = f"{base_url}/api/v1/reports/{rep_num}/pdf?token={pdf_sig}"
             item['pdf_url'] = item['pdfUrl']
         results.append(item)
-    return results
+    return JSONResponse(content=results, headers={"ETag": etag, "Cache-Control": "no-store, private"})
+
+
+@router.get('/reports/{report_number}', summary="Fetch Full Single Screening Report Payload on Demand")
+async def get_single_report(
+    report_number: str,
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+):
+    if not _REPORT_NUMBER_RE.match(report_number or ""):
+        raise HTTPException(status_code=400, detail="Invalid report identifier format.")
+    await _authorize_report_artifact(report_number, "image", None, authorization)
+    row = await run_in_threadpool(
+        fetchone,
+        'SELECT user_id, report_number, payload_json FROM mobile_reports WHERE UPPER(report_number) = UPPER(?) LIMIT 1',
+        (report_number,)
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Screening report not found.")
+    item = json.loads(row['payload_json'] or '{}')
+    rep_num = row['report_number'] or report_number
+    if item.get('triageCategory') == 'MODERATE_CONCERN':
+        item['triageCategory'] = 'ATTENTION_RECOMMENDED'
+    base_url = resolve_public_base_url(request)
+    session_jti = _extract_session_jti(extract_bearer_token(authorization))
+    owner_uid = int(row['user_id']) if row['user_id'] is not None else None
+    img_sig = create_media_token(
+        rep_num, purpose="image", expires_minutes=120, session_jti=session_jti, owner_user_id=owner_uid
+    )
+    pdf_sig = create_media_token(
+        rep_num, purpose="pdf", expires_minutes=120, session_jti=session_jti, owner_user_id=owner_uid
+    )
+    orig_img = item.get('originalImage') or ''
+    if not orig_img or orig_img.startswith('/api/') or '/api/v1/reports/' in orig_img:
+        item['originalImage'] = f"{base_url}/api/v1/reports/{rep_num}/image?token={img_sig}"
+    item['pdfUrl'] = f"{base_url}/api/v1/reports/{rep_num}/pdf?token={pdf_sig}"
+    item['pdf_url'] = item['pdfUrl']
+    return JSONResponse(content=item, headers={"Cache-Control": "no-store, private"})
 
 
 async def _authorize_report_artifact(
@@ -1170,7 +1334,7 @@ async def download_pdf(
         "report",
         report_number,
         {},
-        request.client.host if request.client else "",
+        _client_ip(request),
     )
     return Response(
         content=pdf_bytes,
@@ -1198,7 +1362,7 @@ async def get_pdf_link(
         'INSERT INTO pdf_tokens(token, report_number, expires_at) VALUES(?, ?, ?)',
         (token, report_number, expires)
     )
-    base_url = settings.PUBLIC_BASE_URL or str(request.base_url).rstrip('/')
+    base_url = resolve_public_base_url(request)
     return {'url': f"{base_url}/api/v1/reports/{report_number}/pdf?token={token}"}
 
 
@@ -1213,7 +1377,7 @@ async def get_image_link(
     await _authorize_report_artifact(report_number, "image", None, authorization)
     session_jti = _extract_session_jti(extract_bearer_token(authorization))
     img_sig = create_media_token(report_number, purpose="image", expires_minutes=120, session_jti=session_jti)
-    base_url = settings.PUBLIC_BASE_URL or str(request.base_url).rstrip('/')
+    base_url = resolve_public_base_url(request)
     return {'url': f"{base_url}/api/v1/reports/{report_number}/image?token={img_sig}"}
 
 

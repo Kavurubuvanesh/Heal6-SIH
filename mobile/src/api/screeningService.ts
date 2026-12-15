@@ -116,20 +116,70 @@ export const ScreeningService = {
     if (request.latitude !== undefined) formData.append('latitude', String(request.latitude));
     if (request.longitude !== undefined) formData.append('longitude', String(request.longitude));
 
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+    };
+    if (request.idempotencyKey) {
+      headers['Idempotency-Key'] = request.idempotencyKey;
+    }
+
     // CRITICAL: Do NOT set 'Content-Type': 'multipart/form-data' explicitly in headers!
     // Doing so overrides and strips the boundary string in React Native / Axios.
     const { data } = await apiClient.post<SinbadResponse>('/api/v1/screenings', formData, {
-      headers: {
-        'Accept': 'application/json',
-      },
+      headers,
       transformRequest: [(data) => data],
       timeout: 60000,
+      onUploadProgress: (progressEvt) => {
+        if (request.onUploadProgress && progressEvt.total && progressEvt.total > 0) {
+          const pct = Math.min(100, Math.max(0, Math.round((progressEvt.loaded / progressEvt.total) * 100)));
+          request.onUploadProgress(pct);
+        }
+      },
     });
     return normalizeReportUrls(data);
   },
   async listReports(): Promise<SinbadResponse[]> {
     const { data } = await apiClient.get<SinbadResponse[]>('/api/v1/reports');
     return Array.isArray(data) ? data.map(normalizeReportUrls) : [];
+  },
+  async listReportsSummary(options?: {
+    limit?: number;
+    offset?: number;
+    etag?: string | null;
+  }): Promise<{ reports: SinbadResponse[] | null; etag: string | null; notModified: boolean }> {
+    const headers: Record<string, string> = {};
+    if (options?.etag) {
+      headers['If-None-Match'] = options.etag;
+    }
+    const resp = await apiClient.get<SinbadResponse[]>('/api/v1/reports', {
+      params: {
+        summary: true,
+        limit: options?.limit ?? 30,
+        offset: options?.offset ?? 0,
+      },
+      headers,
+      validateStatus: (s) => (s >= 200 && s < 300) || s === 304,
+    });
+    const nextEtag = (resp.headers?.etag as string | undefined) || options?.etag || null;
+    if (resp.status === 304) {
+      return { reports: null, etag: nextEtag, notModified: true };
+    }
+    const rows = Array.isArray(resp.data) ? resp.data.map(normalizeReportUrls) : [];
+    return { reports: rows, etag: nextEtag, notModified: false };
+  },
+  async getReportDetail(reportNumber: string): Promise<SinbadResponse | null> {
+    if (!reportNumber) return null;
+    const { data } = await apiClient.get<SinbadResponse>(
+      `/api/v1/reports/${encodeURIComponent(reportNumber)}`
+    );
+    return data ? normalizeReportUrls(data) : null;
+  },
+  async fetchFhirBundle(identifier: string): Promise<Record<string, any>> {
+    const { data } = await apiClient.get<Record<string, any>>(
+      `/api/v1/fhir/Bundle/${encodeURIComponent(identifier)}`,
+      { timeout: 25000 }
+    );
+    return data;
   },
   getPdfUrl(reportNumber: string, token?: string) {
     return `${apiClient.defaults.baseURL}/api/v1/reports/${encodeURIComponent(reportNumber)}/pdf${token ? `?token=${encodeURIComponent(token)}` : ''}`;

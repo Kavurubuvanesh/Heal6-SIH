@@ -16,7 +16,7 @@ import {
   RefreshCw,
   AlertTriangle
 } from 'lucide-react'
-import { fetchFhirBundle, getFhirDownloadUrl } from '../services/api'
+import { fetchFhirBundle, getFhirDownloadUrl, getAuthHeaders } from '../services/api'
 
 export default function FhirExportModal({
   isOpen,
@@ -87,17 +87,33 @@ export default function FhirExportModal({
     }
   }
 
-  const handleDownload = () => {
-    if (!rawText) return
-    const blob = new Blob([rawText], { type: 'application/json' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `Heal6_FHIR_R4_${patientId || 'export'}.json`
-    document.body.appendChild(a)
-    a.click()
-    document.body.removeChild(a)
-    URL.revokeObjectURL(url)
+  const handleDownload = async () => {
+    if (!rawText && !patientId) return
+    const triggerBlobDownload = (blobObj) => {
+      const url = URL.createObjectURL(blobObj)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `Heal6_FHIR_R4_${patientId || 'export'}.json`
+      document.body.appendChild(a)
+      a.click()
+      document.body.removeChild(a)
+      URL.revokeObjectURL(url)
+    }
+    if (patientId) {
+      try {
+        const res = await fetch(getFhirDownloadUrl(patientId), { headers: getAuthHeaders() })
+        if (res.ok) {
+          const blob = await res.blob()
+          triggerBlobDownload(blob)
+          return
+        }
+      } catch {
+        // Fallback to cached rawText below
+      }
+    }
+    if (rawText) {
+      triggerBlobDownload(new Blob([rawText], { type: 'application/fhir+json' }))
+    }
   }
 
   const entries = bundle?.entry || []
@@ -106,6 +122,7 @@ export default function FhirExportModal({
   const conditionResource = entries.find(e => e.resource?.resourceType === 'Condition')?.resource
   const observationResources = entries.filter(e => e.resource?.resourceType === 'Observation').map(e => e.resource)
   const medicationRequests = entries.filter(e => e.resource?.resourceType === 'MedicationRequest').map(e => e.resource)
+  const serviceRequests = entries.filter(e => e.resource?.resourceType === 'ServiceRequest').map(e => e.resource)
   const carePlanResource = entries.find(e => e.resource?.resourceType === 'CarePlan')?.resource
   const hba1cObs = observationResources.find(o => o.code?.coding?.[0]?.code === '4548-4')
   const hba1cDisplay = hba1cObs?.valueQuantity?.value != null
@@ -337,11 +354,11 @@ export default function FhirExportModal({
                 </div>
               )}
 
-              {(medicationRequests.length > 0 || carePlanResource) && (
+              {(medicationRequests.length > 0 || serviceRequests.length > 0 || carePlanResource) && (
                 <div className="p-4 rounded-xl bg-slate-900 border border-emerald-500/30 space-y-2">
                   <div className="flex items-center gap-2">
                     <span className="bg-emerald-950 text-emerald-300 font-mono text-xs px-2 py-0.5 rounded border border-emerald-800">
-                      MedicationRequest / CarePlan
+                      MedicationRequest / CarePlan / ServiceRequest
                     </span>
                     <span className="font-bold text-white text-xs">Physician-Verified Directives</span>
                   </div>
@@ -349,6 +366,15 @@ export default function FhirExportModal({
                     <ul className="space-y-1 text-xs text-slate-300 list-disc list-inside">
                       {medicationRequests.map((rx, idx) => (
                         <li key={rx.id || idx}>{rx.medicationCodeableConcept?.text}</li>
+                      ))}
+                    </ul>
+                  )}
+                  {serviceRequests.length > 0 && (
+                    <ul className="space-y-1 text-xs text-amber-300 list-disc list-inside">
+                      {serviceRequests.map((sr, idx) => (
+                        <li key={sr.id || idx}>
+                          {sr.code?.text || sr.code?.coding?.[0]?.display || 'Specialist Referral'} ({sr.priority || 'routine'})
+                        </li>
                       ))}
                     </ul>
                   )}

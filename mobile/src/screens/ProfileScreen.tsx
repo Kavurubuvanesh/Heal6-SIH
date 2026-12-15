@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Alert, KeyboardAvoidingView, Modal, Platform, ScrollView, StyleSheet, Switch, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -20,6 +20,7 @@ import { extractApiErrorMessage } from '../utils/errorFormat';
 type Props = BottomTabScreenProps<MainTabParamList, 'Profile'>;
 
 const BLOOD_GROUPS = ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'];
+const GENDER_OPTIONS = ['Male', 'Female', 'Other', 'Prefer not to say'];
 
 function computeExactAgeFromIso(iso: string): number | null {
   if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return null;
@@ -43,6 +44,7 @@ const defaults: UserProfile = {
   bloodGroup: '',
   diabetesType: 'type2',
   diabetesDurationYears: '',
+  hba1c: '',
   previousUlcer: false,
   symptoms: '',
   allergies: '',
@@ -55,6 +57,8 @@ export const ProfileScreen = ({ navigation }: Props) => {
   const { language, setLanguage, profile, setProfile, refreshProfile, signOut } = useApp();
   const t = getDictionary(language);
   const [draft, setDraft] = useState<UserProfile>(profile || defaults);
+  const [saving, setSaving] = useState(false);
+  const isDirtyRef = useRef(false);
   const [privacyOpen, setPrivacyOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
@@ -63,24 +67,30 @@ export const ProfileScreen = ({ navigation }: Props) => {
   }, []);
 
   useEffect(() => {
-    if (profile) setDraft(profile);
+    if (profile && !isDirtyRef.current) {
+      setDraft({ ...defaults, ...profile });
+    }
   }, [profile]);
 
-  const update = (key: keyof UserProfile, value: any) =>
+  const update = (key: keyof UserProfile, value: any) => {
+    isDirtyRef.current = true;
     setDraft((p) => ({ ...p, [key]: value }));
+  };
 
   const save = async () => {
+    if (saving) return;
     if (!draft.name || !draft.name.trim()) {
       Alert.alert('Missing Name', 'Please enter your full name before saving.');
       return;
     }
-    let parsedAge: number | null = null;
-    if (draft.age && draft.age.trim()) {
-      parsedAge = Number(draft.age.trim());
-      if (!Number.isFinite(parsedAge) || parsedAge < 1 || parsedAge > 120) {
-        Alert.alert('Invalid Age', 'Please enter a valid age between 1 and 120.');
-        return;
-      }
+    if (!draft.age || !draft.age.trim()) {
+      Alert.alert('Missing Age', 'Please enter your age (1–120) before saving.');
+      return;
+    }
+    const parsedAge = Number(draft.age.trim());
+    if (!Number.isFinite(parsedAge) || parsedAge < 1 || parsedAge > 120) {
+      Alert.alert('Invalid Age', 'Please enter a valid age between 1 and 120.');
+      return;
     }
     if (draft.heightCm && draft.heightCm.trim()) {
       const h = Number(draft.heightCm.trim());
@@ -98,9 +108,16 @@ export const ProfileScreen = ({ navigation }: Props) => {
     }
     if (draft.diabetesDurationYears && draft.diabetesDurationYears.trim()) {
       const dur = Number(draft.diabetesDurationYears.trim());
-      const maxDur = parsedAge !== null ? Math.min(100, parsedAge) : 100;
+      const maxDur = Math.min(100, parsedAge);
       if (!Number.isFinite(dur) || dur < 0 || dur > maxDur) {
         Alert.alert('Invalid Duration', `Diabetes duration must be between 0 and ${maxDur} years.`);
+        return;
+      }
+    }
+    if (draft.hba1c && draft.hba1c.trim() && draft.hba1c.trim().toLowerCase() !== 'not recorded') {
+      const numVal = Number(draft.hba1c.replace('%', '').trim());
+      if (!Number.isFinite(numVal) || numVal < 3.0 || numVal > 20.0) {
+        Alert.alert('Invalid HbA1c', 'Please enter HbA1c percentage between 3.0 and 20.0 (e.g. 7.4%).');
         return;
       }
     }
@@ -111,13 +128,17 @@ export const ProfileScreen = ({ navigation }: Props) => {
         return;
       }
     }
+    setSaving(true);
     try {
       const saved = await AuthService.saveProfile(draft);
+      isDirtyRef.current = false;
       setProfile(saved);
       await AppStorage.setProfile(saved);
       Alert.alert('Saved', 'Profile details updated.');
     } catch (e: any) {
       Alert.alert('Save failed', extractApiErrorMessage(e, 'Could not update profile.'));
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -214,7 +235,22 @@ export const ProfileScreen = ({ navigation }: Props) => {
           onChange={(v: string) => update('age', v)}
           keyboardType="numeric"
         />
-        <Field label={t.gender} value={draft.gender} onChange={(v: string) => update('gender', v)} />
+        <Text style={styles.label}>{t.gender}</Text>
+        <View style={styles.chips}>
+          {GENDER_OPTIONS.map((g) => {
+            const isSelected = draft.gender === g;
+            return (
+              <TouchableOpacity
+                key={g}
+                onPress={() => update('gender', isSelected ? '' : g)}
+                style={[styles.chip, isSelected && styles.chipActive]}
+                activeOpacity={0.75}
+              >
+                <Text style={[styles.chipText, isSelected && styles.chipTextActive]}>{g}</Text>
+              </TouchableOpacity>
+            );
+          })}
+        </View>
         <IsoDatePickerField
           label={t.dob}
           value={draft.dateOfBirth}
@@ -292,6 +328,13 @@ export const ProfileScreen = ({ navigation }: Props) => {
           keyboardType="numeric"
         />
 
+        <Field
+          label="Latest HbA1c (%)"
+          value={draft.hba1c || ''}
+          onChange={(v: string) => update('hba1c', v)}
+          placeholder="e.g. 7.4%"
+        />
+
         {/* Previous Ulcer Switch */}
         <View style={styles.switchRow}>
           <View style={{ flex: 1 }}>
@@ -330,9 +373,14 @@ export const ProfileScreen = ({ navigation }: Props) => {
           onChange={(v: string) => update('emergencyContact', v)}
         />
 
-        <TouchableOpacity style={styles.saveBtn} onPress={save} activeOpacity={0.85}>
+        <TouchableOpacity
+          style={[styles.saveBtn, saving && { opacity: 0.7 }]}
+          onPress={save}
+          disabled={saving}
+          activeOpacity={0.85}
+        >
           <Ionicons name="save-outline" size={18} color={Colors.white} />
-          <Text style={styles.saveText}>{t.saveChanges}</Text>
+          <Text style={styles.saveText}>{saving ? 'Saving...' : t.saveChanges}</Text>
         </TouchableOpacity>
       </View>
 

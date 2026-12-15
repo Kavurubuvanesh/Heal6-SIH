@@ -23,6 +23,8 @@ export const AnalysisLoadingScreen = ({ route, navigation }: Props) => {
   const [step, setStep] = useState(1);
   const [queueing, setQueueing] = useState(false);
   const lastLocationRef = useRef<{ latitude: number | null; longitude: number | null }>({ latitude: null, longitude: null });
+  const idempotencyKeyRef = useRef<string>(`mob-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
+  const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [errorState, setErrorState] = useState<{ title: string; detail: string; isQualityIssue: boolean } | null>(null);
 
   useEffect(() => {
@@ -31,6 +33,7 @@ export const AnalysisLoadingScreen = ({ route, navigation }: Props) => {
 
   const executeAnalysis = async () => {
     setErrorState(null);
+    setUploadPct(null);
     setStep(1);
     const location = await LocationService.getCurrentLocation();
     lastLocationRef.current = location;
@@ -44,6 +47,8 @@ export const AnalysisLoadingScreen = ({ route, navigation }: Props) => {
         cropData,
         latitude: location.latitude ?? undefined,
         longitude: location.longitude ?? undefined,
+        idempotencyKey: idempotencyKeyRef.current,
+        onUploadProgress: (pct) => setUploadPct(pct),
       });
       console.log('✅ [SCREENING] Live ML pipeline result received:', result.reportNumber, result.aiDiagnostics?.task1Classification);
       setStep(3);
@@ -87,7 +92,9 @@ export const AnalysisLoadingScreen = ({ route, navigation }: Props) => {
 
   const subtitles = [
     'Encoding image & capturing location metadata...',
-    'Segmenting tissue & classifying wound markers...',
+    uploadPct !== null && uploadPct < 100
+      ? `Uploading scan securely (${uploadPct}%)...`
+      : 'Segmenting tissue & classifying wound markers...',
     'Generating your clinical screening PDF report...',
   ];
 

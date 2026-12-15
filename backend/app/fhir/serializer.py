@@ -1,7 +1,8 @@
 import copy
+import re
 import uuid
 from datetime import datetime, timezone
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 from app.db.models.patient import Patient
 from app.db.models.assessment import WoundAssessment
 from app.fhir.codes import (
@@ -56,28 +57,58 @@ def _fhir_uuid_uri(resource_key: str) -> str:
     return f"urn:uuid:{uuid.uuid5(uuid.NAMESPACE_URL, f'https://heal6.health/fhir/{resource_key}')}"
 
 
-def build_fhir_bundle(patient: Patient, assessment: WoundAssessment) -> Dict[str, Any]:
+def _safe_fhir_id(raw: Any, fallback: str = "item") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9\-.]", "-", str(raw or "").strip()).strip("-.")
+    return (cleaned or fallback)[:64]
+
+
+def _utc_iso(dt_val: Optional[datetime], fallback_iso: str) -> str:
+    if dt_val is None:
+        return fallback_iso
+    if dt_val.tzinfo is None:
+        return dt_val.replace(tzinfo=timezone.utc).isoformat()
+    return dt_val.isoformat()
+
+
+def _clean_name_parts(raw_name: Any) -> tuple[str, str, List[str]]:
+    clean = " ".join(str(raw_name or "").split()).strip()
+    if not clean:
+        clean = "Anonymous Patient"
+    parts = clean.split(" ")
+    if len(parts) > 1:
+        return clean, parts[-1], parts[:-1]
+    return clean, clean, [clean]
+
+
+def build_fhir_bundle(
+    patient: Patient,
+    assessment: WoundAssessment,
+    referrals: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     """
-    Serializes relational Patient and WoundAssessment models into an
-    authoritative, standards-compliant HL7 FHIR Release 4 (R4 v4.0.1) Document Bundle
-    with a mandatory Composition resource at entry[0] and valid RFC 4122 urn:uuid URIs.
+    Serializes relational Patient and WoundAssessment models (plus persisted ServiceRequest referrals)
+    into an authoritative HL7 FHIR Release 4 (R4 v4.0.1) Document Bundle with Composition at entry[0].
     """
     now_iso = datetime.now(timezone.utc).isoformat()
-    assess_time_iso = assessment.timestamp.isoformat() if assessment.timestamp else now_iso
+    assess_time_iso = _utc_iso(getattr(assessment, "timestamp", None), now_iso)
+    patient_fhir_id = _safe_fhir_id(patient.id, "patient")
+    assess_fhir_id = _safe_fhir_id(assessment.id, "assessment")
+    short_aid = assess_fhir_id[:8]
+    full_name, family_name, given_names = _clean_name_parts(getattr(patient, "name", ""))
 
     bundle_id = str(uuid.uuid4())
-    composition_id = f"comp-{assessment.id[:8]}"
-    report_id = assessment.id
-    condition_id = f"cond-{assessment.id[:8]}"
-    area_obs_id = f"obs-area-{assessment.id[:8]}"
-    sinbad_obs_id = f"obs-sinbad-{assessment.id[:8]}"
-    tissue_gran_id = f"obs-gran-{assessment.id[:8]}"
-    tissue_slough_id = f"obs-slough-{assessment.id[:8]}"
-    tissue_necro_id = f"obs-necro-{assessment.id[:8]}"
-    infection_obs_id = f"obs-inf-{assessment.id[:8]}"
-    hba1c_obs_id = f"obs-hba1c-{assessment.id[:8]}"
+    composition_id = f"comp-{short_aid}"
+    report_id = assess_fhir_id
+    condition_id = f"cond-{short_aid}"
+    area_obs_id = f"obs-area-{short_aid}"
+    sinbad_obs_id = f"obs-sinbad-{short_aid}"
+    tissue_gran_id = f"obs-gran-{short_aid}"
+    tissue_slough_id = f"obs-slough-{short_aid}"
+    tissue_necro_id = f"obs-necro-{short_aid}"
+    infection_obs_id = f"obs-inf-{short_aid}"
+    hba1c_obs_id = f"obs-hba1c-{short_aid}"
 
-    patient_ref = _fhir_uuid_uri(f"Patient/{patient.id}")
+    patient_ref = _fhir_uuid_uri(f"Patient/{patient_fhir_id}")
     composition_ref = _fhir_uuid_uri(f"Composition/{composition_id}")
     report_ref = _fhir_uuid_uri(f"DiagnosticReport/{report_id}")
     condition_ref = _fhir_uuid_uri(f"Condition/{condition_id}")
@@ -94,23 +125,24 @@ def build_fhir_bundle(patient: Patient, assessment: WoundAssessment) -> Dict[str
     # -------------------------------------------------------------
     # 1. FHIR Patient Resource
     # -------------------------------------------------------------
+    raw_hba1c_ext = str(getattr(patient, "hba1c", "") or "").strip()
     fhir_patient = {
         "resourceType": "Patient",
-        "id": patient.id,
+        "id": patient_fhir_id,
         "identifier": [
             {
                 "use": "usual",
                 "system": f"{SYSTEM_HEAL6}/mrn",
-                "value": patient.id
+                "value": str(patient.id)
             }
         ],
         "active": not bool(getattr(patient, "is_archived", False)),
         "name": [
             {
                 "use": "official",
-                "text": patient.name or "Anonymous",
-                "family": (patient.name or "Anonymous").split()[-1] if len((patient.name or "Anonymous").split()) > 1 else (patient.name or "Anonymous"),
-                "given": (patient.name or "Anonymous").split()[:-1] if len((patient.name or "Anonymous").split()) > 1 else [patient.name or "Anonymous"]
+                "text": full_name,
+                "family": family_name,
+                "given": given_names
             }
         ],
         "gender": (patient.gender or "unknown").lower() if (patient.gender or "unknown").lower() in ("male", "female", "other", "unknown") else "unknown",
@@ -118,7 +150,15 @@ def build_fhir_bundle(patient: Patient, assessment: WoundAssessment) -> Dict[str
             {
                 "url": f"{SYSTEM_HEAL6}/diabetes-type",
                 "valueString": patient.diabetes_type or "Type 2 DM"
-            }
+            },
+            *(
+                [{
+                    "url": f"{SYSTEM_HEAL6}/hba1c",
+                    "valueString": raw_hba1c_ext
+                }]
+                if raw_hba1c_ext and raw_hba1c_ext.lower() not in ("not recorded", "n/a", "unknown", "none")
+                else []
+            ),
         ]
     }
     entries.append({"fullUrl": patient_ref, "resource": fhir_patient})
@@ -131,7 +171,14 @@ def build_fhir_bundle(patient: Patient, assessment: WoundAssessment) -> Dict[str
         if (is_verified and assessment.final_verified_score is not None)
         else (assessment.sinbad_score or 0)
     )
-    has_active_ulcer = bool(float(assessment.wound_area_cm2 or 0.0) > 0.0)
+    has_verified_ulcer_flag = bool(
+        is_verified and (
+            int(assessment.area_score or 0) == 1
+            or int(assessment.depth_score or 0) == 1
+            or int(assessment.site_score or 0) == 1
+        )
+    )
+    has_active_ulcer = bool(float(assessment.wound_area_cm2 or 0.0) > 0.0) or has_verified_ulcer_flag
 
     # -------------------------------------------------------------
     # 2. FHIR Condition Resource (ONLY when an active ulcer is present; provisional until doctor signs off)
@@ -251,13 +298,63 @@ def build_fhir_bundle(patient: Patient, assessment: WoundAssessment) -> Dict[str
         "subject": {"reference": patient_ref},
         "effectiveDateTime": assess_time_iso,
         "valueInteger": effective_sinbad,
-        "component": [
-            {"code": {"text": "Site (Hindfoot=1, Forefoot=0)"}, "valueInteger": assessment.site_score},
-            {"code": {"text": "Ischemia (Reduced=1, Normal=0)"}, "valueInteger": assessment.ischemia_score},
-            {"code": {"text": "Neuropathy (Loss=1, Intact=0)"}, "valueInteger": assessment.neuropathy_score},
-            {"code": {"text": "Bacterial Infection (Present=1, None=0)"}, "valueInteger": assessment.bacterial_score},
+            "component": [
+            {
+                "code": {
+                    "coding": [{
+                        "system": (SNOMED_HINDFOOT if assessment.site_score == 1 else SNOMED_FOREFOOT)["system"],
+                        "code": (SNOMED_HINDFOOT if assessment.site_score == 1 else SNOMED_FOREFOOT)["code"],
+                        "display": (SNOMED_HINDFOOT if assessment.site_score == 1 else SNOMED_FOREFOOT)["display"],
+                    }],
+                    "text": "Site (Hindfoot=1, Forefoot=0)",
+                },
+                "valueInteger": assessment.site_score,
+            },
+            {
+                "code": {
+                    "coding": [{
+                        "system": SNOMED_ISCHEMIA["system"],
+                        "code": SNOMED_ISCHEMIA["code"],
+                        "display": SNOMED_ISCHEMIA["display"],
+                    }],
+                    "text": "Ischemia (Reduced=1, Normal=0)",
+                },
+                "valueInteger": assessment.ischemia_score,
+            },
+            {
+                "code": {
+                    "coding": [{
+                        "system": SNOMED_NEUROPATHY["system"],
+                        "code": SNOMED_NEUROPATHY["code"],
+                        "display": SNOMED_NEUROPATHY["display"],
+                    }],
+                    "text": "Neuropathy (Loss=1, Intact=0)",
+                },
+                "valueInteger": assessment.neuropathy_score,
+            },
+            {
+                "code": {
+                    "coding": [{
+                        "system": LOINC_BACTERIAL_EVIDENCE["system"],
+                        "code": LOINC_BACTERIAL_EVIDENCE["code"],
+                        "display": LOINC_BACTERIAL_EVIDENCE["display"],
+                    }],
+                    "text": "Bacterial Infection (Present=1, None=0)",
+                },
+                "valueInteger": assessment.bacterial_score,
+            },
             {"code": {"text": "Area >= 1cm2 (Yes=1, No=0)"}, "valueInteger": assessment.area_score},
-            {"code": {"text": "Depth to Bone/Capsule (Yes=1, No=0)"}, "valueInteger": assessment.depth_score},
+            {
+                "code": {
+                    "coding": [{
+                        "system": SNOMED_PROBE_TO_BONE["system"],
+                        "code": SNOMED_PROBE_TO_BONE["code"],
+                        "display": SNOMED_PROBE_TO_BONE["display"],
+                    }],
+                    "text": "Depth to Bone/Capsule (Yes=1, No=0)",
+                },
+                "valueInteger": assessment.depth_score,
+            },
         ]
     }
     entries.append({"fullUrl": sinbad_obs_ref, "resource": fhir_sinbad_obs})
@@ -419,7 +516,7 @@ def build_fhir_bundle(patient: Patient, assessment: WoundAssessment) -> Dict[str
     # -------------------------------------------------------------
     val_obj = assessment.__dict__.get("validation")
     if is_verified and val_obj and getattr(val_obj, "physician_name", None):
-        author_id = f"prac-{assessment.id[:8]}"
+        author_id = f"prac-{short_aid}"
         author_ref = _fhir_uuid_uri(f"Practitioner/{author_id}")
         author_display = str(val_obj.physician_name).strip()
         author_resource = {
@@ -462,7 +559,7 @@ def build_fhir_bundle(patient: Patient, assessment: WoundAssessment) -> Dict[str
                     rx_text = str(item or "").strip()
                 if not rx_text:
                     continue
-                med_id = f"medrx-{assessment.id[:8]}-{idx}"
+                med_id = f"medrx-{short_aid}-{idx}"
                 med_ref = _fhir_uuid_uri(f"MedicationRequest/{med_id}")
                 med_req = {
                     "resourceType": "MedicationRequest",
@@ -470,12 +567,8 @@ def build_fhir_bundle(patient: Patient, assessment: WoundAssessment) -> Dict[str
                     "status": "active",
                     "intent": "order",
                     "medicationCodeableConcept": {"text": rx_text},
-                    "subject": {"reference": patient_ref, "display": patient.name},
-                    "authoredOn": (
-                        val_obj.verified_at.isoformat()
-                        if getattr(val_obj, "verified_at", None)
-                        else now_iso
-                    ),
+                    "subject": {"reference": patient_ref, "display": full_name},
+                    "authoredOn": _utc_iso(getattr(val_obj, "verified_at", None), now_iso),
                     "requester": {"reference": author_ref, "display": author_display},
                 }
                 entries.append({"fullUrl": med_ref, "resource": med_req})
@@ -485,7 +578,7 @@ def build_fhir_bundle(patient: Patient, assessment: WoundAssessment) -> Dict[str
         precautions = getattr(val_obj, "precautions", None) or []
         follow_up = str(getattr(val_obj, "follow_up_date", "") or "").strip()
         if doc_notes or precautions or follow_up:
-            careplan_id = f"careplan-{assessment.id[:8]}"
+            careplan_id = f"careplan-{short_aid}"
             careplan_ref = _fhir_uuid_uri(f"CarePlan/{careplan_id}")
             activities = []
             for p_item in (precautions if isinstance(precautions, list) else []):
@@ -501,12 +594,47 @@ def build_fhir_bundle(patient: Patient, assessment: WoundAssessment) -> Dict[str
                 "intent": "plan",
                 "title": "Physician-Verified Diabetic Foot Care Plan",
                 "description": doc_notes or "Diabetic foot management and surveillance plan.",
-                "subject": {"reference": patient_ref, "display": patient.name},
+                "subject": {"reference": patient_ref, "display": full_name},
                 "author": {"reference": author_ref, "display": author_display},
                 **({"activity": activities} if activities else {}),
             }
             entries.append({"fullUrl": careplan_ref, "resource": careplan})
             directive_refs.append({"reference": careplan_ref, "display": "Physician CarePlan"})
+
+    # Persisted Specialist / Vascular ServiceRequest Referrals
+    for r_idx, ref_row in enumerate(referrals or [], start=1):
+        if not isinstance(ref_row, dict):
+            continue
+        raw_sr = ref_row.get("fhirServiceRequest")
+        if isinstance(raw_sr, str):
+            try:
+                import json as _json
+                raw_sr = _json.loads(raw_sr)
+            except Exception:
+                raw_sr = None
+        sr_id = _safe_fhir_id(ref_row.get("referralCode") or f"ref-{short_aid}-{r_idx}")
+        sr_ref = _fhir_uuid_uri(f"ServiceRequest/{sr_id}")
+        if isinstance(raw_sr, dict):
+            sr_res = copy.deepcopy(raw_sr)
+            sr_res["id"] = sr_id
+            sr_res["subject"] = {"reference": patient_ref, "display": full_name}
+        else:
+            sr_res = {
+                "resourceType": "ServiceRequest",
+                "id": sr_id,
+                "status": "active",
+                "intent": "order",
+                "priority": "stat" if ref_row.get("priority") == "stat" else "routine",
+                "code": {"text": str(ref_row.get("departmentLabel") or ref_row.get("department") or "Specialist Referral")},
+                "subject": {"reference": patient_ref, "display": full_name},
+                "authoredOn": str(ref_row.get("createdAt") or now_iso),
+                **({"note": [{"text": str(ref_row["clinicalNotes"])}]} if ref_row.get("clinicalNotes") else {}),
+            }
+        entries.append({"fullUrl": sr_ref, "resource": sr_res})
+        directive_refs.append({
+            "reference": sr_ref,
+            "display": f"Referral: {ref_row.get('departmentLabel') or sr_id}",
+        })
 
     # -------------------------------------------------------------
     # 12. FHIR DiagnosticReport Resource (LOINC 39135-9)
@@ -548,12 +676,12 @@ def build_fhir_bundle(patient: Patient, assessment: WoundAssessment) -> Dict[str
             }],
             "text": "Heal6 Diabetic Foot Screening & Decision-Support Report"
         },
-        "subject": {"reference": patient_ref, "display": patient.name},
+        "subject": {"reference": patient_ref, "display": full_name},
         "effectiveDateTime": assess_time_iso,
         "issued": now_iso,
         "performer": performers,
         "result": result_refs,
-        "presentedForm": presented_form,
+        **({"presentedForm": presented_form} if presented_form else {}),
         "conclusion": conclusion_text
     }
     entries.insert(0, {"fullUrl": report_ref, "resource": fhir_report})
@@ -573,7 +701,7 @@ def build_fhir_bundle(patient: Patient, assessment: WoundAssessment) -> Dict[str
     ]
     if directive_refs:
         sections.append({
-            "title": "Physician-Verified Prescriptions & Care Plan",
+            "title": "Physician-Verified Prescriptions, Care Plan & Referrals",
             "entry": directive_refs
         })
 
@@ -589,7 +717,7 @@ def build_fhir_bundle(patient: Patient, assessment: WoundAssessment) -> Dict[str
             }],
             "text": "Heal6 Diabetic Foot Ulcer Clinical Assessment Document"
         },
-        "subject": {"reference": patient_ref, "display": patient.name},
+        "subject": {"reference": patient_ref, "display": full_name},
         "date": now_iso,
         "author": performers,
         "title": f"Heal6 DFU Assessment — {patient.id}",
@@ -603,7 +731,7 @@ def build_fhir_bundle(patient: Patient, assessment: WoundAssessment) -> Dict[str
         "id": bundle_id,
         "identifier": {
             "system": f"{SYSTEM_HEAL6}/bundles",
-            "value": f"heal6-doc-{assessment.id}"
+            "value": f"heal6-doc-{assess_fhir_id}"
         },
         "type": "document",
         "timestamp": now_iso,
@@ -632,8 +760,9 @@ def build_standalone_diagnostic_report(patient: Patient, assessment: WoundAssess
     if not report_resource:
         raise ValueError("DiagnosticReport resource could not be constructed.")
 
-    patient_rel_ref = f"Patient/{patient.id}"
-    report_resource["subject"] = {"reference": patient_rel_ref, "display": patient.name}
+    patient_rel_ref = f"Patient/{_safe_fhir_id(patient.id, 'patient')}"
+    clean_patient_name, _, _ = _clean_name_parts(getattr(patient, "name", ""))
+    report_resource["subject"] = {"reference": patient_rel_ref, "display": clean_patient_name}
 
     contained: List[Dict[str, Any]] = []
     contained_ids = set()

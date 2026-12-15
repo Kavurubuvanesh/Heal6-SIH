@@ -4,10 +4,11 @@ import {
   Circle, ShieldCheck, Check, Pill, FirstAid, CalendarCheck, CaretRight
 } from '@phosphor-icons/react'
 
-export default function EmergencyAlert({ onOpenSchedule, onOpenRx, onOpenCare, onOpenAppt, data, recommendation }) {
+export default function EmergencyAlert({ onOpenSchedule, onOpenRx, onOpenCare, onOpenAppt, data, recommendation, hasActiveConsult = false }) {
   // Explicitly require physician verification flag (never treat offline Edge queue as verified!)
   const isVerified = Boolean(data?.verifiedByDoctor);
   const isPending = !isVerified;
+  const isOfflineOnly = Boolean(data?.isOfflineEdge);
 
   return (
     <div className="space-y-6">
@@ -37,10 +38,13 @@ export default function EmergencyAlert({ onOpenSchedule, onOpenRx, onOpenCare, o
 
         <button
           onClick={onOpenSchedule}
-          className="w-full relative z-10 py-2.5 text-white rounded-lg font-bold shadow-md transition-all flex items-center justify-center gap-2 text-sm hover:opacity-90"
+          disabled={isOfflineOnly}
+          title={isOfflineOnly ? 'Appointment booking requires an internet connection after cloud sync.' : 'Request a clinic consultation'}
+          className="w-full relative z-10 py-2.5 text-white rounded-lg font-bold shadow-md transition-all flex items-center justify-center gap-2 text-sm hover:opacity-90 disabled:opacity-55 disabled:cursor-not-allowed cursor-pointer"
           style={{ backgroundColor: data?.triageColor }}
         >
-          <CalendarPlus weight="bold" className="text-lg" /> Request Clinic Consultation
+          <CalendarPlus weight="bold" className="text-lg" />
+          <span>{isOfflineOnly ? 'Sync Online to Book Consult' : 'Request Clinic Consultation'}</span>
         </button>
       </div>
 
@@ -69,7 +73,10 @@ export default function EmergencyAlert({ onOpenSchedule, onOpenRx, onOpenCare, o
               {isPending ? <Circle weight="bold" className="mr-1" /> : <CheckCircle weight="fill" className="mr-1" />} Doctor Reviewed
             </span>
             <div className="flex-1 border-t border-gray-300 mx-2 border-dashed"></div>
-            <span className="flex items-center text-gray-400"><Circle weight="bold" className="mr-1" /> Pending Consult</span>
+            <span className={`flex items-center ${hasActiveConsult ? 'text-heal6-teal' : 'text-gray-400'}`}>
+              {hasActiveConsult ? <CheckCircle weight="fill" className="mr-1" /> : <Circle weight="bold" className="mr-1" />}
+              {hasActiveConsult ? 'Consult Scheduled' : 'Pending Consult'}
+            </span>
           </div>
         </div>
 

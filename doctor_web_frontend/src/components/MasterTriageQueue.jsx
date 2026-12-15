@@ -118,6 +118,10 @@ function getTriagePresentation(triageLevel, score) {
   }
 }
 
+function toLocalIsoDate(d = new Date()) {
+  return d.toLocaleDateString('en-CA')
+}
+
 export default function MasterTriageQueue({
   cases = [],
   appointments = [],
@@ -166,14 +170,26 @@ export default function MasterTriageQueue({
   const [bookDate, setBookDate] = useState(() => {
     const d = new Date()
     d.setDate(d.getDate() + 7)
-    return d.toISOString().split('T')[0]
+    return toLocalIsoDate(d)
   })
   const [bookTime, setBookTime] = useState('10:00 AM')
   const [bookReason, setBookReason] = useState('Diabetic Foot Follow-Up Review')
   const [bookNotes, setBookNotes] = useState('')
   const [bookSaving, setBookSaving] = useState(false)
 
-  const todayIso = new Date().toISOString().split('T')[0]
+  const todayIso = toLocalIsoDate()
+
+  useEffect(() => {
+    if (!rescheduleTarget && !bookModalOpen) return
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        if (!rescheduleSaving) setRescheduleTarget(null)
+        if (!bookSaving) setBookModalOpen(false)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [rescheduleTarget, bookModalOpen, rescheduleSaving, bookSaving])
 
   useEffect(() => {
     setCurrentPage(1)
@@ -1175,10 +1191,16 @@ export default function MasterTriageQueue({
                 <Clock className="w-4 h-4 text-[#12464e] dark:text-[#aceba7]" />
                 <span>Reschedule Visit — {formatPatientName(rescheduleTarget.name || rescheduleTarget.patientId)}</span>
               </h3>
-              <button type="button" onClick={() => setRescheduleTarget(null)} className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer">
+              <button type="button" onClick={() => { setApptError(''); setRescheduleTarget(null) }} className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer">
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            {apptError && (
+              <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs font-semibold text-rose-700 dark:text-rose-300">
+                {apptError}
+              </div>
+            )}
 
             <div className="grid grid-cols-2 gap-3 text-xs">
               <div>
@@ -1251,10 +1273,16 @@ export default function MasterTriageQueue({
                 <Calendar className="w-4 h-4 text-[#12464e] dark:text-[#aceba7]" />
                 <span>Book Confirmed Follow-Up Visit</span>
               </h3>
-              <button type="button" onClick={() => setBookModalOpen(false)} className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer">
+              <button type="button" onClick={() => { setApptError(''); setBookModalOpen(false) }} className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer">
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            {apptError && (
+              <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs font-semibold text-rose-700 dark:text-rose-300">
+                {apptError}
+              </div>
+            )}
 
             {sortedCases.length > 0 && (
               <div className="text-xs">

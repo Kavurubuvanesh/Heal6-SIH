@@ -103,12 +103,15 @@ async def lifespan(app: FastAPI):
         logger.error(f"Database initialization failed: {db_err}")
 
     try:
-        workers_env = int(os.getenv("WEB_CONCURRENCY", "1") or "1")
+        workers_env = max(
+            int(os.getenv("UVICORN_WORKERS", "1") or "1"),
+            int(os.getenv("WEB_CONCURRENCY", "1") or "1"),
+        )
     except ValueError:
         workers_env = 1
     if workers_env > 1 and not settings.REDIS_URL:
         logger.warning(
-            f"WEB_CONCURRENCY={workers_env} without REDIS_URL: real-time WS/SSE fanout, "
+            f"Multi-worker mode ({workers_env} workers) without REDIS_URL: real-time WS/SSE fanout, "
             "stream tickets, and rate limits will be worker-local. Configure REDIS_URL for multi-worker deployments."
         )
     await event_bus.start_redis_subscriber()
@@ -126,6 +129,14 @@ async def lifespan(app: FastAPI):
         logger.error(f"Model pre-warming failed (health/ready will report DEGRADED): {e}")
     yield
     await event_bus.stop_redis_subscriber()
+    try:
+        from app.core.database import engine as async_engine
+        from app.db.patient_db import dispose_pg_engine
+        await async_engine.dispose()
+        dispose_pg_engine()
+    except Exception:
+        pass
+    object_storage.close()
     logger.info("Shutting down Heal6 diagnostic pipeline...")
 
 
@@ -147,7 +158,8 @@ app.add_middleware(
     allow_origins=settings.CORS_ORIGINS,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "Accept", "X-Requested-With"],
+    allow_headers=["Authorization", "Content-Type", "Accept", "X-Requested-With", "If-None-Match", "Idempotency-Key"],
+    expose_headers=["ETag"],
 )
 
 

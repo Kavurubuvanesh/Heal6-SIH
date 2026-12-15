@@ -55,7 +55,12 @@ export const AuthService = {
 
   async logout(): Promise<void> {
     try {
-      await apiClient.delete('/api/v1/profile/push-token').catch(() => {});
+      const pushToken = await AppStorage.getPushToken().catch(() => null);
+      await apiClient
+        .delete('/api/v1/profile/push-token', {
+          params: pushToken ? { token: pushToken } : undefined,
+        })
+        .catch(() => {});
       await apiClient.post('/api/v1/auth/logout');
     } catch {
       // Best-effort server token revocation (always clear local storage even if offline)

@@ -3,15 +3,20 @@ import os
 import re
 import uuid
 from datetime import datetime, timezone
-from fastapi import APIRouter, HTTPException, Request, status, Depends
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, status, Depends
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 from typing import List, Optional, Dict, Any
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.core.event_bus import event_bus
+from app.core.rate_limit import _client_ip
 from app.core.security import get_current_doctor, authorize_doctor_or_patient_access
 from app.db.patient_db import record_audit_event
+from app.services.notification_service import (
+    notify_clinic_critical_alert_sync,
+    notify_patient_clinical_update_sync,
+)
 from app.crud import (
     get_patient_by_id as fetch_patient_record,
     get_active_triage_queue,
@@ -189,7 +194,7 @@ async def archive_patient(
         record_audit_event,
         "doctor", doctor["email"], doctor["name"],
         "PATIENT_ARCHIVED", "patient", patient_id, {"isArchived": True},
-        request.client.host if request.client else "",
+        _client_ip(request),
     )
     return {"status": "success", "patientId": patient_id, "isArchived": True}
 
@@ -211,7 +216,7 @@ async def unarchive_patient(
         record_audit_event,
         "doctor", doctor["email"], doctor["name"],
         "PATIENT_RESTORED", "patient", patient_id, {"isArchived": False},
-        request.client.host if request.client else "",
+        _client_ip(request),
     )
     return {"status": "success", "patientId": patient_id, "isArchived": False}
 
@@ -266,7 +271,7 @@ async def get_patient_by_id(
             record_audit_event,
             "doctor", doc["email"], doc["name"],
             "PATIENT_CHART_VIEWED", "patient", patient_id, {},
-            request.client.host if request.client else "",
+            _client_ip(request),
         )
     return assessment.to_dict()
 
@@ -284,7 +289,7 @@ async def intake_patient(
         record_audit_event,
         "doctor", doctor["email"], doctor["name"],
         "DOCTOR_PATIENT_INTAKE", "patient", str(updated.get("id") or ""), {},
-        request.client.host if request.client else "",
+        _client_ip(request),
     )
     return {"status": "success", "patient": updated}
 
@@ -294,6 +299,7 @@ async def request_patient_reverify(
     patient_id: str,
     payload: ReverifyPayload,
     request: Request,
+    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
     actor: Dict[str, Any] = Depends(authorize_doctor_or_patient_access),
 ):
@@ -443,7 +449,14 @@ async def request_patient_reverify(
         actor_role, actor_id, patient.name if patient else patient_id,
         "PATIENT_REVERIFY_REQUESTED", "patient", patient_id,
         {"extraPhotosSaved": len(saved_photo_entries), "hasNotes": bool((payload.patientNotes or "").strip())},
-        request.client.host if request.client else "",
+        _client_ip(request),
+    )
+    background_tasks.add_task(
+        notify_clinic_critical_alert_sync,
+        f"Patient Re-Verification Requested — {patient.name if patient else patient_id}",
+        f"Patient {patient.name if patient else patient_id} ({patient_id}) requested manual physician re-verification ({len(saved_photo_entries)} extra photos). Notes: {(payload.patientNotes or '').strip()[:300] or 'None'}",
+        "REVERIFY_REQUESTED",
+        patient_id,
     )
     return {
         "status": "success",
@@ -459,6 +472,7 @@ async def verify_patient_report(
     patient_id: str,
     payload: VerificationPayload,
     request: Request,
+    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
     doctor: Dict[str, Any] = Depends(get_current_doctor),
 ):
@@ -673,17 +687,13 @@ async def verify_patient_report(
     payload_dict["verifiedDepth"] = bool(assessment.depth_score == 1)
     payload_dict["physicianName"] = signing_physician
     await event_bus.broadcast_patient_verified(patient_id, payload_dict)
-    try:
-        from app.services.notification_service import notify_patient_clinical_update_sync
-        await run_in_threadpool(
-            notify_patient_clinical_update_sync,
-            patient_id,
-            f"Doctor Review Ready ({verified_triage_level})",
-            f"{signing_physician} signed off your foot screening (SINBAD {effective_score}/6). Open Heal6 to view care notes and prescriptions.",
-            {"type": "doctor_review", "patientId": patient_id, "reportNumber": linked_report_num or ""},
-        )
-    except Exception:
-        pass
+    background_tasks.add_task(
+        notify_patient_clinical_update_sync,
+        patient_id,
+        f"Doctor Review Ready ({verified_triage_level})",
+        f"{signing_physician} signed off your foot screening (SINBAD {effective_score}/6). Open Heal6 to view care notes and prescriptions.",
+        {"type": "doctor_review", "patientId": patient_id, "reportNumber": linked_report_num or ""},
+    )
     await run_in_threadpool(
         record_audit_event,
         "doctor", doctor["email"], signing_physician,
@@ -694,7 +704,7 @@ async def verify_patient_report(
             "reviewStatus": payload.reviewStatus,
             "prescriptionCount": len(payload.prescriptions or []),
         },
-        request.client.host if request.client else "",
+        _client_ip(request),
     )
     return {
         "status": "success",
@@ -945,6 +955,7 @@ async def create_patient_referral(
     patient_id: str,
     payload: ReferralPayload,
     request: Request,
+    background_tasks: BackgroundTasks,
     doctor: Dict[str, Any] = Depends(get_current_doctor),
 ):
     dept_map = {
@@ -962,6 +973,16 @@ async def create_patient_referral(
         "stat" if payload.priority == "stat" else "asap" if payload.priority == "expedited" else "routine"
     )
     signing_physician = doctor.get("name") or "Attending Physician"
+    snomed_dept_map = {
+        "limb_salvage": ("306206005", "Referral to vascular surgery service"),
+        "vascular_surgery": ("306206005", "Referral to vascular surgery service"),
+        "podiatric_surgery": ("306181006", "Referral to podiatry service"),
+        "infectious_disease": ("306163007", "Referral to infectious diseases service"),
+    }
+    snomed_code, snomed_display = snomed_dept_map.get(
+        payload.department,
+        ("3457005", "Patient referral"),
+    )
     fhir_service_request = {
         "resourceType": "ServiceRequest",
         "id": referral_code,
@@ -973,12 +994,22 @@ async def create_patient_referral(
                 "coding": [
                     {
                         "system": "http://snomed.info/sct",
-                        "code": "306206005",
-                        "display": "Referral to vascular surgery service",
+                        "code": snomed_code,
+                        "display": snomed_display,
                     }
                 ]
             }
         ],
+        "code": {
+            "coding": [
+                {
+                    "system": "http://snomed.info/sct",
+                    "code": snomed_code,
+                    "display": snomed_display,
+                }
+            ],
+            "text": dept_label,
+        },
         "subject": {
             "reference": f"Patient/{patient_id}",
             "display": payload.patientName or patient_id,
@@ -1025,24 +1056,28 @@ async def create_patient_referral(
         "priority": payload.priority,
         "createdAt": now_iso,
     })
-    try:
-        from app.services.notification_service import notify_patient_clinical_update_sync
-        prio_tag = "URGENT STAT" if payload.priority == "stat" else payload.priority.upper()
-        await run_in_threadpool(
-            notify_patient_clinical_update_sync,
+    prio_tag = "URGENT STAT" if payload.priority == "stat" else payload.priority.upper()
+    background_tasks.add_task(
+        notify_patient_clinical_update_sync,
+        patient_id,
+        f"{prio_tag} Specialist Referral Issued",
+        f"{signing_physician} referred you to {dept_label} ({saved['referralCode']}). Please review instructions in Heal6 promptly.",
+        {"type": "vascular_referral", "patientId": patient_id, "referralCode": saved["referralCode"], "priority": payload.priority},
+    )
+    if payload.priority == "stat":
+        background_tasks.add_task(
+            notify_clinic_critical_alert_sync,
+            f"STAT Specialist Referral ({saved['referralCode']}) — {saved['patientName']}",
+            f"{signing_physician} dispatched a STAT referral to {dept_label} for {saved['patientName']} ({patient_id}): {payload.clinicalNotes}",
+            "VASCULAR_REFERRAL_DISPATCHED",
             patient_id,
-            f"{prio_tag} Specialist Referral Issued",
-            f"{signing_physician} referred you to {dept_label} ({saved['referralCode']}). Please review instructions in Heal6 promptly.",
-            {"type": "vascular_referral", "patientId": patient_id, "referralCode": saved["referralCode"], "priority": payload.priority},
         )
-    except Exception:
-        pass
     await run_in_threadpool(
         record_audit_event,
         "doctor", doctor["email"], doctor["name"],
         "VASCULAR_REFERRAL_DISPATCHED", "referral", saved["referralCode"],
         {"patientId": patient_id, "department": payload.department, "priority": payload.priority},
-        request.client.host if request.client else "",
+        _client_ip(request),
     )
 
     return {

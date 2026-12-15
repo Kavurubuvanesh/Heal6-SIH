@@ -15,6 +15,7 @@ import { IsoDatePickerField } from '../components/common/IsoDatePickerField';
 import { extractApiErrorMessage } from '../utils/errorFormat';
 
 const BLOOD_GROUPS = ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'];
+const GENDER_OPTIONS = ['Male', 'Female', 'Other', 'Prefer not to say'];
 
 function computeExactAgeFromIso(iso: string): number | null {
   if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return null;
@@ -38,6 +39,7 @@ const blank: UserProfile = {
   bloodGroup: '',
   diabetesType: 'type2',
   diabetesDurationYears: '',
+  hba1c: '',
   previousUlcer: false,
   symptoms: '',
   allergies: '',
@@ -114,6 +116,12 @@ export const ProfileSetupScreen = ({ navigation }: Props) => {
         return Alert.alert('Invalid Duration', 'Diabetes duration cannot exceed your age or 100 years.');
       }
     }
+    if (profile.hba1c?.trim() && profile.hba1c.trim().toLowerCase() !== 'not recorded') {
+      const numVal = Number(profile.hba1c.replace('%', '').trim());
+      if (!Number.isFinite(numVal) || numVal < 3.0 || numVal > 20.0) {
+        return Alert.alert('Invalid HbA1c', 'Please enter HbA1c percentage between 3.0 and 20.0 (e.g. 7.4%).');
+      }
+    }
     if (profile.phone?.trim()) {
       const digits = profile.phone.replace(/\D/g, '');
       if (digits.length < 7 || digits.length > 15) {
@@ -176,12 +184,22 @@ export const ProfileSetupScreen = ({ navigation }: Props) => {
         onChange={(v: string) => update('age', v)}
         keyboardType="numeric"
       />
-      <Field
-        label={t.gender}
-        value={profile.gender}
-        onChange={(v: string) => update('gender', v)}
-        placeholder="e.g. Male / Female / Other"
-      />
+      <Text style={styles.label}>{t.gender}</Text>
+      <View style={styles.chips}>
+        {GENDER_OPTIONS.map((g) => {
+          const isSelected = profile.gender === g;
+          return (
+            <TouchableOpacity
+              key={g}
+              onPress={() => update('gender', isSelected ? '' : g)}
+              style={[styles.chip, isSelected && styles.chipActive]}
+              activeOpacity={0.75}
+            >
+              <Text style={[styles.chipText, isSelected && styles.chipTextActive]}>{g}</Text>
+            </TouchableOpacity>
+          );
+        })}
+      </View>
       <IsoDatePickerField
         label={t.dob}
         value={profile.dateOfBirth}
@@ -256,6 +274,13 @@ export const ProfileSetupScreen = ({ navigation }: Props) => {
         value={profile.diabetesDurationYears}
         onChange={(v: string) => update('diabetesDurationYears', v)}
         keyboardType="numeric"
+      />
+
+      <Field
+        label="Latest HbA1c (%)"
+        value={profile.hba1c || ''}
+        onChange={(v: string) => update('hba1c', v)}
+        placeholder="e.g. 7.4%"
       />
 
       <Text style={styles.label}>{t.previousUlcer}</Text>

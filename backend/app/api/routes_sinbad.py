@@ -8,7 +8,7 @@ import numpy as np
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Tuple
-from fastapi import APIRouter, UploadFile, File, Form, HTTPException, status, Depends, Request
+from fastapi import APIRouter, BackgroundTasks, UploadFile, File, Form, HTTPException, status, Depends, Request
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.ext.asyncio import AsyncSession
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -25,9 +25,14 @@ from app.ml_engine.calibration import (
 from app.ml_engine.explainability import generate_explainability_report
 from app.ml_engine.depth_metrology import compute_volumetric_depth_metrology
 from app.services.report_service import build_pdf
-from app.core.config import settings
+from app.services.notification_service import (
+    notify_clinic_critical_alert_sync,
+    notify_patient_clinical_update_sync,
+)
+from app.core.config import resolve_public_base_url, settings
 from app.core.database import get_db
 from app.core.event_bus import event_bus
+from app.core.rate_limit import _client_ip
 from app.core.security import get_current_doctor, create_media_token
 from app.core.upload_safety import (
     InvalidImageUploadError,
@@ -258,25 +263,29 @@ def _save_image_and_build_pdf_sync(
     rel_pdf_key: str,
 ) -> None:
     """Saves JPEG, compiles ReportLab PDF, pushes both to portable Object Storage, and cleans local temp files in cloud mode."""
-    jpeg_buf = io.BytesIO()
-    pil_image.save(jpeg_buf, format='JPEG', quality=90)
-    jpeg_bytes = jpeg_buf.getvalue()
-    image_path.parent.mkdir(parents=True, exist_ok=True)
-    image_path.write_bytes(jpeg_bytes)
-    object_storage.put_bytes(rel_image_key, jpeg_bytes, "image/jpeg")
+    from app.services.object_storage import object_storage
 
-    build_pdf(str(pdf_path), pdf_payload, str(image_path))
-    if pdf_path.exists():
-        object_storage.put_bytes(rel_pdf_key, pdf_path.read_bytes(), "application/pdf")
+    try:
+        jpeg_buf = io.BytesIO()
+        pil_image.save(jpeg_buf, format='JPEG', quality=90)
+        jpeg_bytes = jpeg_buf.getvalue()
+        image_path.parent.mkdir(parents=True, exist_ok=True)
+        image_path.write_bytes(jpeg_bytes)
+        object_storage.put_bytes(rel_image_key, jpeg_bytes, "image/jpeg")
 
-    if object_storage.backend != "local":
-        image_path.unlink(missing_ok=True)
-        pdf_path.unlink(missing_ok=True)
+        build_pdf(str(pdf_path), pdf_payload, str(image_path))
+        if pdf_path.exists():
+            object_storage.put_bytes(rel_pdf_key, pdf_path.read_bytes(), "application/pdf")
+    finally:
+        if object_storage.backend != "local":
+            image_path.unlink(missing_ok=True)
+            pdf_path.unlink(missing_ok=True)
 
 
 @router.post("/analyze-wound", summary="Run Full Clinical SINBAD & Multi-Tissue Analysis")
 async def analyze_wound(
     request: Request,
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(..., description="High-resolution clinical wound image with ArUco marker"),
     is_hindfoot: str = Form("false", description="Ulcer location on midfoot or hindfoot"),
     has_ischemia: str = Form("false", description="Reduced pedal pulses or ABI < 0.8"),
@@ -583,7 +592,7 @@ async def analyze_wound(
             if is_high_risk
             else ("ATTENTION_RECOMMENDED" if is_moderate_risk else "LOW_CONCERN")
         )
-        base_url = settings.PUBLIC_BASE_URL or str(request.base_url).rstrip('/')
+        base_url = resolve_public_base_url(request)
         pdf_sig = create_media_token(report_number, purpose="pdf", expires_minutes=120)
         img_sig = create_media_token(report_number, purpose="image", expires_minutes=120)
         signed_pdf_url = f"{base_url}/api/v1/reports/{report_number}/pdf?token={pdf_sig}"
@@ -672,9 +681,15 @@ async def analyze_wound(
                 rel_pdf_key,
             )
         except Exception as pdf_err:
+            if object_storage.backend != "local":
+                raise HTTPException(
+                    status_code=503,
+                    detail="Clinical cloud media storage is temporarily unavailable. Please retry.",
+                ) from pdf_err
             print(f"⚠️ [PDF WARNING] PDF compilation in analyze-wound: {pdf_err}")
 
         # Always persist into mobile_reports with portable relative storage key
+        matched_user_id = None
         try:
             from app.db.patient_db import execute as patient_db_execute
             matched_user_id = linked_mobile_uid
@@ -693,12 +708,30 @@ async def analyze_wound(
         except Exception as sync_err:
             print(f"⚠️ [MOBILE SYNC ERROR] Failed to persist clinic intake into mobile_reports: {sync_err}")
 
+        if matched_user_id is not None:
+            background_tasks.add_task(
+                notify_patient_clinical_update_sync,
+                patient_id,
+                f"Clinic Scan Recorded ({tier})",
+                f"Your clinic foot screening ({report_number}, SINBAD {sinbad_score}/6) is now available in Heal6.",
+                {"type": "clinic_scan", "patientId": patient_id, "reportNumber": report_number},
+                matched_user_id,
+            )
+        if is_high_risk:
+            background_tasks.add_task(
+                notify_clinic_critical_alert_sync,
+                f"Critical Clinic Scan (SINBAD {sinbad_score}/6) — {patient_name}",
+                f"Clinic intake {report_number} for {patient_name} ({patient_id}) scored SINBAD {sinbad_score}/6 ({tier}).",
+                "CRITICAL_TRIAGE_ALERT",
+                patient_id,
+            )
+
         await run_in_threadpool(
             record_audit_event,
             "doctor", doctor["email"], doctor["name"],
             "CLINIC_WOUND_ANALYZED", "patient", patient_id,
             {"reportNumber": report_number, "sinbadScore": sinbad_score},
-            request.client.host if request.client else "",
+            _client_ip(request),
         )
         return {
             "patient_id": patient_id,

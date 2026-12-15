@@ -213,7 +213,7 @@ export async function compressImageFileForUpload(file) {
   });
 }
 
-export const submitPatientDiagnostic = async (imageFileOrPayload, clinicalDataArg = {}) => {
+export const submitPatientDiagnostic = async (imageFileOrPayload, clinicalDataArg = {}, options = {}) => {
   let imageFile = imageFileOrPayload;
   let clinicalData = clinicalDataArg;
 
@@ -272,12 +272,22 @@ export const submitPatientDiagnostic = async (imageFileOrPayload, clinicalDataAr
   }
 
   const controller = new AbortController();
+  const externalSignal = options?.signal;
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
   const timeoutId = setTimeout(() => controller.abort(), UPLOAD_TIMEOUT_MS);
 
   try {
     const token = getPatientSessionToken();
     const headers = {};
     if (token) headers['Authorization'] = `Bearer ${token}`;
+    if (options?.idempotencyKey) headers['Idempotency-Key'] = String(options.idempotencyKey);
 
     const response = await fetch(`${API_BASE_URL}/api/v1/screenings`, {
       method: "POST",
@@ -302,6 +312,12 @@ export const submitPatientDiagnostic = async (imageFileOrPayload, clinicalDataAr
       patient_id: resData.patient_id || resData.patientIdentifier || patientIdentifier,
     };
   } catch (error) {
+    if (externalSignal?.aborted) {
+      const cancelErr = new Error('Upload cancelled.');
+      cancelErr.name = 'AbortError';
+      cancelErr.isCancelled = true;
+      throw cancelErr;
+    }
     if (error?.name === 'AbortError') {
       throw new Error('Upload timed out after 45 seconds. Check your signal and try again.');
     }
@@ -309,6 +325,9 @@ export const submitPatientDiagnostic = async (imageFileOrPayload, clinicalDataAr
     throw error;
   } finally {
     clearTimeout(timeoutId);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
   }
 };
 
@@ -489,7 +508,7 @@ export const confirmPatientPasswordReset = async (email, code, newPassword) => {
 export const fetchAuthenticatedReports = async () => {
   const token = getPatientSessionToken();
   if (!token) return [];
-  const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/reports`, {
+  const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/reports?summary=true&limit=30`, {
     headers: { Authorization: `Bearer ${token}` },
   }, 20000);
   if (response.status === 401 || response.status === 403) {
@@ -502,6 +521,36 @@ export const fetchAuthenticatedReports = async () => {
   }
   const data = await response.json().catch(() => []);
   return Array.isArray(data) ? data : [];
+};
+
+export const fetchAuthenticatedReportDetail = async (reportNumber) => {
+  const token = getPatientSessionToken();
+  if (!token || !reportNumber) return null;
+  const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/reports/${encodeURIComponent(reportNumber)}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  }, 20000);
+  if (!response.ok) return null;
+  return await response.json().catch(() => null);
+};
+
+export const fetchPatientProfile = async () => {
+  const token = getPatientSessionToken();
+  if (!token) return null;
+  const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/profile/me`, {
+    headers: { Authorization: `Bearer ${token}` },
+  }, 15000);
+  if (!response.ok) return null;
+  return await response.json().catch(() => null);
+};
+
+export const fetchServerFhirBundle = async (identifier) => {
+  const token = getPatientSessionToken();
+  if (!token || !identifier) return null;
+  const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/fhir/Bundle/${encodeURIComponent(identifier)}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  }, 20000);
+  if (!response.ok) return null;
+  return await response.json().catch(() => null);
 };
 
 export const fetchPatientAppointments = async () => {
@@ -525,6 +574,26 @@ export const cancelPatientAppointment = async (appointmentId) => {
   }, 15000);
   if (!response.ok) {
     throw new Error(await extractJsonError(response, `Could not cancel appointment (HTTP ${response.status})`));
+  }
+  return await response.json();
+};
+
+export const reschedulePatientAppointment = async (appointmentId, { preferredDate, preferredTime, notes = '' }) => {
+  const token = getPatientSessionToken();
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/appointments/${encodeURIComponent(appointmentId)}`, {
+    method: 'PATCH',
+    headers,
+    body: JSON.stringify({
+      preferred_date: preferredDate,
+      preferred_time: preferredTime,
+      notes,
+      status: 'RESCHEDULED',
+    }),
+  }, 15000);
+  if (!response.ok) {
+    throw new Error(await extractJsonError(response, `Could not reschedule appointment (HTTP ${response.status})`));
   }
   return await response.json();
 };

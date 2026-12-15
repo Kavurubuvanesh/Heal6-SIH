@@ -1,11 +1,12 @@
 from datetime import datetime, timezone
 from typing import Optional, Union, List, Any
 from pydantic import BaseModel, ConfigDict, field_validator
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from sqlalchemy import select
-from app.db.patient_db import execute, profile_dict, get_owned_patient_identifiers
+from sqlalchemy import func, select
+from app.db.patient_db import execute, profile_dict, get_owned_patient_identifiers, record_audit_event
 from app.core.patient_auth import get_current_patient_id
+from app.core.rate_limit import _client_ip
 from app.core.database import AsyncSessionLocal
 from app.db.models.patient import Patient
 from app.services.notification_service import register_push_token_sync, unregister_push_token_sync
@@ -30,13 +31,14 @@ class Profile(BaseModel):
     bloodGroup: str = ''
     diabetesType: str = 'type2'
     diabetesDurationYears: Union[str, int, float, None] = ''
+    hba1c: Union[str, int, float, None] = ''
     previousUlcer: bool = False
     symptoms: Union[str, List[str], None] = ''
     allergies: str = ''
     phone: str = ''
     emergencyContact: str = ''
 
-    @field_validator('age', 'heightCm', 'weightKg', 'diabetesDurationYears', mode='before')
+    @field_validator('age', 'heightCm', 'weightKg', 'diabetesDurationYears', 'hba1c', mode='before')
     @classmethod
     def _coerce_to_str(cls, v: Any) -> str:
         if v is None:
@@ -60,15 +62,18 @@ async def get_profile(user_id: int = Depends(get_current_patient_id)):
 
 
 @router.put('/me', summary="Update Current Patient Profile")
-async def save_profile(body: Profile, user_id: int = Depends(get_current_patient_id)):
+async def save_profile(body: Profile, request: Request, user_id: int = Depends(get_current_patient_id)):
     now = datetime.now(timezone.utc).isoformat()
+    clean_name = (body.name or '').strip()[:120]
+    clean_phone = (body.phone or '').strip()[:40]
+    clean_hba1c = (str(body.hba1c or '')).strip()[:20]
     await run_in_threadpool(
         execute,
         '''
         INSERT INTO profiles(user_id, name, age, gender, date_of_birth, height_cm, weight_kg, blood_group,
-                             diabetes_type, diabetes_duration_years, previous_ulcer, symptoms, allergies,
+                             diabetes_type, diabetes_duration_years, hba1c, previous_ulcer, symptoms, allergies,
                              phone, emergency_contact, updated_at)
-        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(user_id) DO UPDATE SET
             name = excluded.name,
             age = excluded.age,
@@ -79,6 +84,7 @@ async def save_profile(body: Profile, user_id: int = Depends(get_current_patient
             blood_group = excluded.blood_group,
             diabetes_type = excluded.diabetes_type,
             diabetes_duration_years = excluded.diabetes_duration_years,
+            hba1c = excluded.hba1c,
             previous_ulcer = excluded.previous_ulcer,
             symptoms = excluded.symptoms,
             allergies = excluded.allergies,
@@ -87,23 +93,30 @@ async def save_profile(body: Profile, user_id: int = Depends(get_current_patient
             updated_at = excluded.updated_at
         ''',
         (
-            user_id, body.name, str(body.age), body.gender, body.dateOfBirth,
-            str(body.heightCm), str(body.weightKg), body.bloodGroup,
-            body.diabetesType, str(body.diabetesDurationYears), int(body.previousUlcer),
-            str(body.symptoms), body.allergies, body.phone, body.emergencyContact, now
+            user_id, clean_name, str(body.age)[:16], (body.gender or '').strip()[:32], (body.dateOfBirth or '').strip()[:24],
+            str(body.heightCm)[:16], str(body.weightKg)[:16], (body.bloodGroup or '').strip()[:16],
+            (body.diabetesType or 'type2').strip()[:40], str(body.diabetesDurationYears)[:16], clean_hba1c,
+            int(body.previousUlcer), str(body.symptoms)[:300], (body.allergies or '').strip()[:300],
+            clean_phone, (body.emergencyContact or '').strip()[:120], now
         )
     )
-    if body.name and body.name.strip():
+    if clean_name:
         await run_in_threadpool(
             execute,
             'UPDATE users SET name = ? WHERE id = ?',
-            (body.name.strip(), user_id)
+            (clean_name, user_id)
+        )
+        await run_in_threadpool(
+            execute,
+            'UPDATE appointments SET patient_name = ? WHERE user_id = ?',
+            (clean_name, user_id)
         )
 
-    # Best-effort sync of updated demographics into Doctor Portal clinical charts
+    # Best-effort sync of updated demographics into Doctor Portal clinical charts (case-insensitive MRN match)
     try:
         owned_pids = await run_in_threadpool(get_owned_patient_identifiers, user_id)
-        if owned_pids:
+        lower_pids = sorted({p.strip().lower() for p in (owned_pids or []) if p and p.strip()})
+        if lower_pids:
             parsed_age = None
             try:
                 if str(body.age or '').strip().isdigit():
@@ -111,22 +124,30 @@ async def save_profile(body: Profile, user_id: int = Depends(get_current_patient
             except Exception:
                 parsed_age = None
             async with AsyncSessionLocal() as session:
-                res = await session.execute(select(Patient).where(Patient.id.in_(owned_pids)))
+                res = await session.execute(select(Patient).where(func.lower(Patient.id).in_(lower_pids)))
                 pats = res.scalars().all()
                 for p in pats:
-                    if body.name and body.name.strip():
-                        p.name = body.name.strip()
+                    if clean_name:
+                        p.name = clean_name
                     if parsed_age is not None:
                         p.age = parsed_age
                     if body.gender and body.gender.strip():
-                        p.gender = body.gender.strip()
+                        p.gender = body.gender.strip()[:32]
                     if body.diabetesType and body.diabetesType.strip():
-                        p.diabetes_type = body.diabetesType.strip()
+                        p.diabetes_type = body.diabetesType.strip()[:40]
+                    if clean_hba1c:
+                        p.hba1c = clean_hba1c
                 if pats:
                     await session.commit()
     except Exception:
         pass
 
+    await run_in_threadpool(
+        record_audit_event,
+        "patient", str(user_id), clean_name,
+        "PATIENT_PROFILE_UPDATED", "profile", str(user_id),
+        {"hasHba1c": bool(clean_hba1c)}, _client_ip(request),
+    )
     return await run_in_threadpool(profile_dict, user_id)
 
 

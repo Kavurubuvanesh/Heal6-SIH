@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Alert, KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { Alert, KeyboardAvoidingView, Modal, Platform, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Colors } from '../constants/colors';
@@ -34,6 +34,7 @@ export const AppointmentScreen = ({ route, navigation }: Props) => {
 
   const [reason, setReason] = useState(isPriorityFlow ? 'Priority Consultation' : 'Screening follow-up');
   const [date, setDate] = useState(isPriorityFlow ? getPresetDate(0) : '');
+  const [preferredTime, setPreferredTime] = useState('10:00 AM');
   const [notes, setNotes] = useState('');
   const [busy, setBusy] = useState(false);
   const [myAppointments, setMyAppointments] = useState<Array<{
@@ -41,10 +42,24 @@ export const AppointmentScreen = ({ route, navigation }: Props) => {
     reason: string;
     preferredDate: string;
     preferredTime?: string;
+    notes?: string;
     status: string;
     isQueued?: boolean;
   }>>([]);
-  const [cancellingId, setCancellingId] = useState<number | null>(null);
+  const [cancellingId, setCancellingId] = useState<number | string | null>(null);
+  const [reschedTarget, setReschedTarget] = useState<{
+    id: number;
+    reason: string;
+    preferredDate: string;
+    preferredTime?: string;
+    notes?: string;
+  } | null>(null);
+  const [reschedDate, setReschedDate] = useState(getPresetDate(1));
+  const [reschedTime, setReschedTime] = useState('10:00 AM');
+  const [reschedNotes, setReschedNotes] = useState('');
+  const [reschedBusy, setReschedBusy] = useState(false);
+
+  const TIME_SLOTS = ['09:00 AM', '10:00 AM', '11:30 AM', '02:00 PM', '04:00 PM'];
 
   const loadAppointments = useCallback(async () => {
     const queuedRaw = await OfflineSyncQueue.getPendingAppointments(profile?.email || null).catch(() => []);
@@ -52,6 +67,8 @@ export const AppointmentScreen = ({ route, navigation }: Props) => {
       id: q.id,
       reason: q.reason,
       preferredDate: q.preferredDate,
+      preferredTime: q.preferredTime,
+      notes: q.notes,
       status: 'QUEUED OFFLINE',
       isQueued: true,
     }));
@@ -68,24 +85,39 @@ export const AppointmentScreen = ({ route, navigation }: Props) => {
     loadAppointments();
   }, [loadAppointments]);
 
-  const handleCancelBooking = (aptId: number) => {
+  const handleCancelBooking = (aptId: number | string, isQueued = false) => {
     Alert.alert(
-      'Cancel Appointment Request',
-      'Are you sure you want to cancel this clinic appointment request?',
+      isQueued ? 'Remove Queued Request' : 'Cancel Appointment Request',
+      isQueued
+        ? 'Remove this offline appointment request from your sync queue?'
+        : 'Are you sure you want to cancel this clinic appointment request?',
       [
         { text: 'Keep', style: 'cancel' },
         {
-          text: 'Cancel Request',
+          text: isQueued ? 'Remove' : 'Cancel Request',
           style: 'destructive',
           onPress: async () => {
             setCancellingId(aptId);
             try {
-              await apiClient.delete(`/api/v1/appointments/${aptId}`);
-              setMyAppointments((prev) =>
-                prev.map((a) => (a.id === aptId ? { ...a, status: 'CANCELLED' } : a))
-              );
-            } catch {
-              Alert.alert('Cancel Failed', 'Could not reach the clinic server. Please try again.');
+              if (isQueued) {
+                await OfflineSyncQueue.removePendingAppointment(String(aptId), profile?.email || null);
+                const updatedList = myAppointments.filter((a) => a.id !== aptId);
+                setMyAppointments(updatedList);
+                if (!updatedList.some((a) => String(a.status || '').toUpperCase() !== 'CANCELLED')) {
+                  await AppStorage.clearLastAppointment().catch(() => {});
+                }
+              } else {
+                await apiClient.delete(`/api/v1/appointments/${aptId}`);
+                const updatedList = myAppointments.map((a) =>
+                  a.id === aptId ? { ...a, status: 'CANCELLED' } : a
+                );
+                setMyAppointments(updatedList);
+                if (!updatedList.some((a) => String(a.status || '').toUpperCase() !== 'CANCELLED')) {
+                  await AppStorage.clearLastAppointment().catch(() => {});
+                }
+              }
+            } catch (err: any) {
+              Alert.alert('Cancel Failed', extractApiErrorMessage(err, 'Could not reach the clinic server. Please try again.'));
             } finally {
               setCancellingId(null);
             }
@@ -93,6 +125,44 @@ export const AppointmentScreen = ({ route, navigation }: Props) => {
         },
       ]
     );
+  };
+
+  const openReschedule = (apt: { id: number | string; reason: string; preferredDate: string; preferredTime?: string; notes?: string }) => {
+    if (typeof apt.id !== 'number') return;
+    setReschedTarget({
+      id: apt.id,
+      reason: apt.reason,
+      preferredDate: apt.preferredDate,
+      preferredTime: apt.preferredTime,
+      notes: apt.notes,
+    });
+    setReschedDate((apt.preferredDate || getPresetDate(1)).slice(0, 10));
+    setReschedTime(apt.preferredTime || '10:00 AM');
+    setReschedNotes(apt.notes || '');
+  };
+
+  const submitReschedule = async () => {
+    if (!reschedTarget) return;
+    const cleanDate = reschedDate.trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate) || cleanDate < getPresetDate(0)) {
+      return Alert.alert('Invalid Date', 'Please choose today or a future date (YYYY-MM-DD).');
+    }
+    setReschedBusy(true);
+    try {
+      await apiClient.patch(`/api/v1/appointments/${reschedTarget.id}`, {
+        preferred_date: cleanDate,
+        preferred_time: reschedTime,
+        notes: reschedNotes.trim(),
+        status: 'RESCHEDULED',
+      });
+      setReschedTarget(null);
+      await loadAppointments();
+      Alert.alert('Rescheduled', 'Your clinic visit request has been updated.');
+    } catch (err: any) {
+      Alert.alert('Reschedule Failed', extractApiErrorMessage(err, 'Could not update appointment right now.'));
+    } finally {
+      setReschedBusy(false);
+    }
   };
 
   const presetDates = [
@@ -137,6 +207,7 @@ export const AppointmentScreen = ({ route, navigation }: Props) => {
       await apiClient.post('/api/v1/appointments', {
         reason,
         preferred_date: date,
+        preferred_time: preferredTime,
         notes,
         patient_identifier: resolvedPatientId || undefined,
         patient_name: profile?.name || undefined,
@@ -161,6 +232,7 @@ export const AppointmentScreen = ({ route, navigation }: Props) => {
         patientName: profile?.name || undefined,
         reason,
         preferredDate: date,
+        preferredTime,
         notes,
       });
       await AppStorage.setLastAppointment(appointmentData);
@@ -249,6 +321,26 @@ export const AppointmentScreen = ({ route, navigation }: Props) => {
         minimumDate={new Date()}
       />
 
+      <Text style={styles.label}>Preferred Time Window</Text>
+      <View style={styles.chips}>
+        {TIME_SLOTS.map((slot) => (
+          <TouchableOpacity
+            key={slot}
+            style={[styles.chip, preferredTime === slot && styles.active]}
+            onPress={() => setPreferredTime(slot)}
+            activeOpacity={0.75}
+          >
+            <Ionicons
+              name="time-outline"
+              size={14}
+              color={preferredTime === slot ? Colors.primaryDark : Colors.textSecondary}
+              style={{ marginRight: 4 }}
+            />
+            <Text style={[styles.chipText, preferredTime === slot && styles.activeText]}>{slot}</Text>
+          </TouchableOpacity>
+        ))}
+      </View>
+
       <Text style={styles.label}>{t.clinicalNotesLabel || 'Clinical Notes / Symptoms'}</Text>
       <TextInput
         style={[styles.input, { height: 100, paddingTop: 12 }]}
@@ -269,10 +361,12 @@ export const AppointmentScreen = ({ route, navigation }: Props) => {
       {myAppointments.length > 0 && (
         <View style={styles.myApptsSection}>
           <Text style={styles.label}>Your Recent Clinic Requests</Text>
-          {myAppointments.slice(0, 6).map((apt) => {
+          {myAppointments.map((apt) => {
             const st = String(apt.status || 'REQUESTED').toUpperCase();
             const badgeBg =
               st === 'QUEUED OFFLINE'
+                ? '#E0F2FE'
+                : st === 'RESCHEDULED'
                 ? '#E0F2FE'
                 : st === 'CONFIRMED'
                 ? '#DCFCE7'
@@ -283,6 +377,8 @@ export const AppointmentScreen = ({ route, navigation }: Props) => {
                 : '#FEF3C7';
             const badgeFg =
               st === 'QUEUED OFFLINE'
+                ? '#0369A1'
+                : st === 'RESCHEDULED'
                 ? '#0369A1'
                 : st === 'CONFIRMED'
                 ? '#15803D'
@@ -305,25 +401,104 @@ export const AppointmentScreen = ({ route, navigation }: Props) => {
                   </View>
                 </View>
                 {apt.isQueued ? (
-                  <Text style={styles.queuedHint}>
-                    Saved on device — will transmit automatically once connected.
-                  </Text>
-                ) : st !== 'CANCELLED' && st !== 'COMPLETED' && typeof apt.id === 'number' ? (
-                  <TouchableOpacity
-                    style={styles.cancelApptBtn}
-                    disabled={cancellingId === apt.id}
-                    onPress={() => handleCancelBooking(apt.id as number)}
-                  >
-                    <Text style={styles.cancelApptText}>
-                      {cancellingId === apt.id ? 'Cancelling...' : 'Cancel Request'}
+                  <View>
+                    <Text style={styles.queuedHint}>
+                      Saved on device — will transmit automatically once connected.
                     </Text>
-                  </TouchableOpacity>
+                    <TouchableOpacity
+                      style={styles.cancelApptBtn}
+                      disabled={cancellingId === apt.id}
+                      onPress={() => handleCancelBooking(apt.id, true)}
+                    >
+                      <Text style={styles.cancelApptText}>
+                        {cancellingId === apt.id ? 'Removing...' : 'Cancel Queued Request'}
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+                ) : st !== 'CANCELLED' && st !== 'COMPLETED' && typeof apt.id === 'number' ? (
+                  <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
+                    <TouchableOpacity
+                      style={[styles.reschedApptBtn, { flex: 1 }]}
+                      onPress={() => openReschedule(apt)}
+                    >
+                      <Text style={styles.reschedApptText}>Reschedule</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[styles.cancelApptBtn, { flex: 1, marginTop: 0 }]}
+                      disabled={cancellingId === apt.id}
+                      onPress={() => handleCancelBooking(apt.id, false)}
+                    >
+                      <Text style={styles.cancelApptText}>
+                        {cancellingId === apt.id ? 'Cancelling...' : 'Cancel Request'}
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
                 ) : null}
               </View>
             );
           })}
         </View>
       )}
+
+      <Modal
+        visible={Boolean(reschedTarget)}
+        transparent
+        animationType="slide"
+        onRequestClose={() => {
+          if (!reschedBusy) setReschedTarget(null);
+        }}
+      >
+        <KeyboardAvoidingView style={styles.modalBackdrop} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
+          <View style={styles.modalCard}>
+            <Text style={[styles.title, { fontSize: 18, marginBottom: 6 }]}>Reschedule Appointment</Text>
+            <Text style={[styles.subtitle, { marginBottom: 8 }]}>{reschedTarget?.reason}</Text>
+            <IsoDatePickerField
+              label="New Preferred Date"
+              value={reschedDate}
+              onChange={setReschedDate}
+              placeholder="YYYY-MM-DD"
+              allowFuture={true}
+              minimumDate={new Date()}
+            />
+            <Text style={styles.label}>Preferred Time Window</Text>
+            <View style={styles.chips}>
+              {TIME_SLOTS.map((slot) => (
+                <TouchableOpacity
+                  key={slot}
+                  style={[styles.chip, reschedTime === slot && styles.active]}
+                  onPress={() => setReschedTime(slot)}
+                >
+                  <Text style={[styles.chipText, reschedTime === slot && styles.activeText]}>{slot}</Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+            <Text style={styles.label}>Notes</Text>
+            <TextInput
+              style={styles.input}
+              value={reschedNotes}
+              onChangeText={setReschedNotes}
+              placeholder="Reason or instructions"
+              placeholderTextColor={Colors.textMuted}
+            />
+            <View style={{ flexDirection: 'row', gap: 10, marginTop: 18 }}>
+              <TouchableOpacity
+                style={[styles.cancelApptBtn, { flex: 1, marginTop: 0, paddingVertical: 12, backgroundColor: '#F8FAFC', borderColor: Colors.border }]}
+                disabled={reschedBusy}
+                onPress={() => setReschedTarget(null)}
+              >
+                <Text style={[styles.cancelApptText, { color: Colors.textSecondary }]}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.button, { flex: 1.3, marginTop: 0, height: 44 }]}
+                disabled={reschedBusy}
+                onPress={submitReschedule}
+              >
+                <Text style={styles.buttonText}>{reschedBusy ? 'Saving...' : 'Save Reschedule'}</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
     </ScrollView>
     </KeyboardAvoidingView>
   );
@@ -408,6 +583,26 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   cancelApptText: { fontSize: 12, fontWeight: '800', color: '#B91C1C' },
+  reschedApptBtn: {
+    paddingVertical: 7,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#BAE6FD',
+    backgroundColor: '#F0F9FF',
+    alignItems: 'center',
+  },
+  reschedApptText: { fontSize: 12, fontWeight: '800', color: '#0369A1' },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(15, 23, 42, 0.55)',
+    justifyContent: 'center',
+    padding: 18,
+  },
+  modalCard: {
+    backgroundColor: Colors.white,
+    borderRadius: 18,
+    padding: 18,
+  },
   queuedHint: { fontSize: 11, fontWeight: '600', color: '#0369A1', marginTop: 8 },
 });
 

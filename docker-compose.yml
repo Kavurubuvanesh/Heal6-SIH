@@ -51,6 +51,27 @@ services:
           cpus: '0.25'
           memory: 256M
 
+  heal6-redis:
+    image: redis:7-alpine
+    container_name: heal6-redis
+    restart: unless-stopped
+    networks:
+      - heal6-network
+    expose:
+      - "6379"
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   heal6-backend:
     build:
       context: ./backend
@@ -74,6 +95,12 @@ services:
       - TORCH_NUM_THREADS=${TORCH_NUM_THREADS:-2}
       - DATABASE_URL=${DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:-heal6_admin}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@heal6-postgres:5432/${POSTGRES_DB:-heal6_db}}
       - DIRECT_DATABASE_URL=${DIRECT_DATABASE_URL:-}
+      - DATABASE_SSL_REQUIRE=${DATABASE_SSL_REQUIRE:-}
+      - REDIS_URL=${REDIS_URL:-redis://heal6-redis:6379/0}
+      - ALLOW_QUERY_JWT_STREAM=${ALLOW_QUERY_JWT_STREAM:-false}
+      - ENABLE_API_DOCS=${ENABLE_API_DOCS:-false}
+      - ENABLE_RESEARCH_SIMULATION_ENDPOINTS=${ENABLE_RESEARCH_SIMULATION_ENDPOINTS:-false}
+      - METRICS_SCRAPE_TOKEN=${METRICS_SCRAPE_TOKEN:-}
       - JWT_SECRET_KEY=${JWT_SECRET_KEY:?Set JWT_SECRET_KEY (>=32 random chars)}
       - HEAL6_DOCTOR_INVITE_CODE=${HEAL6_DOCTOR_INVITE_CODE:?Set HEAL6_DOCTOR_INVITE_CODE}
       - HEAL6_SEED_DOCTOR_PASSWORD=${HEAL6_SEED_DOCTOR_PASSWORD:-}
@@ -90,6 +117,8 @@ services:
       - S3_ACCESS_KEY_ID=${S3_ACCESS_KEY_ID:-}
       - S3_SECRET_ACCESS_KEY=${S3_SECRET_ACCESS_KEY:-}
       - S3_REGION=${S3_REGION:-auto}
+      - S3_PUBLIC_BASE_URL=${S3_PUBLIC_BASE_URL:-}
+      - CLINIC_ALERT_EMAILS=${CLINIC_ALERT_EMAILS:-}
       - HEAL6_MODELS_BASE_URL=${HEAL6_MODELS_BASE_URL:-}
       - HEAL6_CONVNEXT_URL=${HEAL6_CONVNEXT_URL:-}
       - HEAL6_UNETPP_URL=${HEAL6_UNETPP_URL:-}
@@ -112,6 +141,8 @@ services:
       - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
     depends_on:
       heal6-postgres:
+        condition: service_healthy
+      heal6-redis:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/ready"]
@@ -144,7 +175,7 @@ services:
     networks:
       - heal6-network
     ports:
-      - "${DOCTOR_PORT:-5173}:80"
+      - "${DOCKER_BIND_HOST:-127.0.0.1}:${DOCTOR_PORT:-5173}:80"
     depends_on:
       heal6-backend:
         condition: service_healthy
@@ -179,7 +210,7 @@ services:
     networks:
       - heal6-network
     ports:
-      - "${PATIENT_PORT:-5174}:80"
+      - "${DOCKER_BIND_HOST:-127.0.0.1}:${PATIENT_PORT:-5174}:80"
     depends_on:
       heal6-backend:
         condition: service_healthy

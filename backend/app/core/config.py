@@ -66,6 +66,35 @@ def _resolve_bool_env(name: str, default: bool) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _resolve_clinic_alert_emails() -> List[str]:
+    raw = (os.getenv("CLINIC_ALERT_EMAILS") or os.getenv("CLINIC_ALERT_EMAIL") or "").strip()
+    if not raw:
+        return []
+    out: List[str] = []
+    for part in raw.replace(";", ",").split(","):
+        addr = part.strip()
+        if addr and "@" in addr and addr not in out:
+            out.append(addr)
+    return out
+
+
+def _is_postgres_ssl_required(raw_url: str, default_ssl_env: str = "") -> bool:
+    u = (raw_url or "").strip()
+    if not u.lower().startswith(("postgresql", "postgres")):
+        return False
+    if default_ssl_env != "":
+        return default_ssl_env.strip().lower() in ("1", "true", "yes", "on")
+    url_l = u.lower()
+    if "sslmode=disable" in url_l:
+        return False
+    if "sslmode=require" in url_l or "sslmode=verify" in url_l:
+        return True
+    host = (urlsplit(u).hostname or "").lower()
+    if host in ("localhost", "127.0.0.1", "heal6-postgres", "postgres"):
+        return False
+    return True
+
+
 def _resolve_cors_origins() -> List[str]:
     raw = (os.getenv("CORS_ORIGINS") or _DEV_DEFAULT_CORS).strip()
     if raw == "*":
@@ -133,8 +162,9 @@ class Settings(BaseModel):
     CORS_ORIGINS: List[str] = _resolve_cors_origins()
     DOCTOR_INVITE_CODE: str = _resolve_doctor_invite_code()
     PUBLIC_BASE_URL: str = (os.getenv("PUBLIC_BASE_URL") or "").strip().rstrip("/")
-    TRUST_PROXY_HEADERS: bool = _resolve_bool_env("TRUST_PROXY_HEADERS", default=False)
+    TRUST_PROXY_HEADERS: bool = _resolve_bool_env("TRUST_PROXY_HEADERS", default=_is_production())
     TRUSTED_PROXY_COUNT: int = max(1, int(os.getenv("TRUSTED_PROXY_COUNT", "1") or "1"))
+    CLINIC_ALERT_EMAILS: List[str] = _resolve_clinic_alert_emails()
 
     # Unified Dual-Engine Database URL (SQLite locally, PostgreSQL/Supabase in Cloud)
     DATABASE_URL: str = os.getenv(
@@ -189,20 +219,8 @@ class Settings(BaseModel):
 
     @property
     def postgres_ssl_required(self) -> bool:
-        if not self.is_postgres:
-            return False
-        explicit = os.getenv("DATABASE_SSL_REQUIRE")
-        if explicit is not None and explicit.strip() != "":
-            return explicit.strip().lower() in ("1", "true", "yes", "on")
-        url_l = self.DATABASE_URL.lower()
-        if "sslmode=disable" in url_l:
-            return False
-        if "sslmode=require" in url_l or "sslmode=verify" in url_l:
-            return True
-        host = (urlsplit(self.DATABASE_URL).hostname or "").lower()
-        if host in ("localhost", "127.0.0.1", "heal6-postgres", "postgres"):
-            return False
-        return True
+        explicit = (os.getenv("DATABASE_SSL_REQUIRE") or "").strip()
+        return _is_postgres_ssl_required(self.DATABASE_URL, explicit)
 
     @property
     def async_database_url(self) -> str:
@@ -229,7 +247,8 @@ class Settings(BaseModel):
             url = url.replace("postgres://", "postgresql+psycopg2://", 1)
         if url.startswith("postgresql+psycopg2://"):
             url = _strip_psycopg2_incompatible_params(url)
-            if self.postgres_ssl_required and "sslmode=" not in url.lower():
+            explicit_ssl = (os.getenv("DATABASE_SSL_REQUIRE") or "").strip()
+            if _is_postgres_ssl_required(raw_url, explicit_ssl) and "sslmode=" not in url.lower():
                 sep = "&" if "?" in url else "?"
                 url = f"{url}{sep}sslmode=require"
         return url
@@ -245,3 +264,29 @@ class Settings(BaseModel):
 
 
 settings = Settings()
+
+
+def resolve_public_base_url(request) -> str:
+    """
+    Returns externally reachable HTTPS/HTTP origin for generated signed media/PDF URLs.
+    Honors configured PUBLIC_BASE_URL first, then proxy X-Forwarded-Proto/Host headers
+    when TRUST_PROXY_HEADERS is enabled (or peer is loopback in dev).
+    """
+    if settings.PUBLIC_BASE_URL:
+        return settings.PUBLIC_BASE_URL
+    base = str(request.base_url).rstrip("/")
+    parts = urlsplit(base)
+    scheme = parts.scheme or "http"
+    netloc = parts.netloc
+    peer = request.client.host if (getattr(request, "client", None) and request.client.host) else ""
+    trust_proxy = settings.TRUST_PROXY_HEADERS or (not settings.IS_PRODUCTION and peer in ("127.0.0.1", "::1"))
+    if trust_proxy and hasattr(request, "headers"):
+        raw_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        if raw_proto in ("http", "https"):
+            scheme = raw_proto
+        raw_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+        if raw_host and "/" not in raw_host and " " not in raw_host and "@" not in raw_host:
+            netloc = raw_host
+    if not netloc:
+        return base
+    return urlunsplit((scheme, netloc, parts.path.rstrip("/"), "", "")).rstrip("/")

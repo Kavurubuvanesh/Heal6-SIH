@@ -35,6 +35,8 @@ export interface ClinicalRequest {
   cropData?: CropData;
   latitude?: number;
   longitude?: number;
+  idempotencyKey?: string;
+  onUploadProgress?: (pct: number) => void;
 }
 
 export interface UserProfileContract {
@@ -47,6 +49,7 @@ export interface UserProfileContract {
   bloodGroup: string;
   diabetesType: string;
   diabetesDurationYears: string;
+  hba1c?: string;
   previousUlcer: boolean;
   symptoms: string;
   allergies: string;

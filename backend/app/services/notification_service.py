@@ -26,7 +26,7 @@ _RESEND_EMAIL_ENDPOINT = "https://api.resend.com/emails"
 
 
 def is_email_configured() -> bool:
-    if settings.RESEND_API_KEY and (settings.SMTP_FROM or settings.SMTP_USER):
+    if settings.RESEND_API_KEY:
         return True
     return bool(settings.SMTP_HOST and settings.SMTP_USER and settings.SMTP_PASS)
 
@@ -95,17 +95,17 @@ def register_push_token_sync(user_id: int, expo_push_token: str, platform: str =
         return False
     now_iso = datetime.now(timezone.utc).isoformat()
     safe_platform = (platform or "unknown").strip().lower()[:24]
-    existing = fetchone("SELECT id FROM device_push_tokens WHERE expo_push_token = ? LIMIT 1", (tok,))
-    if existing:
-        execute(
-            "UPDATE device_push_tokens SET user_id = ?, platform = ?, updated_at = ? WHERE expo_push_token = ?",
-            (user_id, safe_platform, now_iso, tok),
-        )
-    else:
-        execute(
-            "INSERT INTO device_push_tokens(user_id, expo_push_token, platform, updated_at) VALUES(?, ?, ?, ?)",
-            (user_id, tok, safe_platform, now_iso),
-        )
+    execute(
+        """
+        INSERT INTO device_push_tokens(user_id, expo_push_token, platform, updated_at)
+        VALUES(?, ?, ?, ?)
+        ON CONFLICT(expo_push_token) DO UPDATE SET
+            user_id = excluded.user_id,
+            platform = excluded.platform,
+            updated_at = excluded.updated_at
+        """,
+        (user_id, tok, safe_platform, now_iso),
+    )
     return True
 
 
@@ -166,11 +166,53 @@ def send_expo_push_to_user_sync(
         with httpx.Client(timeout=10.0) as client:
             resp = client.post(_EXPO_PUSH_ENDPOINT, json=messages, headers=headers)
             if resp.status_code == 200:
+                try:
+                    body_json = resp.json()
+                    tickets = body_json.get("data") if isinstance(body_json, dict) else None
+                except Exception:
+                    tickets = None
+                if isinstance(tickets, list) and len(tickets) == len(tokens):
+                    ok_count = 0
+                    for tok, ticket in zip(tokens, tickets):
+                        if isinstance(ticket, dict) and ticket.get("status") == "error":
+                            err_code = ((ticket.get("details") or {}).get("error") or "")
+                            if err_code == "DeviceNotRegistered":
+                                try:
+                                    unregister_push_token_sync(user_id, tok)
+                                except Exception:
+                                    pass
+                        else:
+                            ok_count += 1
+                    return ok_count
                 return len(tokens)
             logger.warning("Expo push API returned %s: %s", resp.status_code, resp.text[:200])
     except Exception as exc:
         logger.warning("Expo push delivery skipped/failed: %s", exc)
     return 0
+
+
+def notify_clinic_critical_alert_sync(
+    subject: str,
+    body: str,
+    event_type: str = "",
+    patient_id: str = "",
+) -> int:
+    """
+    Out-of-band transactional email alerts for on-call clinicians when configured via
+    CLINIC_ALERT_EMAILS (critical SINBAD >= 4, urgent re-verification, STAT referrals, priority visits).
+    """
+    recipients = getattr(settings, "CLINIC_ALERT_EMAILS", None) or []
+    if not recipients or not is_email_configured():
+        return 0
+    sent = 0
+    full_body = f"{body}\n\nEvent: {event_type or 'CLINICAL_ALERT'}\nPatient ID: {patient_id or 'N/A'}\nSign in to the Heal6 Doctor Portal to review and triage."
+    for addr in recipients:
+        try:
+            if send_transactional_email(addr, f"[Heal6 Clinical Alert] {subject}", full_body):
+                sent += 1
+        except Exception as exc:
+            logger.warning("Clinic alert email failed for %s: %s", addr, exc)
+    return sent
 
 
 def notify_patient_clinical_update_sync(

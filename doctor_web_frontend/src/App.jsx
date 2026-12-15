@@ -148,6 +148,8 @@ export default function App() {
 
   // Real-Time Streaming & Emergency Alerting State
   const [activeAlert, setActiveAlert] = useState(null)
+  const activeAlertRef = useRef(null)
+  const alertQueueRef = useRef([])
   const [streamStatus, setStreamStatus] = useState({ isConnected: false, protocol: 'DISCONNECTED', latencyMs: 0 })
 
   const activePatientRef = useRef(null)
@@ -155,6 +157,41 @@ export default function App() {
   const showArchivedRef = useRef(false)
   const stepTimersRef = useRef([])
   const fetchedChartKeysRef = useRef(new Set())
+
+  const setAlertAndSync = (val) => {
+    activeAlertRef.current = val
+    setActiveAlert(val)
+  }
+
+  const enqueueAlert = (next) => {
+    if (!next) return
+    const current = activeAlertRef.current
+    if (!current) {
+      setAlertAndSync(next)
+      return
+    }
+    if (current.patientId === next.patientId && next.eventKind === 'critical') {
+      setAlertAndSync({ ...current, ...next, isCritical: true })
+      return
+    }
+    if (next.isCritical && !current.isCritical) {
+      alertQueueRef.current = [current, ...alertQueueRef.current].slice(0, 25)
+      setAlertAndSync(next)
+      return
+    }
+    if (alertQueueRef.current.length < 25) {
+      alertQueueRef.current.push(next)
+    }
+  }
+
+  const dismissActiveAlert = () => {
+    const next = alertQueueRef.current.shift() || null
+    setAlertAndSync(next)
+  }
+
+  useEffect(() => {
+    activePatientRef.current = patient
+  }, [patient])
 
   useEffect(() => {
     allLiveCasesRef.current = allLiveCases
@@ -435,7 +472,7 @@ export default function App() {
       )
 
       // 1. Queue/show notification alert popup (rendered once inside logged-in workstation)
-      setActiveAlert({
+      enqueueAlert({
         id: `${newPatient.id}-${Date.now()}`,
         patientId: newPatient.id,
         patientName: newPatient.name,
@@ -467,21 +504,15 @@ export default function App() {
 
     // Emergency Critical Alert (SINBAD >= 4) — merge to preserve isNewPatient & full patientData
     const unsubCritical = triageStream.on('critical', (alertData) => {
-      console.warn('🚨 [STREAM CRITICAL ALERT]', alertData)
       if (!isMounted) return
-      setActiveAlert((prev) => {
-        if (prev && prev.patientId === alertData.patientId) {
-          return { ...prev, ...alertData, isCritical: true }
-        }
-        const isNewPatient = !allLiveCasesRef.current.some((p) => p.id === alertData.patientId)
-        return {
-          ...alertData,
-          id: `${alertData.patientId}-${Date.now()}`,
-          isCritical: true,
-          isNewPatient,
-          eventKind: 'critical',
-          receivedAt: new Date().toISOString()
-        }
+      const isNewPatient = !allLiveCasesRef.current.some((p) => p.id === alertData.patientId)
+      enqueueAlert({
+        ...alertData,
+        id: `${alertData.patientId}-${Date.now()}`,
+        isCritical: true,
+        isNewPatient,
+        eventKind: 'critical',
+        receivedAt: new Date().toISOString()
       })
     })
 
@@ -534,7 +565,7 @@ export default function App() {
         )
       setAllLiveCases(applyReverify)
       setPatientCases(applyReverify)
-      setActiveAlert({
+      enqueueAlert({
         id: `reverify-${patientId}-${Date.now()}`,
         patientId,
         patientName: existing?.name || `Patient ${patientId}`,
@@ -554,10 +585,13 @@ export default function App() {
       })
     })
 
-    // Patient Priority / Consultation Request Event — live prepend to appointments + chime popup!
+    // Patient Priority / Consultation Request Event — live prepend to appointments + alert (skip self-booked CONFIRMED visits)
     const unsubAppointment = triageStream.on('appointment', (appt) => {
       if (!isMounted || !appt) return
       setDoctorAppointments((prev) => [appt, ...prev.filter((a) => a.id !== appt.id)])
+      if (String(appt.status || '').toUpperCase() === 'CONFIRMED') {
+        return
+      }
 
       const existing = allLiveCasesRef.current.find(
         (p) =>
@@ -571,7 +605,7 @@ export default function App() {
         appt.notes ? appt.notes : null
       ].filter(Boolean)
 
-      setActiveAlert({
+      enqueueAlert({
         id: `appt-${appt.id}-${Date.now()}`,
         patientId: existing?.id || appt.patientId || `PT-${appt.userId || appt.id}`,
         patientName: existing?.name || appt.name || 'Patient',
@@ -615,8 +649,17 @@ export default function App() {
       }
     })
 
-    // 3. Fallback Heartbeat (every 15s, only active if WebSocket stream drops)
+    const unsubReferral = triageStream.on('referral', (refPayload) => {
+      if (!isMounted) return
+      const refPid = refPayload?.patientId || refPayload?.patient_id
+      if (refPid && activePatientRef.current?.id && String(activePatientRef.current.id).toLowerCase() === String(refPid).toLowerCase()) {
+        loadFullPatientChart(activePatientRef.current.id)
+      }
+    })
+
+    // 3. Fallback Heartbeat (every 15s, paused when tab hidden, only active if WebSocket stream drops)
     const fallbackInterval = setInterval(async () => {
+      if (typeof document !== 'undefined' && document.hidden) return
       if (!triageStream.isConnected && getAuthToken()) {
         const health = await checkBackendHealthDetails()
         if (isMounted) {
@@ -624,10 +667,16 @@ export default function App() {
           setModelsReady(health.modelsReady)
         }
         if (health.reachable) {
-          const queueRes = await fetchPatientQueue({ archivedOnly: showArchivedRef.current })
+          const [queueRes, apptsRes] = await Promise.all([
+            fetchPatientQueue({ archivedOnly: showArchivedRef.current }),
+            fetchDoctorAppointments(),
+          ])
           if (isMounted && queueRes.success && Array.isArray(queueRes.data)) {
             setAllLiveCases(queueRes.data)
             setPatientCases(queueRes.data)
+          }
+          if (isMounted && apptsRes.success && Array.isArray(apptsRes.data)) {
+            setDoctorAppointments(apptsRes.data)
           }
         }
       }
@@ -641,6 +690,7 @@ export default function App() {
       unsubCritical()
       unsubVerified()
       unsubReverify()
+      unsubReferral()
       unsubAppointment()
       unsubApptUpdated()
       unsubArchived()
@@ -697,7 +747,7 @@ export default function App() {
   }
 
   useEffect(() => {
-    if (viewMode !== 'dashboard' || activeTab !== 'command_center' || !patient?.id) return
+    if (viewMode !== 'workstation' || activeTab !== 'command_center' || !patient?.id) return
     const chartKey = `${patient.id}::${patient.assessmentId || ''}`
     const needsFullChart =
       !patient.gradcamOverlay ||
@@ -960,9 +1010,9 @@ export default function App() {
           onReview={(patientId, patientData) => {
             setViewMode('workstation')
             openPatientChartById(patientId, patientData)
-            setActiveAlert(null)
+            dismissActiveAlert()
           }}
-          onDismiss={() => setActiveAlert(null)}
+          onDismiss={dismissActiveAlert}
         />
       )}
 

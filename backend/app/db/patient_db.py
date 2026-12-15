@@ -15,6 +15,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -30,6 +31,8 @@ DB_PATH = os.getenv("HEAL6_PATIENT_DB_PATH", os.path.join(DB_DIR, "heal6_clinica
 # Use PostgreSQL automatically whenever DATABASE_URL points to Postgres (unless a test explicitly overrides HEAL6_PATIENT_DB_PATH)
 _USE_POSTGRES = settings.is_postgres and not os.getenv("HEAL6_FORCE_SQLITE_PATIENT_DB")
 _PG_ENGINE = None
+_PG_ENGINE_LOCK = threading.Lock()
+_INIT_DB_LOCK = threading.Lock()
 _INITIALIZED_TARGET_KEY: Optional[str] = None
 
 SQLITE_SCHEMA = """
@@ -60,6 +63,7 @@ CREATE TABLE IF NOT EXISTS profiles (
   blood_group TEXT NOT NULL DEFAULT '',
   diabetes_type TEXT NOT NULL DEFAULT 'type2',
   diabetes_duration_years TEXT NOT NULL DEFAULT '',
+  hba1c TEXT NOT NULL DEFAULT '',
   previous_ulcer INTEGER NOT NULL DEFAULT 0,
   symptoms TEXT NOT NULL DEFAULT '',
   allergies TEXT NOT NULL DEFAULT '',
@@ -222,6 +226,7 @@ POSTGRES_STATEMENTS = [
       blood_group TEXT NOT NULL DEFAULT '',
       diabetes_type TEXT NOT NULL DEFAULT 'type2',
       diabetes_duration_years TEXT NOT NULL DEFAULT '',
+      hba1c TEXT NOT NULL DEFAULT '',
       previous_ulcer INTEGER NOT NULL DEFAULT 0,
       symptoms TEXT NOT NULL DEFAULT '',
       allergies TEXT NOT NULL DEFAULT '',
@@ -371,15 +376,30 @@ class RowDict(dict):
 def _get_pg_engine():
     global _PG_ENGINE
     if _PG_ENGINE is None:
-        _PG_ENGINE = create_engine(
-            settings.sync_database_url,
-            pool_size=3,
-            max_overflow=5,
-            pool_pre_ping=True,
-            pool_recycle=300,
-            future=True,
-        )
+        with _PG_ENGINE_LOCK:
+            if _PG_ENGINE is None:
+                _PG_ENGINE = create_engine(
+                    settings.sync_database_url,
+                    connect_args={"connect_timeout": 10},
+                    pool_size=2,
+                    max_overflow=3,
+                    pool_timeout=15,
+                    pool_pre_ping=True,
+                    pool_recycle=300,
+                    future=True,
+                )
     return _PG_ENGINE
+
+
+def dispose_pg_engine() -> None:
+    global _PG_ENGINE
+    with _PG_ENGINE_LOCK:
+        if _PG_ENGINE is not None:
+            try:
+                _PG_ENGINE.dispose()
+            except Exception:
+                pass
+            _PG_ENGINE = None
 
 
 def _translate_sql_for_postgres(sql: str, params: tuple, want_returning_id: bool = False):
@@ -447,7 +467,8 @@ def connect():
 def init_patient_db(force: bool = False):
     """
     Initializes all operational clinical/patient tables & indexes ONCE per DB target.
-    Running DDL once on startup avoids PostgreSQL ACCESS EXCLUSIVE lock storms on live HTTP traffic.
+    Uses a process-level mutex and PostgreSQL transaction advisory lock + savepoints
+    so concurrent worker boots never abort DDL transactions.
     """
     global _INITIALIZED_TARGET_KEY
     target_key = f"pg:{settings.sync_database_url}" if _USE_POSTGRES else f"sqlite:{DB_PATH}"
@@ -455,137 +476,150 @@ def init_patient_db(force: bool = False):
         if _USE_POSTGRES or os.path.exists(DB_PATH):
             return
 
-    if _USE_POSTGRES:
-        eng = _get_pg_engine()
-        with eng.begin() as conn:
-            for stmt in POSTGRES_STATEMENTS:
-                conn.execute(sa_text(stmt))
-            for col_sql in [
-                "ALTER TABLE appointments ADD COLUMN IF NOT EXISTS patient_identifier TEXT DEFAULT ''",
-                "ALTER TABLE appointments ADD COLUMN IF NOT EXISTS patient_name TEXT DEFAULT ''",
-                "ALTER TABLE appointments ADD COLUMN IF NOT EXISTS preferred_time TEXT DEFAULT ''",
-                "ALTER TABLE appointments ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'REQUESTED'",
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS consent_accepted_at TEXT DEFAULT ''",
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS tokens_invalidated_before TEXT DEFAULT ''",
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT DEFAULT ''",
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS department TEXT DEFAULT ''",
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS license TEXT DEFAULT ''",
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS facility TEXT DEFAULT ''",
-                "ALTER TABLE mobile_reports ADD COLUMN IF NOT EXISTS access_code_hash TEXT",
-                "ALTER TABLE mobile_reports ADD COLUMN IF NOT EXISTS consent_accepted_at TEXT DEFAULT ''",
-                "ALTER TABLE mobile_reports ADD COLUMN IF NOT EXISTS consent_version TEXT DEFAULT ''",
-            ]:
+    with _INIT_DB_LOCK:
+        if not force and _INITIALIZED_TARGET_KEY == target_key:
+            if _USE_POSTGRES or os.path.exists(DB_PATH):
+                return
+
+        if _USE_POSTGRES:
+            eng = _get_pg_engine()
+            with eng.begin() as conn:
                 try:
-                    conn.execute(sa_text(col_sql))
+                    with conn.begin_nested():
+                        conn.execute(sa_text("SELECT pg_advisory_xact_lock(64206420)"))
                 except Exception:
                     pass
-        _INITIALIZED_TARGET_KEY = target_key
-        return
-
-    for attempt in range(5):
-        try:
-            with connect() as conn:
-                conn.executescript(SQLITE_SCHEMA)
+                for stmt in POSTGRES_STATEMENTS:
+                    conn.execute(sa_text(stmt))
                 for col_sql in [
-                    "ALTER TABLE appointments ADD COLUMN patient_identifier TEXT DEFAULT ''",
-                    "ALTER TABLE appointments ADD COLUMN patient_name TEXT DEFAULT ''",
-                    "ALTER TABLE appointments ADD COLUMN preferred_time TEXT DEFAULT ''",
-                    "ALTER TABLE appointments ADD COLUMN status TEXT NOT NULL DEFAULT 'REQUESTED'",
-                    "ALTER TABLE users ADD COLUMN consent_accepted_at TEXT DEFAULT ''",
-                    "ALTER TABLE users ADD COLUMN tokens_invalidated_before TEXT DEFAULT ''",
-                    "ALTER TABLE users ADD COLUMN role TEXT DEFAULT ''",
-                    "ALTER TABLE users ADD COLUMN department TEXT DEFAULT ''",
-                    "ALTER TABLE users ADD COLUMN license TEXT DEFAULT ''",
-                    "ALTER TABLE users ADD COLUMN facility TEXT DEFAULT ''",
-                    "ALTER TABLE mobile_reports ADD COLUMN access_code_hash TEXT",
-                    "ALTER TABLE mobile_reports ADD COLUMN consent_accepted_at TEXT DEFAULT ''",
-                    "ALTER TABLE mobile_reports ADD COLUMN consent_version TEXT DEFAULT ''",
+                    "ALTER TABLE appointments ADD COLUMN IF NOT EXISTS patient_identifier TEXT DEFAULT ''",
+                    "ALTER TABLE appointments ADD COLUMN IF NOT EXISTS patient_name TEXT DEFAULT ''",
+                    "ALTER TABLE appointments ADD COLUMN IF NOT EXISTS preferred_time TEXT DEFAULT ''",
+                    "ALTER TABLE appointments ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'REQUESTED'",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS consent_accepted_at TEXT DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS tokens_invalidated_before TEXT DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS department TEXT DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS license TEXT DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS facility TEXT DEFAULT ''",
+                    "ALTER TABLE mobile_reports ADD COLUMN IF NOT EXISTS access_code_hash TEXT",
+                    "ALTER TABLE mobile_reports ADD COLUMN IF NOT EXISTS consent_accepted_at TEXT DEFAULT ''",
+                    "ALTER TABLE mobile_reports ADD COLUMN IF NOT EXISTS consent_version TEXT DEFAULT ''",
+                    "ALTER TABLE profiles ADD COLUMN IF NOT EXISTS hba1c TEXT NOT NULL DEFAULT ''",
                 ]:
                     try:
-                        conn.execute(col_sql)
-                    except sqlite3.OperationalError:
+                        with conn.begin_nested():
+                            conn.execute(sa_text(col_sql))
+                    except Exception:
                         pass
+            _INITIALIZED_TARGET_KEY = target_key
+            return
 
-                # Migrate legacy mobile_reports table if user_id still has NOT NULL constraint
-                cols = conn.execute("PRAGMA table_info(mobile_reports)").fetchall()
-                user_id_col = next((c for c in cols if c["name"] == "user_id"), None)
-                if user_id_col and user_id_col["notnull"] == 1:
-                    conn.execute("PRAGMA foreign_keys=OFF;")
-                    conn.executescript(
-                        """
-                        CREATE TABLE mobile_reports_new (
-                          id INTEGER PRIMARY KEY AUTOINCREMENT,
-                          user_id INTEGER,
-                          report_number TEXT UNIQUE NOT NULL,
-                          assessment_id TEXT UNIQUE NOT NULL,
-                          patient_identifier TEXT NOT NULL,
-                          generated_at TEXT NOT NULL,
-                          image_path TEXT NOT NULL,
-                          latitude REAL,
-                          longitude REAL,
-                          payload_json TEXT NOT NULL,
-                          FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
-                        );
-                        INSERT INTO mobile_reports_new(
-                          id, user_id, report_number, assessment_id, patient_identifier,
-                          generated_at, image_path, latitude, longitude, payload_json
+        for attempt in range(5):
+            try:
+                with connect() as conn:
+                    conn.executescript(SQLITE_SCHEMA)
+                    for col_sql in [
+                        "ALTER TABLE appointments ADD COLUMN patient_identifier TEXT DEFAULT ''",
+                        "ALTER TABLE appointments ADD COLUMN patient_name TEXT DEFAULT ''",
+                        "ALTER TABLE appointments ADD COLUMN preferred_time TEXT DEFAULT ''",
+                        "ALTER TABLE appointments ADD COLUMN status TEXT NOT NULL DEFAULT 'REQUESTED'",
+                        "ALTER TABLE users ADD COLUMN consent_accepted_at TEXT DEFAULT ''",
+                        "ALTER TABLE users ADD COLUMN tokens_invalidated_before TEXT DEFAULT ''",
+                        "ALTER TABLE users ADD COLUMN role TEXT DEFAULT ''",
+                        "ALTER TABLE users ADD COLUMN department TEXT DEFAULT ''",
+                        "ALTER TABLE users ADD COLUMN license TEXT DEFAULT ''",
+                        "ALTER TABLE users ADD COLUMN facility TEXT DEFAULT ''",
+                        "ALTER TABLE mobile_reports ADD COLUMN access_code_hash TEXT",
+                        "ALTER TABLE mobile_reports ADD COLUMN consent_accepted_at TEXT DEFAULT ''",
+                        "ALTER TABLE mobile_reports ADD COLUMN consent_version TEXT DEFAULT ''",
+                        "ALTER TABLE profiles ADD COLUMN hba1c TEXT NOT NULL DEFAULT ''",
+                    ]:
+                        try:
+                            conn.execute(col_sql)
+                        except sqlite3.OperationalError:
+                            pass
+
+                    # Migrate legacy mobile_reports table if user_id still has NOT NULL constraint
+                    cols = conn.execute("PRAGMA table_info(mobile_reports)").fetchall()
+                    user_id_col = next((c for c in cols if c["name"] == "user_id"), None)
+                    if user_id_col and user_id_col["notnull"] == 1:
+                        conn.execute("PRAGMA foreign_keys=OFF;")
+                        conn.executescript(
+                            """
+                            CREATE TABLE mobile_reports_new (
+                              id INTEGER PRIMARY KEY AUTOINCREMENT,
+                              user_id INTEGER,
+                              report_number TEXT UNIQUE NOT NULL,
+                              assessment_id TEXT UNIQUE NOT NULL,
+                              patient_identifier TEXT NOT NULL,
+                              generated_at TEXT NOT NULL,
+                              image_path TEXT NOT NULL,
+                              latitude REAL,
+                              longitude REAL,
+                              payload_json TEXT NOT NULL,
+                              FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+                            );
+                            INSERT INTO mobile_reports_new(
+                              id, user_id, report_number, assessment_id, patient_identifier,
+                              generated_at, image_path, latitude, longitude, payload_json
+                            )
+                            SELECT id, user_id, report_number, assessment_id, patient_identifier,
+                                   generated_at, image_path, latitude, longitude, payload_json
+                            FROM mobile_reports;
+                            DROP TABLE mobile_reports;
+                            ALTER TABLE mobile_reports_new RENAME TO mobile_reports;
+                            """
                         )
-                        SELECT id, user_id, report_number, assessment_id, patient_identifier,
-                               generated_at, image_path, latitude, longitude, payload_json
-                        FROM mobile_reports;
-                        DROP TABLE mobile_reports;
-                        ALTER TABLE mobile_reports_new RENAME TO mobile_reports;
-                        """
-                    )
-                    conn.execute("PRAGMA foreign_keys=ON;")
+                        conn.execute("PRAGMA foreign_keys=ON;")
 
-                # Migrate legacy appointments table if user_id still has NOT NULL constraint (allows walk-in Patient Web bookings!)
-                appt_cols = conn.execute("PRAGMA table_info(appointments)").fetchall()
-                appt_uid_col = next((c for c in appt_cols if c["name"] == "user_id"), None)
-                if appt_uid_col and appt_uid_col["notnull"] == 1:
-                    conn.execute("PRAGMA foreign_keys=OFF;")
-                    conn.executescript(
-                        """
-                        CREATE TABLE appointments_new (
-                          id INTEGER PRIMARY KEY AUTOINCREMENT,
-                          user_id INTEGER,
-                          patient_identifier TEXT DEFAULT '',
-                          patient_name TEXT DEFAULT '',
-                          reason TEXT NOT NULL,
-                          preferred_date TEXT NOT NULL,
-                          preferred_time TEXT DEFAULT '',
-                          notes TEXT NOT NULL DEFAULT '',
-                          status TEXT NOT NULL DEFAULT 'CONFIRMED',
-                          created_at TEXT NOT NULL,
-                          FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
-                        );
-                        INSERT INTO appointments_new(
-                          id, user_id, patient_identifier, patient_name, reason,
-                          preferred_date, preferred_time, notes, status, created_at
+                    # Migrate legacy appointments table if user_id still has NOT NULL constraint (allows walk-in Patient Web bookings!)
+                    appt_cols = conn.execute("PRAGMA table_info(appointments)").fetchall()
+                    appt_uid_col = next((c for c in appt_cols if c["name"] == "user_id"), None)
+                    if appt_uid_col and appt_uid_col["notnull"] == 1:
+                        conn.execute("PRAGMA foreign_keys=OFF;")
+                        conn.executescript(
+                            """
+                            CREATE TABLE appointments_new (
+                              id INTEGER PRIMARY KEY AUTOINCREMENT,
+                              user_id INTEGER,
+                              patient_identifier TEXT DEFAULT '',
+                              patient_name TEXT DEFAULT '',
+                              reason TEXT NOT NULL,
+                              preferred_date TEXT NOT NULL,
+                              preferred_time TEXT DEFAULT '',
+                              notes TEXT NOT NULL DEFAULT '',
+                              status TEXT NOT NULL DEFAULT 'CONFIRMED',
+                              created_at TEXT NOT NULL,
+                              FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+                            );
+                            INSERT INTO appointments_new(
+                              id, user_id, patient_identifier, patient_name, reason,
+                              preferred_date, preferred_time, notes, status, created_at
+                            )
+                            SELECT id, user_id,
+                                   COALESCE(patient_identifier, ''),
+                                   COALESCE(patient_name, ''),
+                                   reason, preferred_date,
+                                   COALESCE(preferred_time, ''),
+                                   COALESCE(notes, ''),
+                                   COALESCE(status, 'CONFIRMED'),
+                                   created_at
+                            FROM appointments;
+                            DROP TABLE appointments;
+                            ALTER TABLE appointments_new RENAME TO appointments;
+                            """
                         )
-                        SELECT id, user_id,
-                               COALESCE(patient_identifier, ''),
-                               COALESCE(patient_name, ''),
-                               reason, preferred_date,
-                               COALESCE(preferred_time, ''),
-                               COALESCE(notes, ''),
-                               COALESCE(status, 'CONFIRMED'),
-                               created_at
-                        FROM appointments;
-                        DROP TABLE appointments;
-                        ALTER TABLE appointments_new RENAME TO appointments;
-                        """
-                    )
-                    conn.execute("PRAGMA foreign_keys=ON;")
+                        conn.execute("PRAGMA foreign_keys=ON;")
 
-                conn.commit()
-                _INITIALIZED_TARGET_KEY = target_key
-                break
-        except sqlite3.OperationalError as e:
-            if ("locked" in str(e).lower() or "busy" in str(e).lower()) and attempt < 4:
-                time.sleep(0.2 * (attempt + 1))
-                continue
-            raise
+                    conn.commit()
+                    _INITIALIZED_TARGET_KEY = target_key
+                    break
+            except sqlite3.OperationalError as e:
+                if ("locked" in str(e).lower() or "busy" in str(e).lower()) and attempt < 4:
+                    time.sleep(0.2 * (attempt + 1))
+                    continue
+                raise
 
 
 def _parse_phone(raw: str) -> Tuple[str, str]:
@@ -803,6 +837,7 @@ def profile_dict(user_id: int) -> Optional[Dict[str, Any]]:
         "bloodGroup": row["blood_group"],
         "diabetesType": row["diabetes_type"],
         "diabetesDurationYears": row["diabetes_duration_years"],
+        "hba1c": row["hba1c"] if "hba1c" in row.keys() else "",
         "previousUlcer": bool(row["previous_ulcer"]),
         "symptoms": [s.strip() for s in row["symptoms"].split(",") if s.strip()] if row["symptoms"] else [],
         "allergies": row["allergies"],

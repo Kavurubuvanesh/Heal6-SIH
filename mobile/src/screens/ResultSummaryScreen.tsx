@@ -18,6 +18,10 @@ import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useIsFocused } from '@react-navigation/native';
+import * as ImagePicker from 'expo-image-picker';
+import * as ImageManipulator from 'expo-image-manipulator';
+import { File, Paths } from 'expo-file-system';
+import * as Sharing from 'expo-sharing';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { Colors } from '../constants/colors';
 import { RootStackParamList, ROUTES } from '../navigation/routes';
@@ -40,12 +44,16 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
   const insets = useSafeAreaInsets();
   const isFocused = useIsFocused();
   const [isAppActive, setIsAppActive] = useState(AppState.currentState === 'active');
-  const { record, response } = route.params;
+  const { record, response: initialResponse } = route.params;
+  const [fullResponse, setFullResponse] = useState<SinbadResponse>(initialResponse);
+  const response = fullResponse;
   const [openingPdf, setOpeningPdf] = useState(false);
+  const [exportingFhir, setExportingFhir] = useState(false);
   const [requestingReverify, setRequestingReverify] = useState(false);
   const [reverifySent, setReverifySent] = useState(false);
   const [reverifyModalOpen, setReverifyModalOpen] = useState(false);
   const [reverifyNotes, setReverifyNotes] = useState('');
+  const [reverifyPhotos, setReverifyPhotos] = useState<string[]>([]);
   const [imgLoadFailed, setImgLoadFailed] = useState(false);
   const [showMask, setShowMask] = useState(true);
   const [viewMode, setViewMode] = useState<'framed' | 'roi'>('framed');
@@ -64,14 +72,35 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
   const isLocal = reportId.includes('LOCAL') || record.syncStatus === 'pending_upload';
 
   useEffect(() => {
+    setFullResponse(initialResponse);
     setImgLoadFailed(false);
     setDoctorReview(null);
     setReverifySent(false);
     setReverifyNotes('');
+    setReverifyPhotos([]);
     setReverifyModalOpen(false);
     setShowMask(true);
     setViewMode('framed');
-  }, [reportId]);
+  }, [reportId, initialResponse]);
+
+  useEffect(() => {
+    if (isLocal || !reportId) return;
+    const hasHeavyFields = Boolean(
+      fullResponse?.aiDiagnostics?.maskImageBase64 || (fullResponse as any)?.originalImage
+    );
+    if (hasHeavyFields) return;
+    let mounted = true;
+    ScreeningService.getReportDetail(reportId)
+      .then((detail) => {
+        if (mounted && detail) {
+          setFullResponse((prev) => ({ ...prev, ...detail }));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, [isLocal, reportId]);
 
   useEffect(() => {
     setImgLoadFailed(false);
@@ -130,7 +159,38 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
       return;
     }
     setReverifyNotes('');
+    setReverifyPhotos([]);
     setReverifyModalOpen(true);
+  };
+
+  const handleAddReverifyPhoto = async () => {
+    if (reverifyPhotos.length >= 4) {
+      Alert.alert('Photo Limit Reached', 'You can attach up to 4 additional wound photos per request.');
+      return;
+    }
+    try {
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        Alert.alert('Permission Needed', 'Please allow photo library access to attach wound photographs.');
+        return;
+      }
+      const picked = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        allowsMultipleSelection: false,
+        quality: 0.85,
+      });
+      if (picked.canceled || !picked.assets?.[0]?.uri) return;
+      const manipulated = await ImageManipulator.manipulateAsync(
+        picked.assets[0].uri,
+        [{ resize: { width: 1024 } }],
+        { compress: 0.72, format: ImageManipulator.SaveFormat.JPEG, base64: true }
+      );
+      if (manipulated.base64) {
+        setReverifyPhotos((prev) => [...prev, `data:image/jpeg;base64,${manipulated.base64}`].slice(0, 4));
+      }
+    } catch {
+      Alert.alert('Photo Error', 'Could not attach selected photo. Please try another image.');
+    }
   };
 
   const submitReverificationRequest = async () => {
@@ -141,9 +201,11 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
       await ScreeningService.requestReverification(
         patientIdentifier,
         noteText,
-        reportId || undefined
+        reportId || undefined,
+        reverifyPhotos
       );
       setReverifyModalOpen(false);
+      setReverifyPhotos([]);
       setDoctorReview(null);
       setReverifySent(true);
       Alert.alert('Request Sent', 'Your attending physician has been notified in real time with your notes.');
@@ -151,6 +213,44 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
       Alert.alert('Request Failed', 'Could not reach the clinical server. Please try again.');
     } finally {
       setRequestingReverify(false);
+    }
+  };
+
+  const handleExportFhir = async () => {
+    if (isLocal) return;
+    setExportingFhir(true);
+    try {
+      const bundle = await ScreeningService.fetchFhirBundle(reportId || patientIdentifier);
+      const jsonStr = JSON.stringify(bundle, null, 2);
+      const safeId = String(reportId || patientIdentifier || 'export').replace(/[^A-Za-z0-9_-]/g, '_');
+      if (Platform.OS === 'web') {
+        const blob = new Blob([jsonStr], { type: 'application/fhir+json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `Heal6_FHIR_R4_${safeId}.json`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+        return;
+      }
+      const outFile = new File(Paths.cache, `Heal6_FHIR_R4_${safeId}.json`);
+      outFile.create({ intermediates: true, overwrite: true });
+      await outFile.write(jsonStr);
+      const canShare = await Sharing.isAvailableAsync();
+      if (canShare) {
+        await Sharing.shareAsync(outFile.uri, {
+          mimeType: 'application/json',
+          dialogTitle: 'HL7 FHIR R4 Bundle',
+        });
+      } else {
+        Alert.alert('FHIR Export Saved', `Saved HL7 FHIR R4 Bundle to ${outFile.uri}`);
+      }
+    } catch (err: any) {
+      Alert.alert('FHIR Export Failed', extractApiErrorMessage(err, 'Could not download HL7 FHIR R4 Bundle.'));
+    } finally {
+      setExportingFhir(false);
     }
   };
 
@@ -881,6 +981,20 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
 
       {!isLocal && (
         <TouchableOpacity
+          style={[styles.outlineBtn, { marginTop: 10, borderColor: '#0284C7' }]}
+          onPress={handleExportFhir}
+          disabled={exportingFhir}
+          activeOpacity={0.85}
+        >
+          <Ionicons name="code-slash-outline" size={18} color="#0284C7" />
+          <Text style={[styles.outlineText, { color: '#0284C7' }]}>
+            {exportingFhir ? 'Exporting FHIR R4...' : 'Export HL7 FHIR R4 Bundle'}
+          </Text>
+        </TouchableOpacity>
+      )}
+
+      {!isLocal && (
+        <TouchableOpacity
           style={[styles.outlineBtn, { marginTop: 10, marginBottom: 4, borderColor: reverifySent ? '#10B981' : '#0D9488' }]}
           onPress={handleRequestReverify}
           disabled={requestingReverify || reverifySent}
@@ -965,6 +1079,36 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
               placeholderTextColor={Colors.textMuted}
               maxLength={600}
             />
+            <View style={{ marginBottom: 14 }}>
+              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                <Text style={{ fontSize: 12, fontWeight: '800', color: Colors.textSecondary }}>
+                  Additional Wound Photos ({reverifyPhotos.length}/4)
+                </Text>
+                <TouchableOpacity
+                  onPress={handleAddReverifyPhoto}
+                  disabled={requestingReverify || reverifyPhotos.length >= 4}
+                  style={{ flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, backgroundColor: Colors.primaryLight }}
+                >
+                  <Ionicons name="camera-outline" size={14} color={Colors.primaryDark} />
+                  <Text style={{ fontSize: 11.5, fontWeight: '800', color: Colors.primaryDark }}>Add Photo</Text>
+                </TouchableOpacity>
+              </View>
+              {reverifyPhotos.length > 0 && (
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
+                  {reverifyPhotos.map((uri, idx) => (
+                    <View key={idx} style={{ position: 'relative' }}>
+                      <Image source={{ uri }} style={{ width: 64, height: 64, borderRadius: 10, backgroundColor: '#E2E8F0' }} />
+                      <TouchableOpacity
+                        onPress={() => setReverifyPhotos((prev) => prev.filter((_, i) => i !== idx))}
+                        style={{ position: 'absolute', top: -5, right: -5, width: 20, height: 20, borderRadius: 10, backgroundColor: '#DC2626', alignItems: 'center', justifyContent: 'center' }}
+                      >
+                        <Ionicons name="close" size={12} color="#FFFFFF" />
+                      </TouchableOpacity>
+                    </View>
+                  ))}
+                </ScrollView>
+              )}
+            </View>
             <View style={styles.reverifyActions}>
               <TouchableOpacity
                 style={[styles.outlineBtn, { flex: 1, height: 46 }]}

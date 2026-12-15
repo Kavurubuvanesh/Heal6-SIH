@@ -152,13 +152,21 @@ apiClient.interceptors.response.use(
     const method = String(config?.method || 'get').toLowerCase();
     const isPublicAuthCall = AUTH_PUBLIC_PATHS.some((p) => reqUrl.includes(p));
 
-    // Automatic idempotent retry with jittered backoff for transient 4G/5G GET errors & gateway blips
-    const isTransientStatus = !status || status === 408 || status === 502 || status === 503 || status === 504;
+    // Automatic idempotent retry with jittered backoff & Retry-After support for 4G/5G GET errors
+    const isTransientStatus = !status || status === 408 || status === 429 || status === 502 || status === 503 || status === 504;
     if (method === 'get' && isTransientStatus && config && !reqUrl.includes('/health')) {
       const retryCount = Number(config._retryCount || 0);
       if (retryCount < 2) {
         config._retryCount = retryCount + 1;
-        await new Promise((r) => setTimeout(r, 600 * (retryCount + 1)));
+        let delayMs = Math.min(5000, 600 * Math.pow(2, retryCount) + Math.floor(Math.random() * 250));
+        if (status === 429) {
+          const retryAfterHeader = error?.response?.headers?.['retry-after'];
+          const parsedSec = retryAfterHeader ? Number(retryAfterHeader) : NaN;
+          if (Number.isFinite(parsedSec) && parsedSec > 0) {
+            delayMs = Math.min(10000, Math.max(1000, Math.round(parsedSec * 1000)));
+          }
+        }
+        await new Promise((r) => setTimeout(r, delayMs));
         return apiClient(config);
       }
     }

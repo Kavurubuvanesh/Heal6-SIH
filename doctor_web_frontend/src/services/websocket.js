@@ -69,8 +69,10 @@ class TriageStreamClient {
     this.reconnectAttempts = 0
     this.maxReconnectDelay = 10000
     this.pingInterval = null
+    this.pongTimeout = null
     this.reconnectTimer = null
     this.lastPingTime = 0
+    this.sseAttempts = 0
     this.manuallyDisconnected = false
 
     this.hasConnectedOnce = false
@@ -79,6 +81,7 @@ class TriageStreamClient {
       critical: [],
       verified: [],
       reverify: [],
+      referral: [],
       appointment: [],
       appointmentUpdated: [],
       archived: [],
@@ -211,6 +214,7 @@ class TriageStreamClient {
         this.hasConnectedOnce = true
         this.isConnected = true
         this.protocol = 'SSE'
+        this.sseAttempts = 0
         this.notifyStatus()
         if (wasReconnect) {
           this.listeners.reconnected.forEach((fn) => fn())
@@ -237,7 +241,10 @@ class TriageStreamClient {
         }
         if (this.manuallyDisconnected || !getAuthToken()) return
         this.reconnectAttempts = 0
-        this.reconnectTimer = setTimeout(() => this.initWebSocket(), 3000)
+        this.sseAttempts += 1
+        const delayMs = Math.min(30000, 3000 * Math.pow(2, Math.min(4, this.sseAttempts - 1)))
+        if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
+        this.reconnectTimer = setTimeout(() => this.initWebSocket(), delayMs)
       }
     } catch (e) {
       console.error('[Heal6 SSE] Failed to initialize SSE fallback:', e)
@@ -248,6 +255,10 @@ class TriageStreamClient {
     const { type, data } = payload
 
     if (type === 'PONG') {
+      if (this.pongTimeout) {
+        clearTimeout(this.pongTimeout)
+        this.pongTimeout = null
+      }
       if (this.lastPingTime > 0) {
         this.latencyMs = Math.max(1, Math.round(performance.now() - this.lastPingTime))
         this.notifyStatus()
@@ -263,6 +274,8 @@ class TriageStreamClient {
       this.listeners.verified.forEach(fn => fn(data))
     } else if (type === 'REVERIFY_REQUESTED') {
       this.listeners.reverify.forEach(fn => fn(data))
+    } else if (type === 'VASCULAR_REFERRAL_DISPATCHED') {
+      this.listeners.referral.forEach(fn => fn(data))
     } else if (type === 'APPOINTMENT_REQUESTED') {
       this.listeners.appointment.forEach(fn => fn(data))
     } else if (type === 'APPOINTMENT_UPDATED') {
@@ -278,6 +291,11 @@ class TriageStreamClient {
       if (this.ws && this.ws.readyState === WebSocket.OPEN) {
         this.lastPingTime = performance.now()
         this.ws.send(JSON.stringify({ type: 'PING', timestamp: Date.now() }))
+        if (this.pongTimeout) clearTimeout(this.pongTimeout)
+        this.pongTimeout = setTimeout(() => {
+          console.warn('[Heal6 WS] Heartbeat PONG timeout — closing dead socket to reconnect.')
+          this.ws?.close()
+        }, 10000)
       }
     }, 15000)
   }
@@ -286,6 +304,10 @@ class TriageStreamClient {
     if (this.pingInterval) {
       clearInterval(this.pingInterval)
       this.pingInterval = null
+    }
+    if (this.pongTimeout) {
+      clearTimeout(this.pongTimeout)
+      this.pongTimeout = null
     }
   }
 

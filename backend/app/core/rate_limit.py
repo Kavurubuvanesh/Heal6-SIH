@@ -24,21 +24,55 @@ class SlidingWindowRateLimiter:
     def __init__(self):
         self._buckets = defaultdict(deque)
         self._lock = threading.Lock()
+        self._redis_lock = threading.Lock()
         self._last_evict = time.monotonic()
         self._redis = None
-        self._redis_checked = False
+        self._redis_retry_after: float = 0.0
+        self._async_redis = None
+        self._async_redis_retry_after: float = 0.0
 
     def _get_redis(self):
         if not settings.REDIS_URL:
             return None
-        if not self._redis_checked:
-            self._redis_checked = True
+        now = time.monotonic()
+        with self._redis_lock:
+            if self._redis is not None:
+                return self._redis
+            if now < self._redis_retry_after:
+                return None
             try:
                 import redis
-                self._redis = redis.from_url(settings.REDIS_URL, decode_responses=True, socket_timeout=1.5)
+                self._redis = redis.from_url(
+                    settings.REDIS_URL,
+                    decode_responses=True,
+                    socket_connect_timeout=0.5,
+                    socket_timeout=0.5,
+                )
             except Exception:
                 self._redis = None
-        return self._redis
+                self._redis_retry_after = now + 30.0
+            return self._redis
+
+    def _get_async_redis(self):
+        if not settings.REDIS_URL:
+            return None
+        now = time.monotonic()
+        if self._async_redis is not None:
+            return self._async_redis
+        if now < self._async_redis_retry_after:
+            return None
+        try:
+            import redis.asyncio as aioredis
+            self._async_redis = aioredis.from_url(
+                settings.REDIS_URL,
+                decode_responses=True,
+                socket_connect_timeout=0.5,
+                socket_timeout=0.5,
+            )
+        except Exception:
+            self._async_redis = None
+            self._async_redis_retry_after = now + 30.0
+        return self._async_redis
 
     def _evict_stale_locked(self, now: float, max_age: float = 120.0):
         if len(self._buckets) < 500 and (now - self._last_evict) < 60.0:
@@ -56,6 +90,20 @@ class SlidingWindowRateLimiter:
             for k, _ in ordered[: len(self._buckets) - (_MAX_TRACKED_KEYS // 2)]:
                 self._buckets.pop(k, None)
 
+    def _check_memory(self, key: str, limit: int, window_seconds: int) -> Tuple[bool, int]:
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            self._evict_stale_locked(now, max_age=max(120.0, float(window_seconds) * 2))
+            q = self._buckets[key]
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if len(q) >= limit:
+                retry_after = max(1, int(window_seconds - (now - q[0])))
+                return False, retry_after
+            q.append(now)
+            return True, 0
+
     def check(self, key: str, limit: int, window_seconds: int) -> Tuple[bool, int]:
         # Shared multi-worker Redis atomic counter when REDIS_URL is configured
         r_client = self._get_redis()
@@ -72,20 +120,31 @@ class SlidingWindowRateLimiter:
                     return False, max(1, ttl)
                 return True, 0
             except Exception:
-                pass
+                with self._redis_lock:
+                    self._redis = None
+                    self._redis_retry_after = time.monotonic() + 30.0
+        return self._check_memory(key, limit, window_seconds)
 
-        now = time.monotonic()
-        cutoff = now - window_seconds
-        with self._lock:
-            self._evict_stale_locked(now, max_age=max(120.0, float(window_seconds) * 2))
-            q = self._buckets[key]
-            while q and q[0] <= cutoff:
-                q.popleft()
-            if len(q) >= limit:
-                retry_after = max(1, int(window_seconds - (now - q[0])))
-                return False, retry_after
-            q.append(now)
-            return True, 0
+    async def check_async(self, key: str, limit: int, window_seconds: int) -> Tuple[bool, int]:
+        """Non-blocking async rate-limit check using redis.asyncio with 30s circuit-breaker cooldown."""
+        r_client = self._get_async_redis()
+        if r_client is not None:
+            try:
+                win_bucket = int(time.time() // max(1, window_seconds))
+                r_key = f"heal6:rl:{key}:{win_bucket}"
+                pipe = r_client.pipeline()
+                pipe.incr(r_key)
+                pipe.expire(r_key, window_seconds + 2)
+                res = await pipe.execute()
+                count = int(res[0])
+                if count > limit:
+                    ttl = int(await r_client.ttl(r_key) or window_seconds)
+                    return False, max(1, ttl)
+                return True, 0
+            except Exception:
+                self._async_redis = None
+                self._async_redis_retry_after = time.monotonic() + 30.0
+        return self._check_memory(key, limit, window_seconds)
 
     def reset(self):
         with self._lock:
@@ -177,7 +236,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         bucket, limit, window = _policy_for_path(request.url.path, request.method)
         if bucket != "exempt" and limit > 0:
             subject = _rate_limit_subject(request, bucket)
-            allowed, retry_after = rate_limiter.check(f"{bucket}:{subject}", limit, window)
+            allowed, retry_after = await rate_limiter.check_async(f"{bucket}:{subject}", limit, window)
             if not allowed:
                 return JSONResponse(
                     status_code=429,

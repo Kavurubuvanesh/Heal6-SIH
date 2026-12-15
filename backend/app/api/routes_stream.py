@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import secrets
+import threading
 import time
 from typing import Dict, Any, Optional
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, Request, HTTPException, status
@@ -17,6 +18,7 @@ router = APIRouter()
 # Short-lived (60s) single-use opaque stream tickets so 24h clinician JWTs never appear in WS/SSE URLs
 _STREAM_TICKETS: Dict[str, tuple[Dict[str, Any], float]] = {}
 _TICKET_TTL_SECONDS = 60.0
+_TICKET_LOCK = threading.Lock()
 _REDIS_SYNC_CLIENT = None
 
 
@@ -24,18 +26,24 @@ def _get_redis_ticket_client():
     global _REDIS_SYNC_CLIENT
     if not settings.REDIS_URL:
         return None
-    if _REDIS_SYNC_CLIENT is not None:
-        return _REDIS_SYNC_CLIENT
-    try:
-        import redis
-        _REDIS_SYNC_CLIENT = redis.from_url(settings.REDIS_URL, decode_responses=True, socket_timeout=2.0)
-        return _REDIS_SYNC_CLIENT
-    except Exception as err:
-        logger.warning(f"Redis stream ticket client unavailable, falling back to local memory: {err}")
-        return None
+    with _TICKET_LOCK:
+        if _REDIS_SYNC_CLIENT is not None:
+            return _REDIS_SYNC_CLIENT
+        try:
+            import redis
+            _REDIS_SYNC_CLIENT = redis.from_url(
+                settings.REDIS_URL,
+                decode_responses=True,
+                socket_connect_timeout=0.5,
+                socket_timeout=0.5,
+            )
+            return _REDIS_SYNC_CLIENT
+        except Exception as err:
+            logger.warning(f"Redis stream ticket client unavailable, falling back to local memory: {err}")
+            return None
 
 
-def _purge_expired_tickets(now: float) -> None:
+def _purge_expired_tickets_locked(now: float) -> None:
     expired = [k for k, (_, exp) in _STREAM_TICKETS.items() if exp < now]
     for k in expired:
         _STREAM_TICKETS.pop(k, None)
@@ -50,8 +58,9 @@ def _store_stream_ticket_sync(ticket: str, doctor: Dict[str, Any]) -> None:
         except Exception as err:
             logger.warning(f"Redis ticket store failed, using local memory fallback: {err}")
     now = time.monotonic()
-    _purge_expired_tickets(now)
-    _STREAM_TICKETS[ticket] = (doctor, now + _TICKET_TTL_SECONDS)
+    with _TICKET_LOCK:
+        _purge_expired_tickets_locked(now)
+        _STREAM_TICKETS[ticket] = (doctor, now + _TICKET_TTL_SECONDS)
 
 
 def _consume_stream_ticket_sync(ticket: str) -> Optional[Dict[str, Any]]:
@@ -70,10 +79,11 @@ def _consume_stream_ticket_sync(ticket: str) -> Optional[Dict[str, Any]]:
         except Exception as err:
             logger.warning(f"Redis ticket consume failed, checking local fallback: {err}")
     now = time.monotonic()
-    _purge_expired_tickets(now)
-    entry = _STREAM_TICKETS.pop(ticket, None)
-    if entry and entry[1] >= now:
-        return entry[0]
+    with _TICKET_LOCK:
+        _purge_expired_tickets_locked(now)
+        entry = _STREAM_TICKETS.pop(ticket, None)
+        if entry and entry[1] >= now:
+            return entry[0]
     return None
 
 
