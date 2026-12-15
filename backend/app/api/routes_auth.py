@@ -25,11 +25,12 @@ from app.core.security import (
 )
 from app.core.patient_auth import get_current_patient_id
 from app.core.config import settings
-from app.core.rate_limit import _client_ip
+from app.core.rate_limit import _client_ip, rate_limiter
 from app.db.patient_db import (
     record_audit_event,
     list_audit_events,
     delete_patient_account_data,
+    get_owned_patient_identifiers,
 )
 from app.services.notification_service import is_email_configured, send_transactional_email
 
@@ -378,11 +379,12 @@ class RegisterRequest(BaseModel):
     email: str
     password: str
     name: Optional[str] = None
-    consent_accepted: bool = True
+    consent_accepted: bool = False
 
 
 class GoogleLoginRequest(BaseModel):
     id_token: str
+    consent_accepted: bool = False
 
 
 class ConsentRequest(BaseModel):
@@ -535,13 +537,25 @@ async def google_login(body: GoogleLoginRequest, request: Request):
                 status_code=403,
                 detail='This email belongs to a clinician account. Please sign in through the Doctor Portal.'
             )
+        existing_consent = str(row['consent_accepted_at'] if 'consent_accepted_at' in row.keys() else '').strip()
+        if not existing_consent and not body.consent_accepted:
+            raise HTTPException(
+                status_code=400,
+                detail='You must review and accept the Privacy Policy and Screening Consent to continue.',
+            )
+        next_consent = existing_consent or now
         await run_in_threadpool(
             execute,
-            'UPDATE users SET name = ?, google_sub = ?, auth_provider = ? WHERE id = ?',
-            (name, sub, 'google', row['id'])
+            'UPDATE users SET name = ?, google_sub = ?, auth_provider = ?, consent_accepted_at = ? WHERE id = ?',
+            (name, sub, 'google', next_consent, row['id'])
         )
         user_id = row['id']
     else:
+        if not body.consent_accepted:
+            raise HTTPException(
+                status_code=400,
+                detail='You must review and accept the Privacy Policy and Screening Consent to create an account.',
+            )
         user_id = await run_in_threadpool(
             execute,
             'INSERT INTO users(email, name, auth_provider, google_sub, consent_accepted_at, created_at) VALUES(?, ?, ?, ?, ?, ?)',
@@ -601,6 +615,14 @@ async def request_password_reset(body: PasswordResetRequestBody, request: Reques
     email_clean = (body.email or "").strip().lower()
     if not email_clean or "@" not in email_clean:
         raise HTTPException(status_code=400, detail="Please enter a valid email address.")
+
+    allowed_req, retry_req = rate_limiter.check(f"pwd_req_email:{email_clean}", 5, 900)
+    if not allowed_req:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many password reset requests for this email. Please wait 15 minutes before retrying.",
+            headers={"Retry-After": str(retry_req)},
+        )
 
     email_ready = is_email_configured()
     generic_response: Dict[str, Any] = {
@@ -707,12 +729,14 @@ async def confirm_password_reset(body: PasswordResetConfirmBody, request: Reques
         rec_id = int(rec["id"])
         attempts = _RESET_CODE_ATTEMPTS.get(rec_id, 0) + 1
         _RESET_CODE_ATTEMPTS[rec_id] = attempts
-        if attempts >= _MAX_RESET_CODE_ATTEMPTS:
+        rl_ok, rl_retry = rate_limiter.check(f"pwd_conf_fail:{email_clean}", _MAX_RESET_CODE_ATTEMPTS, 900)
+        if attempts >= _MAX_RESET_CODE_ATTEMPTS or not rl_ok:
             await run_in_threadpool(execute, "UPDATE password_reset_codes SET used = 1 WHERE id = ?", (rec_id,))
             _RESET_CODE_ATTEMPTS.pop(rec_id, None)
             raise HTTPException(
                 status_code=429,
                 detail="Too many incorrect verification attempts. This reset code has been locked; please request a new code.",
+                headers={"Retry-After": str(max(1, rl_retry or 900))},
             )
         raise HTTPException(status_code=400, detail="Invalid verification code. Please check the 6 digits and try again.")
 
@@ -742,6 +766,12 @@ async def confirm_password_reset(body: PasswordResetConfirmBody, request: Reques
         "UPDATE password_reset_codes SET used = 1 WHERE user_id = ? AND used = 0",
         (rec["user_id"],),
     )
+    if not is_doctor_acct:
+        await run_in_threadpool(
+            execute,
+            "DELETE FROM pdf_tokens WHERE report_number IN (SELECT report_number FROM mobile_reports WHERE user_id = ?)",
+            (rec["user_id"],),
+        )
     await run_in_threadpool(
         record_audit_event,
         "doctor" if is_doctor_acct else "patient",
@@ -775,6 +805,23 @@ async def logout_session(
     actor_id = str(payload.get("sub") or "")
     revoked = await run_in_threadpool(revoke_token_sync, token, actor_role, actor_id)
     if revoked:
+        from app.db.patient_db import execute
+        if actor_role == "web_patient" and payload.get("patient_id"):
+            await run_in_threadpool(
+                execute,
+                "DELETE FROM pdf_tokens WHERE report_number IN (SELECT report_number FROM mobile_reports WHERE LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?)))",
+                (str(payload["patient_id"]),),
+            )
+        elif actor_role == "patient":
+            try:
+                uid = int(actor_id)
+                await run_in_threadpool(
+                    execute,
+                    "DELETE FROM pdf_tokens WHERE report_number IN (SELECT report_number FROM mobile_reports WHERE user_id = ?)",
+                    (uid,),
+                )
+            except (TypeError, ValueError):
+                pass
         await run_in_threadpool(
             record_audit_event,
             actor_role, actor_id, str(payload.get("name") or ""),
@@ -808,34 +855,85 @@ async def accept_patient_consent(
     return {"success": True, "consentAcceptedAt": now, "version": body.version}
 
 
+@router.get('/legal-info', summary="Public Legal, Medical Disclaimer & Self-Service Data Deletion Policy")
+async def get_legal_info():
+    base_url = settings.PUBLIC_BASE_URL or ""
+    return {
+        "policyVersion": "2026-12-v1",
+        "effectiveDate": "2026-12-01",
+        "screeningDisclaimer": (
+            "Heal6 is a clinical decision-support screening aid only and is NOT a standalone medical diagnosis. "
+            "Seek immediate emergency medical care for fever, chills, spreading redness, purulent drainage, or necrotic tissue."
+        ),
+        "dataDeletionPaths": {
+            "mobileInApp": "Profile -> Delete Account & Clinical Data",
+            "webPortal": "/account-deletion",
+            "apiPatient": "DELETE /api/v1/auth/account",
+            "apiWalkin": "DELETE /api/v1/screenings/walkin/{reportNumber}",
+        },
+        "privacyUrl": f"{base_url}/privacy" if base_url else "/privacy",
+        "termsUrl": f"{base_url}/terms" if base_url else "/terms",
+        "disclaimerUrl": f"{base_url}/disclaimer" if base_url else "/disclaimer",
+        "accountDeletionUrl": f"{base_url}/account-deletion" if base_url else "/account-deletion",
+    }
+
+
 @router.delete('/account', summary="Permanently Delete Authenticated Patient Account & Personal Data")
 async def delete_patient_account(
     request: Request,
     authorization: Optional[str] = Header(default=None),
     user_id: int = Depends(get_current_patient_id),
 ):
-    from sqlalchemy import select
+    import json
+    from sqlalchemy import select, func
     from app.core.database import AsyncSessionLocal
     from app.db.models.patient import Patient
+    from app.db.models.reverify import ReverificationRequest
 
     token = extract_bearer_token(authorization)
     if token:
         await run_in_threadpool(revoke_token_sync, token, "patient", str(user_id))
-    summary = await run_in_threadpool(delete_patient_account_data, user_id)
+
+    owned_pids = await run_in_threadpool(get_owned_patient_identifiers, user_id)
+    canonical_pids = {f"PT-{user_id}", f"PT-U{user_id:05d}", *(owned_pids or [])}
+    lower_pids = sorted({p.strip().lower() for p in canonical_pids if p and p.strip()})
+
+    # Harvest re-verification storage keys BEFORE deleting SQLAlchemy Patient / ReverificationRequest rows
+    extra_storage_keys = []
+    try:
+        if lower_pids:
+            async with AsyncSessionLocal() as session:
+                req_res = await session.execute(
+                    select(ReverificationRequest).where(func.lower(ReverificationRequest.patient_id).in_(lower_pids))
+                )
+                for req_row in req_res.scalars().all():
+                    try:
+                        photos = json.loads(req_row.extra_photos_json or "[]")
+                        if isinstance(photos, list):
+                            for entry in photos:
+                                if isinstance(entry, dict) and entry.get("storageKey"):
+                                    extra_storage_keys.append(str(entry["storageKey"]))
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+    summary = await run_in_threadpool(delete_patient_account_data, user_id, extra_storage_keys)
 
     # Also cascade-delete SQLAlchemy clinical chart rows (patients -> wound_assessments -> physician_validations -> reverification_requests)
     deleted_clinical_charts = 0
     pids = summary.get("patientIdentifiers") or []
-    canonical_pids = {f"PT-{user_id}", f"PT-U{user_id:05d}", *pids}
+    all_lower_pids = sorted({p.strip().lower() for p in [*canonical_pids, *pids] if p and p.strip()})
     try:
-        async with AsyncSessionLocal() as session:
-            for pid in canonical_pids:
-                res = await session.execute(select(Patient).where(Patient.id == pid))
-                pat_obj = res.scalar_one_or_none()
-                if pat_obj is not None:
+        if all_lower_pids:
+            async with AsyncSessionLocal() as session:
+                res = await session.execute(
+                    select(Patient).where(func.lower(Patient.id).in_(all_lower_pids))
+                )
+                for pat_obj in res.scalars().all():
                     await session.delete(pat_obj)
                     deleted_clinical_charts += 1
-            await session.commit()
+                await session.commit()
     except Exception as sa_del_err:
         print(f"⚠️ [ACCOUNT DELETE] Clinical chart cascade notice: {sa_del_err}")
 

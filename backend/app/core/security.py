@@ -155,16 +155,27 @@ def decode_access_token(token: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def create_media_token(report_number: str, purpose: str = "media", expires_minutes: int = 120) -> str:
-    """Issues a short-lived signed JWT scoped strictly to a single report's image/PDF."""
+def create_media_token(
+    report_number: str,
+    purpose: str = "media",
+    expires_minutes: int = 120,
+    session_jti: Optional[str] = None,
+    owner_user_id: Optional[int] = None,
+) -> str:
+    """Issues a short-lived signed JWT scoped strictly to a single report's image/PDF and owning session."""
+    claims: Dict[str, Any] = {"typ": "media", "rep": report_number, "purpose": purpose}
+    if session_jti:
+        claims["sid"] = str(session_jti)
+    if owner_user_id is not None:
+        claims["uid"] = int(owner_user_id)
     return create_access_token(
-        data={"typ": "media", "rep": report_number, "purpose": purpose},
+        data=claims,
         expires_delta=timedelta(minutes=expires_minutes),
     )
 
 
 def verify_media_token(token: Optional[str], report_number: str, purpose: Optional[str] = None) -> bool:
-    """Validates a short-lived report media token."""
+    """Validates a short-lived report media token against deletion, logout revocation, and password reset."""
     if not token:
         return False
     payload = decode_access_token(token)
@@ -173,6 +184,32 @@ def verify_media_token(token: Optional[str], report_number: str, purpose: Option
     if payload.get("rep") != report_number:
         return False
     if purpose and payload.get("purpose") not in (purpose, "media"):
+        return False
+    if is_token_jti_revoked_sync(payload):
+        return False
+    sid = str(payload.get("sid") or "").strip()
+    if sid and is_token_jti_revoked_sync({"jti": sid}):
+        return False
+    try:
+        from app.db.patient_db import fetchone
+        rep_row = fetchone(
+            "SELECT user_id FROM mobile_reports WHERE report_number = ? LIMIT 1",
+            (report_number,),
+        )
+        if not rep_row:
+            return False
+        uid = rep_row["user_id"] if rep_row["user_id"] is not None else payload.get("uid")
+        if uid is not None:
+            user_row = fetchone(
+                "SELECT tokens_invalidated_before FROM users WHERE id = ? LIMIT 1",
+                (int(uid),),
+            )
+            if not user_row:
+                return False
+            inv_before = str(user_row["tokens_invalidated_before"] or "").strip()
+            if inv_before and is_issued_before_cutoff(payload, inv_before):
+                return False
+    except Exception:
         return False
     return True
 

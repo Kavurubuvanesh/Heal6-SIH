@@ -176,6 +176,25 @@ export async function syncPendingAssessmentsToCloud(apiUploadFn) {
 }
 
 /**
+ * Deletes every cached offline assessment from IndexedDB (for shared-device / kiosk sign-out hygiene).
+ */
+export async function clearAllOfflineAssessments() {
+  if (typeof indexedDB === 'undefined') return
+  try {
+    const db = await openDB()
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite')
+      const store = tx.objectStore(STORE_NAME)
+      const req = store.clear()
+      req.onsuccess = () => resolve()
+      req.onerror = (event) => reject(event.target.error)
+    })
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
+/**
  * Registers automatic background synchronization when the browser reconnects to internet.
  * Returns an unregister cleanup function.
  */

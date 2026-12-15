@@ -5,11 +5,12 @@ endpoints against denial-of-service floods.
 """
 
 import hashlib
+import ipaddress
 import os
 import time
 import threading
 from collections import defaultdict, deque
-from typing import Tuple
+from typing import Optional, Tuple
 from fastapi import Request
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -94,33 +95,54 @@ class SlidingWindowRateLimiter:
 rate_limiter = SlidingWindowRateLimiter()
 
 
+def _validate_ip(raw: str) -> Optional[str]:
+    candidate = (raw or "").strip()
+    if not candidate:
+        return None
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return None
+
+
 def _client_ip(request: Request) -> str:
     peer = request.client.host if (request.client and request.client.host) else "unknown"
     # Extract real client IP cleanly behind 1..N trusted reverse proxies (Render/Railway/Cloudflare/Nginx)
-    trust_proxy = settings.TRUST_PROXY_HEADERS or peer in ("127.0.0.1", "::1")
+    trust_proxy = settings.TRUST_PROXY_HEADERS or (not settings.IS_PRODUCTION and peer in ("127.0.0.1", "::1"))
     if trust_proxy:
         fwd = request.headers.get("x-forwarded-for", "")
         if fwd:
             hops = [h.strip() for h in fwd.split(",") if h.strip()]
             if hops:
                 idx = max(0, len(hops) - max(1, settings.TRUSTED_PROXY_COUNT))
-                return hops[idx]
-        real_ip = (request.headers.get("x-real-ip") or "").strip()
-        if real_ip:
-            return real_ip
+                valid_hop = _validate_ip(hops[idx])
+                if valid_hop:
+                    return valid_hop
+        valid_real = _validate_ip(request.headers.get("x-real-ip") or "")
+        if valid_real:
+            return valid_real
     return peer
 
 
-def _rate_limit_subject(request: Request) -> str:
+def _rate_limit_subject(request: Request, bucket: str) -> str:
     """
-    CGNAT-safe key: authenticated patients/clinicians are keyed by a short hash of their
-    Bearer token so hundreds of 4G/5G carrier-NAT users sharing one public IP never lock
-    each other out. Unauthenticated requests fall back to the proxy-resolved client IP.
+    CGNAT-safe key: authenticated endpoints key by cryptographically verified JWT
+    actor ID (ignoring unverified/fake Authorization strings), while public/auth/lookup
+    buckets ALWAYS key strictly by proxy-validated client IP so rotating fake Bearer
+    headers can never bypass brute-force throttling.
     """
+    if bucket in ("auth", "lookup"):
+        return f"ip:{_client_ip(request)}"
+
     auth = (request.headers.get("authorization") or "").strip()
     if auth.lower().startswith("bearer ") and len(auth) > 20:
-        digest = hashlib.sha256(auth[7:].strip().encode("utf-8")).hexdigest()[:16]
-        return f"tok:{digest}"
+        from app.core.security import decode_access_token
+        payload = decode_access_token(auth[7:].strip())
+        if payload and payload.get("typ") != "media":
+            actor = payload.get("patient_id") or payload.get("sub")
+            if actor:
+                role = str(payload.get("role") or "auth").strip()[:24]
+                return f"usr:{role}:{actor}"
     return f"ip:{_client_ip(request)}"
 
 
@@ -135,6 +157,10 @@ def _policy_for_path(path: str, method: str) -> Tuple[str, int, int]:
         return ("auth", 30, 60)
     if path == "/api/v1/screenings/lookup" and method == "POST":
         return ("lookup", 20, 60)
+    if path.endswith("/reverify") and method == "POST":
+        return ("reverify", 15, 60)
+    if (path == "/api/v1/auth/account" or path.startswith("/api/v1/screenings/walkin/")) and method == "DELETE":
+        return ("delete_phi", 10, 60)
     if path in (
         "/api/v1/screenings",
         "/api/v1/sinbad/analyze-wound",
@@ -150,7 +176,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         bucket, limit, window = _policy_for_path(request.url.path, request.method)
         if bucket != "exempt" and limit > 0:
-            subject = _rate_limit_subject(request)
+            subject = _rate_limit_subject(request, bucket)
             allowed, retry_after = rate_limiter.check(f"{bucket}:{subject}", limit, window)
             if not allowed:
                 return JSONResponse(

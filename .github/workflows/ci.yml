@@ -48,7 +48,8 @@ jobs:
             tests/test_crop_pipeline.py \
             tests/test_wave3_clinical_safety.py \
             tests/test_wave4_security_compliance.py \
-            tests/test_phase_a_safety_and_flows.py
+            tests/test_phase_a_safety_and_flows.py \
+            tests/test_phase_b_security_privacy.py
 
   postgres-integration:
     name: Backend PostgreSQL 16 Migrations & Main-Chain E2E
@@ -88,7 +89,7 @@ jobs:
       - name: Run main clinical chain E2E against real PostgreSQL 16
         env:
           DATABASE_URL: postgresql+asyncpg://heal6_ci:heal6_ci_password@localhost:5432/heal6_ci_db
-        run: pytest -v --tb=short tests/test_main_chain_e2e.py tests/test_persistence.py tests/test_wave4_security_compliance.py
+        run: pytest -v --tb=short tests/test_main_chain_e2e.py tests/test_persistence.py tests/test_wave4_security_compliance.py tests/test_phase_b_security_privacy.py
 
   doctor-portal:
     name: Doctor Portal Build

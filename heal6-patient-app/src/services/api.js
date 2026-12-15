@@ -26,21 +26,38 @@ export const API_BASE_URL = getApiBaseUrl()
 const SESSION_TOKEN_KEY = 'heal6_patient_session_jwt'
 const ACTIVE_REPORT_STORAGE_KEY = 'heal6_web_active_report_v1'
 const AUTH_USER_STORAGE_KEY = 'heal6_web_patient_user_v1'
+const LEGACY_SHARED_DEVICE_KEYS = [
+  SESSION_TOKEN_KEY,
+  'heal6_patient_jwt',
+  ACTIVE_REPORT_STORAGE_KEY,
+  AUTH_USER_STORAGE_KEY,
+  'heal6_web_patient_user',
+  'heal6_web_patient_id',
+]
+
+export function purgeLegacyPatientLocalStorage() {
+  if (typeof window === 'undefined') return
+  for (const k of LEGACY_SHARED_DEVICE_KEYS) {
+    try {
+      localStorage.removeItem(k)
+    } catch {
+      // ignore storage access errors
+    }
+  }
+}
 
 export function getPatientSessionToken() {
   if (typeof window === 'undefined') return null
-  return localStorage.getItem(SESSION_TOKEN_KEY) || sessionStorage.getItem(SESSION_TOKEN_KEY) || localStorage.getItem('heal6_patient_jwt')
+  return sessionStorage.getItem(SESSION_TOKEN_KEY)
 }
 
 export function setPatientSessionToken(token) {
   if (typeof window === 'undefined') return
+  purgeLegacyPatientLocalStorage()
   if (token) {
-    localStorage.setItem(SESSION_TOKEN_KEY, token)
     sessionStorage.setItem(SESSION_TOKEN_KEY, token)
   } else {
-    localStorage.removeItem(SESSION_TOKEN_KEY)
     sessionStorage.removeItem(SESSION_TOKEN_KEY)
-    localStorage.removeItem('heal6_patient_jwt')
   }
 }
 
@@ -56,7 +73,7 @@ export function saveActiveWebReportState(snapshot) {
       typeof snapshot.imagePreview === 'string' && snapshot.imagePreview.length <= 220000
         ? snapshot.imagePreview
         : null
-    localStorage.setItem(
+    sessionStorage.setItem(
       ACTIVE_REPORT_STORAGE_KEY,
       JSON.stringify({
         aiReport: safeReport,
@@ -66,6 +83,7 @@ export function saveActiveWebReportState(snapshot) {
         savedAt: Date.now(),
       })
     )
+    purgeLegacyPatientLocalStorage()
   } catch {
     // QuotaExceededError is non-fatal
   }
@@ -74,7 +92,8 @@ export function saveActiveWebReportState(snapshot) {
 export function loadActiveWebReportState() {
   if (typeof window === 'undefined') return null
   try {
-    const raw = localStorage.getItem(ACTIVE_REPORT_STORAGE_KEY)
+    purgeLegacyPatientLocalStorage()
+    const raw = sessionStorage.getItem(ACTIVE_REPORT_STORAGE_KEY)
     if (!raw) return null
     const parsed = JSON.parse(raw)
     if (!parsed || !parsed.aiReport) return null
@@ -86,13 +105,14 @@ export function loadActiveWebReportState() {
 
 export function clearActiveWebReportState() {
   if (typeof window === 'undefined') return
-  localStorage.removeItem(ACTIVE_REPORT_STORAGE_KEY)
+  sessionStorage.removeItem(ACTIVE_REPORT_STORAGE_KEY)
+  purgeLegacyPatientLocalStorage()
 }
 
 export function getSavedWebPatientUser() {
   if (typeof window === 'undefined') return null
   try {
-    const raw = localStorage.getItem(AUTH_USER_STORAGE_KEY)
+    const raw = sessionStorage.getItem(AUTH_USER_STORAGE_KEY)
     return raw ? JSON.parse(raw) : null
   } catch {
     return null
@@ -101,10 +121,11 @@ export function getSavedWebPatientUser() {
 
 export function setSavedWebPatientUser(user) {
   if (typeof window === 'undefined') return
+  purgeLegacyPatientLocalStorage()
   if (user) {
-    localStorage.setItem(AUTH_USER_STORAGE_KEY, JSON.stringify(user))
+    sessionStorage.setItem(AUTH_USER_STORAGE_KEY, JSON.stringify(user))
   } else {
-    localStorage.removeItem(AUTH_USER_STORAGE_KEY)
+    sessionStorage.removeItem(AUTH_USER_STORAGE_KEY)
   }
 }
 

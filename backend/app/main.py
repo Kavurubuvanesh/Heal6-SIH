@@ -162,6 +162,24 @@ async def apm_and_security_headers_middleware(request: Request, call_next):
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
     response.headers.setdefault("Permissions-Policy", "geolocation=(self), camera=(self), microphone=()")
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "").lower()
+    if settings.IS_PRODUCTION or proto == "https":
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    path = request.url.path or ""
+    if not path.startswith(("/docs", "/redoc", "/openapi.json")):
+        response.headers.setdefault("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+    if path.startswith((
+        "/api/v1/patients",
+        "/api/v1/reports",
+        "/api/v1/screenings",
+        "/api/v1/profile",
+        "/api/v1/appointments",
+        "/api/v1/fhir",
+        "/api/v1/auth/me",
+        "/api/v1/auth/verify",
+        "/api/v1/auth/audit-logs",
+    )):
+        response.headers.setdefault("Cache-Control", "no-store")
     return response
 
 

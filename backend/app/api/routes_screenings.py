@@ -37,6 +37,13 @@ from app.core.patient_auth import (
     get_current_patient_id,
     get_optional_patient_id,
     get_optional_web_patient_scope,
+    _patient_session_valid_sync,
+)
+from app.core.rate_limit import rate_limiter
+from app.core.upload_safety import (
+    InvalidImageUploadError,
+    read_upload_bounded,
+    validate_and_sanitize_image_bytes,
 )
 from app.core.security import (
     assert_patient_identifier_claimable_sync,
@@ -47,6 +54,7 @@ from app.core.security import (
     extract_bearer_token,
     decode_access_token,
     revoke_token_sync,
+    is_token_jti_revoked_sync,
 )
 from app.ml_engine.inference import predict_wound
 from app.ml_engine.segmentation_inference import predict_wound_mask
@@ -141,6 +149,13 @@ def risk_from_score(score: int, wound_detected: bool = False, necrotic_percent: 
     return 'Low Risk', 'LOW_CONCERN'
 
 
+def _extract_session_jti(raw_bearer: Optional[str]) -> Optional[str]:
+    if not raw_bearer:
+        return None
+    p = decode_access_token(raw_bearer)
+    return str(p.get("jti")).strip() if (p and p.get("jti")) else None
+
+
 def _run_screening_cv_sync(
     raw_bytes: bytes,
     crop_data: Optional[str],
@@ -149,10 +164,11 @@ def _run_screening_cv_sync(
     is_deep_clinical: bool
 ) -> Tuple[Image.Image, Dict[str, Any]]:
     """
-    Synchronous worker function executing image decoding, cropping, ArUco calibration,
-    ConvNeXt, UNet++, Authenticity Veto, 3D Depth Metrology, and Grad-CAM off the event loop.
+    Synchronous worker function executing magic-header/pixel validation, EXIF stripping,
+    cropping, ArUco calibration, ConvNeXt, UNet++, Authenticity Veto, 3D Depth
+    Metrology, and Grad-CAM off the event loop.
     """
-    pil_raw = ImageOps.exif_transpose(Image.open(io.BytesIO(raw_bytes))).convert('RGB')
+    pil_raw, _ = validate_and_sanitize_image_bytes(raw_bytes, max_dim=4096, jpeg_quality=92)
     raw_w, raw_h = pil_raw.size
     pil_full = downscale_pil_for_inference(pil_raw, max_dim=1600)
     full_cv = np.array(pil_full)[:, :, ::-1].copy()
@@ -342,6 +358,7 @@ async def create_screening(
     latitude: Optional[float] = Form(None),
     longitude: Optional[float] = Form(None),
     crop_data: Optional[str] = Form(None, description="Optional JSON-encoded reticle crop window {x, y, width, height}"),
+    authorization: Optional[str] = Header(default=None),
     user_id: Optional[int] = Depends(get_optional_patient_id),
     web_scope: Optional[Dict[str, Any]] = Depends(get_optional_web_patient_scope),
 ):
@@ -353,9 +370,7 @@ async def create_screening(
     if not (image.content_type or '').startswith('image/'):
         raise HTTPException(status_code=400, detail="Upload a valid JPEG or PNG image")
 
-    raw = await image.read()
-    if len(raw) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="Uploaded image exceeds the 20 MB size limit.")
+    raw = await read_upload_bounded(image, MAX_UPLOAD_BYTES)
     now = datetime.now(timezone.utc)
     report_number = f"H6-{now.strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
     assessment_id = f"ASMT-{uuid.uuid4().hex[:10].upper()}"
@@ -419,6 +434,8 @@ async def create_screening(
             has_ulcer_override,
             is_deep_clinical
         )
+    except InvalidImageUploadError as img_err:
+        raise HTTPException(status_code=400, detail=str(img_err))
     except ValueError as qual_err:
         raise HTTPException(status_code=422, detail=str(qual_err))
     except RuntimeError as ml_err:
@@ -595,22 +612,38 @@ async def create_screening(
         print(f"⚠️ [PDF WARNING] PDF compilation: {pdf_err}")
 
     base_url = settings.PUBLIC_BASE_URL or str(request.base_url).rstrip('/')
-    pdf_sig = create_media_token(report_number, purpose="pdf", expires_minutes=120)
-    img_sig = create_media_token(report_number, purpose="image", expires_minutes=120)
+    if effective_user_id is None:
+        # Scoped session token + human-friendly 6-char recovery access code so Patient Web users
+        # can close Safari/Chrome and return days later to view their report, doctor review, & appointments.
+        web_tok = create_web_patient_token(patient_identifier)
+        session_jti = _extract_session_jti(web_tok)
+        payload['sessionToken'] = web_tok
+        lookup_code = _generate_lookup_code()
+        access_code_hash = _hash_lookup_code(report_number, lookup_code)
+        payload['lookupCode'] = lookup_code
+    else:
+        session_jti = _extract_session_jti(extract_bearer_token(authorization))
+        access_code_hash = None
+
+    pdf_sig = create_media_token(
+        report_number,
+        purpose="pdf",
+        expires_minutes=120,
+        session_jti=session_jti,
+        owner_user_id=effective_user_id,
+    )
+    img_sig = create_media_token(
+        report_number,
+        purpose="image",
+        expires_minutes=120,
+        session_jti=session_jti,
+        owner_user_id=effective_user_id,
+    )
     payload['patient_id'] = patient_identifier
     payload['patientIdentifier'] = patient_identifier
     payload['pdfUrl'] = f"{base_url}/api/v1/reports/{report_number}/pdf?token={pdf_sig}"
     payload['pdf_url'] = payload['pdfUrl']
     payload['originalImage'] = f"{base_url}/api/v1/reports/{report_number}/image?token={img_sig}"
-    if effective_user_id is None:
-        # Scoped session token + human-friendly 6-char recovery access code so Patient Web users
-        # can close Safari/Chrome and return days later to view their report, doctor review, & appointments.
-        payload['sessionToken'] = create_web_patient_token(patient_identifier)
-        lookup_code = _generate_lookup_code()
-        access_code_hash = _hash_lookup_code(report_number, lookup_code)
-        payload['lookupCode'] = lookup_code
-    else:
-        access_code_hash = None
 
     # 7. Store compact report record in unified DB (portable relative image key + persisted consent timestamp)
     consent_accepted_flag = bool(clinical.get('consentAccepted') or clinical.get('consent_accepted'))
@@ -808,6 +841,13 @@ async def lookup_walkin_screening(body: ScreeningLookupRequest, request: Request
 
     expected_hash = _hash_lookup_code(row["report_number"], code_raw)
     if not hmac.compare_digest(expected_hash, str(row["access_code_hash"])):
+        rl_ok, rl_retry = rate_limiter.check(f"lookup_rep_fail:{row['report_number']}", 8, 900)
+        if not rl_ok:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many incorrect access code attempts for this report. Please wait 15 minutes and try again.",
+                headers={"Retry-After": str(rl_retry)},
+            )
         raise HTTPException(status_code=403, detail="Invalid access code for this report.")
 
     pid = str(row["patient_identifier"]).strip()
@@ -815,15 +855,17 @@ async def lookup_walkin_screening(body: ScreeningLookupRequest, request: Request
     item = json.loads(row["payload_json"] or "{}")
 
     base_url = settings.PUBLIC_BASE_URL or str(request.base_url).rstrip('/')
-    pdf_sig = create_media_token(report_number, purpose="pdf", expires_minutes=120)
-    img_sig = create_media_token(report_number, purpose="image", expires_minutes=120)
+    new_session_tok = create_web_patient_token(pid, expires_hours=24)
+    session_jti = _extract_session_jti(new_session_tok)
+    pdf_sig = create_media_token(report_number, purpose="pdf", expires_minutes=120, session_jti=session_jti)
+    img_sig = create_media_token(report_number, purpose="image", expires_minutes=120, session_jti=session_jti)
     item["patient_id"] = pid
     item["patientIdentifier"] = pid
     item["reportNumber"] = report_number
     item["pdfUrl"] = f"{base_url}/api/v1/reports/{report_number}/pdf?token={pdf_sig}"
     item["pdf_url"] = item["pdfUrl"]
     item["originalImage"] = f"{base_url}/api/v1/reports/{report_number}/image?token={img_sig}"
-    item["sessionToken"] = create_web_patient_token(pid, expires_hours=24)
+    item["sessionToken"] = new_session_tok
 
     await run_in_threadpool(
         record_audit_event,
@@ -887,6 +929,14 @@ async def delete_walkin_screening(
         expected_hash = _hash_lookup_code(row["report_number"], supplied_code)
         if hmac.compare_digest(expected_hash, str(row["access_code_hash"])):
             authorized = True
+        else:
+            rl_ok, rl_retry = rate_limiter.check(f"lookup_rep_fail:{row['report_number']}", 8, 900)
+            if not rl_ok:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Too many incorrect access code attempts for this report. Please wait 15 minutes and try again.",
+                    headers={"Retry-After": str(rl_retry)},
+                )
 
     if not authorized:
         raise HTTPException(
@@ -894,18 +944,38 @@ async def delete_walkin_screening(
             detail="Provide either your active walk-in session or the valid 6-character Access Code to delete this report.",
         )
 
-    summary = await run_in_threadpool(delete_walkin_report_data, row["report_number"])
+    extra_storage_keys = []
+    if pid:
+        from sqlalchemy import select as sa_select, func as sa_func
+        from app.db.models.reverify import ReverificationRequest
+        try:
+            async with AsyncSessionLocal() as session:
+                req_res = await session.execute(
+                    sa_select(ReverificationRequest).where(sa_func.lower(ReverificationRequest.patient_id) == pid.lower())
+                )
+                for req_row in req_res.scalars().all():
+                    try:
+                        photos = json.loads(req_row.extra_photos_json or "[]")
+                        if isinstance(photos, list):
+                            for entry in photos:
+                                if isinstance(entry, dict) and entry.get("storageKey"):
+                                    extra_storage_keys.append(str(entry["storageKey"]))
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    summary = await run_in_threadpool(delete_walkin_report_data, row["report_number"], extra_storage_keys)
     deleted_charts = 0
     if summary.get("deleteClinicalChart") and pid:
-        from sqlalchemy import select as sa_select
+        from sqlalchemy import select as sa_select, func as sa_func
         from app.db.models.patient import Patient as OrmPatient
         try:
             async with AsyncSessionLocal() as session:
-                res = await session.execute(sa_select(OrmPatient).where(OrmPatient.id == pid))
-                pat_obj = res.scalar_one_or_none()
-                if pat_obj is not None:
+                res = await session.execute(sa_select(OrmPatient).where(sa_func.lower(OrmPatient.id) == pid.lower()))
+                for pat_obj in res.scalars().all():
                     await session.delete(pat_obj)
-                    deleted_charts = 1
+                    deleted_charts += 1
                 await session.commit()
         except Exception as sa_err:
             print(f"⚠️ [WALKIN DELETE] Clinical chart cleanup notice: {sa_err}")
@@ -932,13 +1002,18 @@ async def delete_walkin_screening(
 
 
 @router.get('/reports', summary="List Screening Reports for Current Patient")
-async def list_reports(request: Request, user_id: int = Depends(get_current_patient_id)):
+async def list_reports(
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+    user_id: int = Depends(get_current_patient_id),
+):
     rows = await run_in_threadpool(
         fetchall,
         'SELECT report_number, payload_json FROM mobile_reports WHERE user_id = ? ORDER BY id DESC',
         (user_id,)
     )
     base_url = settings.PUBLIC_BASE_URL or str(request.base_url).rstrip('/')
+    session_jti = _extract_session_jti(extract_bearer_token(authorization))
     results = []
     for r in rows:
         item = json.loads(r['payload_json'])
@@ -946,8 +1021,12 @@ async def list_reports(request: Request, user_id: int = Depends(get_current_pati
         if item.get('triageCategory') == 'MODERATE_CONCERN':
             item['triageCategory'] = 'ATTENTION_RECOMMENDED'
         if rep_num:
-            img_sig = create_media_token(rep_num, purpose="image", expires_minutes=120)
-            pdf_sig = create_media_token(rep_num, purpose="pdf", expires_minutes=120)
+            img_sig = create_media_token(
+                rep_num, purpose="image", expires_minutes=120, session_jti=session_jti, owner_user_id=user_id
+            )
+            pdf_sig = create_media_token(
+                rep_num, purpose="pdf", expires_minutes=120, session_jti=session_jti, owner_user_id=user_id
+            )
             orig_img = item.get('originalImage') or ''
             if not orig_img or orig_img.startswith('/api/') or '/api/v1/reports/' in orig_img:
                 item['originalImage'] = f"{base_url}/api/v1/reports/{rep_num}/image?token={img_sig}"
@@ -967,13 +1046,13 @@ async def _authorize_report_artifact(
     Strictly authorizes access to a report's PDF or scan image.
     Accepts ONLY:
       1. A valid non-expired one-time token in `pdf_tokens` matching `report_number`, OR
-      2. A valid short-lived signed media token scoped to `report_number`, OR
+      2. A valid non-revoked short-lived signed media token scoped to `report_number`, OR
       3. An authenticated Doctor JWT (any report), OR
-      4. An authenticated Patient / Web Patient JWT owning this `report_number`.
-    Unauthenticated requests are ALWAYS rejected (401/403).
+      4. An authenticated non-revoked Patient / Web Patient JWT owning this `report_number`.
+    Unauthenticated or revoked requests are ALWAYS rejected (401/403).
     """
     if token:
-        if verify_media_token(token, report_number, purpose=purpose):
+        if await run_in_threadpool(verify_media_token, token, report_number, purpose):
             return {"actor_role": "signed_media", "actor_id": report_number}
         tok_row = await run_in_threadpool(
             fetchone,
@@ -981,6 +1060,13 @@ async def _authorize_report_artifact(
             (token,)
         )
         if tok_row and tok_row['report_number'] == report_number:
+            rep_exists = await run_in_threadpool(
+                fetchone,
+                'SELECT 1 FROM mobile_reports WHERE report_number = ? LIMIT 1',
+                (report_number,),
+            )
+            if not rep_exists:
+                raise HTTPException(status_code=403, detail="Report is no longer available.")
             try:
                 exp_dt = datetime.fromisoformat(tok_row['expires_at'])
                 if exp_dt.tzinfo is None:
@@ -1007,8 +1093,11 @@ async def _authorize_report_artifact(
         return {"actor_role": "doctor", "actor_id": doctor["email"], "actor_name": doctor["name"]}
 
     payload = decode_access_token(bearer)
-    if not payload:
+    if not payload or payload.get("typ") == "media":
         raise HTTPException(status_code=401, detail="Invalid or expired access token.")
+
+    if await run_in_threadpool(is_token_jti_revoked_sync, payload):
+        raise HTTPException(status_code=401, detail="Session has been signed out or revoked. Please sign in again.")
 
     rep_row = await run_in_threadpool(
         fetchone,
@@ -1028,6 +1117,9 @@ async def _authorize_report_artifact(
         uid = int(payload.get("sub"))
     except (TypeError, ValueError):
         raise HTTPException(status_code=401, detail="Invalid token subject.")
+
+    if not await run_in_threadpool(_patient_session_valid_sync, uid, payload):
+        raise HTTPException(status_code=401, detail="Account session has been revoked or deleted. Please sign in again.")
 
     if rep_row["user_id"] is not None and int(rep_row["user_id"]) == uid:
         return {"actor_role": "patient", "actor_id": str(uid)}
@@ -1053,7 +1145,7 @@ async def get_report_image(
     data = await run_in_threadpool(object_storage.get_bytes, row['image_path'])
     if data is None:
         raise HTTPException(status_code=404, detail="Scan image file missing from storage.")
-    return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=300"})
+    return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "no-store, private"})
 
 
 @router.get('/reports/{report_number}/pdf', summary="Download Screening PDF Report")
@@ -1119,7 +1211,8 @@ async def get_image_link(
     if not _REPORT_NUMBER_RE.match(report_number or ""):
         raise HTTPException(status_code=400, detail="Invalid report identifier format.")
     await _authorize_report_artifact(report_number, "image", None, authorization)
-    img_sig = create_media_token(report_number, purpose="image", expires_minutes=120)
+    session_jti = _extract_session_jti(extract_bearer_token(authorization))
+    img_sig = create_media_token(report_number, purpose="image", expires_minutes=120, session_jti=session_jti)
     base_url = settings.PUBLIC_BASE_URL or str(request.base_url).rstrip('/')
     return {'url': f"{base_url}/api/v1/reports/{report_number}/image?token={img_sig}"}
 

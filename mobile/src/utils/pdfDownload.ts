@@ -1,5 +1,5 @@
 import { Linking, Platform } from 'react-native';
-import { File, Paths } from 'expo-file-system';
+import { Directory, File, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 import * as WebBrowser from 'expo-web-browser';
 import { ScreeningService } from '../api/screeningService';
@@ -44,5 +44,24 @@ export async function downloadAndShareClinicalPdf(reportNumber: string): Promise
     await WebBrowser.openBrowserAsync(url);
   } catch {
     await Linking.openURL(url);
+  }
+}
+
+export async function clearCachedClinicalPdfs(): Promise<void> {
+  if (Platform.OS === 'web') return;
+  try {
+    const cacheDir = new Directory(Paths.cache);
+    const entries = cacheDir.list();
+    for (const entry of entries) {
+      if (entry instanceof File && entry.name.startsWith('Heal6_') && entry.name.endsWith('.pdf')) {
+        try {
+          entry.delete();
+        } catch {
+          // ignore individual file cleanup errors
+        }
+      }
+    }
+  } catch {
+    // ignore cache enumeration errors
   }
 }

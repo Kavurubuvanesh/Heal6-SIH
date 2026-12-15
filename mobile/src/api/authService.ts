@@ -55,6 +55,7 @@ export const AuthService = {
 
   async logout(): Promise<void> {
     try {
+      await apiClient.delete('/api/v1/profile/push-token').catch(() => {});
       await apiClient.post('/api/v1/auth/logout');
     } catch {
       // Best-effort server token revocation (always clear local storage even if offline)
@@ -69,8 +70,11 @@ export const AuthService = {
     return data;
   },
 
-  async googleLogin(idToken: string): Promise<AuthResponse> {
-    const { data } = await apiClient.post<AuthResponse>('/api/v1/auth/google', { id_token: idToken });
+  async googleLogin(idToken: string, consentAccepted: boolean = true): Promise<AuthResponse> {
+    const { data } = await apiClient.post<AuthResponse>('/api/v1/auth/google', {
+      id_token: idToken,
+      consent_accepted: consentAccepted,
+    });
     await AppStorage.setToken(data.accessToken);
     return data;
   },

@@ -247,7 +247,7 @@ async def get_reverify_photo(
     data = await run_in_threadpool(object_storage.get_bytes, f"uploads/{safe_pid}/{filename}")
     if data is None:
         raise HTTPException(status_code=404, detail="Re-verification photo not found.")
-    return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=300"})
+    return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "no-store, private"})
 
 
 @router.get("/{patient_id}", summary="Get specific patient telemetry by ID")
@@ -309,6 +309,8 @@ async def request_patient_reverify(
     saved_photo_entries: List[Dict[str, Any]] = []
     now_iso = datetime.now(timezone.utc).isoformat()
     if payload.extraPhotos:
+        from app.core.upload_safety import MAX_REVERIFY_PHOTO_BYTES, validate_and_sanitize_image_bytes
+
         safe_pid = re.sub(r"[^\w\-]", "_", patient_id).strip("_") or "patient"
         for idx, raw_photo in enumerate(payload.extraPhotos[:4]):
             if not isinstance(raw_photo, str) or not raw_photo.strip():
@@ -316,17 +318,15 @@ async def request_patient_reverify(
             try:
                 b64_data = raw_photo.split(",", 1)[1] if "," in raw_photo else raw_photo
                 photo_bytes = base64.b64decode(b64_data)
-                if len(photo_bytes) > 10 * 1024 * 1024 or len(photo_bytes) == 0:
+                if len(photo_bytes) > MAX_REVERIFY_PHOTO_BYTES or len(photo_bytes) == 0:
                     continue
+                pil_img, clean_jpeg_bytes = await run_in_threadpool(
+                    validate_and_sanitize_image_bytes, photo_bytes, 1600, 86
+                )
                 fname = f"reverify_{uuid.uuid4().hex[:8]}_{idx}.jpg"
                 rel_key = f"uploads/{safe_pid}/{fname}"
-                await run_in_threadpool(object_storage.put_bytes, rel_key, photo_bytes, "image/jpeg")
-                thumb_url = ""
-                try:
-                    pil_img = Image.open(io.BytesIO(photo_bytes)).convert("RGB")
-                    thumb_url = make_db_thumbnail_data_url(pil_img, max_dim=480, quality=72)
-                except Exception:
-                    thumb_url = ""
+                await run_in_threadpool(object_storage.put_bytes, rel_key, clean_jpeg_bytes, "image/jpeg")
+                thumb_url = make_db_thumbnail_data_url(pil_img, max_dim=480, quality=72)
                 saved_photo_entries.append({
                     "filename": fname,
                     "storageKey": rel_key,

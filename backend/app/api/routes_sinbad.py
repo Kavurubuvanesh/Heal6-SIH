@@ -29,6 +29,11 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.event_bus import event_bus
 from app.core.security import get_current_doctor, create_media_token
+from app.core.upload_safety import (
+    InvalidImageUploadError,
+    read_upload_bounded,
+    validate_and_sanitize_image_bytes,
+)
 from app.db.patient_db import record_audit_event
 from app.api.routes_patients import add_or_update_patient_in_db
 from app.services.object_storage import (
@@ -68,7 +73,7 @@ def _execute_cv_pipeline_sync(
     Executed inside a background OS worker thread via `run_in_threadpool` so the
     main FastAPI asyncio event loop (WebSockets, SSE, health checks) never freezes.
     """
-    pil_raw = ImageOps.exif_transpose(Image.open(io.BytesIO(image_bytes))).convert("RGB")
+    pil_raw, _ = validate_and_sanitize_image_bytes(image_bytes, max_dim=4096, jpeg_quality=92)
     pil_image = downscale_pil_for_inference(pil_raw, max_dim=1600)
     orig_w, orig_h = pil_image.size
     open_cv_image = np.array(pil_image)[:, :, ::-1].copy()
@@ -317,12 +322,7 @@ async def analyze_wound(
         if not location_label or location_label.strip() == "":
             location_label = "Plantar Hindfoot / Midfoot" if is_hindfoot_bool else "Plantar Forefoot"
 
-        image_bytes = await file.read()
-        if len(image_bytes) > MAX_UPLOAD_BYTES:
-            raise HTTPException(
-                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail="Uploaded image exceeds the 20 MB size limit."
-            )
+        image_bytes = await read_upload_bounded(file, MAX_UPLOAD_BYTES)
 
         # Offload CPU/GPU-heavy OpenCV & PyTorch inference from the main asyncio event loop
         try:
@@ -331,6 +331,11 @@ async def analyze_wound(
                 image_bytes,
                 is_deep_bool,
                 has_infection_bool,
+            )
+        except InvalidImageUploadError as img_err:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(img_err),
             )
         except ValueError as qual_err:
             raise HTTPException(

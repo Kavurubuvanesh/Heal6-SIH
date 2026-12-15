@@ -310,6 +310,17 @@ export default function App() {
   useEffect(() => {
     const onAuthExpired = (ev) => {
       triageStream.disconnect()
+      setAllLiveCases([])
+      setPatientCases([])
+      setDoctorAppointments([])
+      setSelectedPatientId(null)
+      setActiveAlert(null)
+      setLoggedInDoctor(null)
+      setIsReportModalOpen(false)
+      setIsReferralModalOpen(false)
+      setIsFhirModalOpen(false)
+      setIsScribeModalOpen(false)
+      clearIntakeForm()
       setSessionExpiredNotice(ev?.detail?.reason || 'Your clinical session expired. Please sign in again to continue.')
       setIsDoctorAuthModalOpen(true)
     }
@@ -326,6 +337,12 @@ export default function App() {
     setDoctorAppointments([])
     setSelectedPatientId(null)
     setActiveAlert(null)
+    setIsReportModalOpen(false)
+    setIsReferralModalOpen(false)
+    setIsFhirModalOpen(false)
+    setIsScribeModalOpen(false)
+    setIsDoctorAuthModalOpen(false)
+    clearIntakeForm()
     setSessionExpiredNotice('')
     setLoggedInDoctor(null)
     setViewMode('landing')
@@ -362,8 +379,8 @@ export default function App() {
       const apptList = Array.isArray(apptsRes)
         ? apptsRes
         : apptsRes?.success && Array.isArray(apptsRes.data)
-        ? apptsRes.data
-        : []
+          ? apptsRes.data
+          : []
       setDoctorAppointments(apptList)
     } catch (err) {
       setQueueError(err?.message || 'Unable to synchronize clinical data.')
@@ -475,20 +492,20 @@ export default function App() {
         prev.map((p) =>
           p.id === patientId
             ? {
-                ...p,
-                verifiedByDoctor: true,
-                verifiedStatus: 'Physician Verified',
-                reverificationRequested: false,
-                calculatedSinbad: verification?.finalScore ?? p.calculatedSinbad,
-                sinbadScore: verification?.finalScore ?? p.sinbadScore,
-                triageLevel: verification?.triageLevel || p.triageLevel,
-                triageColor: verification?.triageColor || p.triageColor,
-                doctorVerificationNotes: verification?.doctorNotes ?? p.doctorVerificationNotes,
-                prescriptions: verification?.prescriptions ?? p.prescriptions,
-                precautions: verification?.precautions ?? p.precautions,
-                followUpDate: verification?.followUpDate ?? p.followUpDate,
-                reviewStatus: verification?.reviewStatus ?? p.reviewStatus
-              }
+              ...p,
+              verifiedByDoctor: true,
+              verifiedStatus: 'Physician Verified',
+              reverificationRequested: false,
+              calculatedSinbad: verification?.finalScore ?? p.calculatedSinbad,
+              sinbadScore: verification?.finalScore ?? p.sinbadScore,
+              triageLevel: verification?.triageLevel || p.triageLevel,
+              triageColor: verification?.triageColor || p.triageColor,
+              doctorVerificationNotes: verification?.doctorNotes ?? p.doctorVerificationNotes,
+              prescriptions: verification?.prescriptions ?? p.prescriptions,
+              precautions: verification?.precautions ?? p.precautions,
+              followUpDate: verification?.followUpDate ?? p.followUpDate,
+              reviewStatus: verification?.reviewStatus ?? p.reviewStatus
+            }
             : p
         )
       setAllLiveCases(applyVerified)
@@ -503,16 +520,16 @@ export default function App() {
         prev.map((p) =>
           p.id === patientId
             ? {
-                ...p,
-                verifiedByDoctor: false,
-                verifiedStatus: 'Pending Review',
-                reverificationRequested: true,
-                patientNotes,
-                reverifyNotes: patientNotes,
-                reverifyPhotos: Array.isArray(reverifyPhotos) && reverifyPhotos.length > 0 ? reverifyPhotos : p.reverifyPhotos,
-                triageLevel: 'MANUAL RE-VERIFY REQUESTED',
-                triageColor: '#e11d48'
-              }
+              ...p,
+              verifiedByDoctor: false,
+              verifiedStatus: 'Pending Review',
+              reverificationRequested: true,
+              patientNotes,
+              reverifyNotes: patientNotes,
+              reverifyPhotos: Array.isArray(reverifyPhotos) && reverifyPhotos.length > 0 ? reverifyPhotos : p.reverifyPhotos,
+              triageLevel: 'MANUAL RE-VERIFY REQUESTED',
+              triageColor: '#e11d48'
+            }
             : p
         )
       setAllLiveCases(applyReverify)
@@ -581,12 +598,12 @@ export default function App() {
         prev.map((a) =>
           a.id === upd.id
             ? {
-                ...a,
-                status: upd.status ?? a.status,
-                preferredDate: upd.preferredDate ?? a.preferredDate,
-                preferredTime: upd.preferredTime ?? a.preferredTime,
-                notes: upd.notes ?? a.notes
-              }
+              ...a,
+              status: upd.status ?? a.status,
+              preferredDate: upd.preferredDate ?? a.preferredDate,
+              preferredTime: upd.preferredTime ?? a.preferredTime,
+              notes: upd.notes ?? a.notes
+            }
             : a
         )
       )
@@ -1034,245 +1051,245 @@ export default function App() {
               {/* View Switcher wrapped in ClinicalErrorBoundary so render bugs never white-screen */}
               <main className="flex-1 min-w-0">
                 <ClinicalErrorBoundary onReset={() => setActiveTab('queue')}>
-                {/* Screen 1: The Master Triage Queue */}
-                {activeTab === 'queue' && (
-                  <>
-                    {queueNotice && (
-                      <div className="mx-4 sm:mx-6 mt-4 p-3.5 rounded-2xl bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-xs font-semibold flex flex-wrap items-center justify-between gap-3">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <AlertCircle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
-                          <span>{queueNotice.message}</span>
+                  {/* Screen 1: The Master Triage Queue */}
+                  {activeTab === 'queue' && (
+                    <>
+                      {queueNotice && (
+                        <div className="mx-4 sm:mx-6 mt-4 p-3.5 rounded-2xl bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-xs font-semibold flex flex-wrap items-center justify-between gap-3">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <AlertCircle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                            <span>{queueNotice.message}</span>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const pre = queueNotice.prefill
+                                setQueueNotice(null)
+                                clearIntakeForm(pre)
+                                setActiveTab('assessment')
+                              }}
+                              className="px-3 py-1.5 rounded-xl bg-[#12464e] text-white text-[11px] font-bold hover:opacity-90 cursor-pointer"
+                            >
+                              Start Clinic Intake
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setQueueNotice(null)}
+                              className="px-2.5 py-1.5 rounded-xl bg-amber-200/70 dark:bg-amber-900/50 text-amber-900 dark:text-amber-200 text-[11px] font-bold cursor-pointer"
+                            >
+                              Dismiss
+                            </button>
+                          </div>
                         </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const pre = queueNotice.prefill
-                              setQueueNotice(null)
-                              clearIntakeForm(pre)
-                              setActiveTab('assessment')
-                            }}
-                            className="px-3 py-1.5 rounded-xl bg-[#12464e] text-white text-[11px] font-bold hover:opacity-90 cursor-pointer"
-                          >
-                            Start Clinic Intake
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setQueueNotice(null)}
-                            className="px-2.5 py-1.5 rounded-xl bg-amber-200/70 dark:bg-amber-900/50 text-amber-900 dark:text-amber-200 text-[11px] font-bold cursor-pointer"
-                          >
-                            Dismiss
-                          </button>
+                      )}
+                      {isLiveBackend && !modelsReady && (
+                        <div className="mx-4 sm:mx-6 mt-4 p-3 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-xs font-semibold flex items-center gap-2">
+                          <AlertCircle className="w-4 h-4 shrink-0 text-amber-600" />
+                          <span>Patient records &amp; appointments are online, while AI vision models are still initializing on the server.</span>
                         </div>
-                      </div>
-                    )}
-                    {isLiveBackend && !modelsReady && (
-                      <div className="mx-4 sm:mx-6 mt-4 p-3 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-xs font-semibold flex items-center gap-2">
-                        <AlertCircle className="w-4 h-4 shrink-0 text-amber-600" />
-                        <span>Patient records &amp; appointments are online, while AI vision models are still initializing on the server.</span>
-                      </div>
-                    )}
-                    <MasterTriageQueue
-                      cases={patientCases}
-                      appointments={doctorAppointments}
+                      )}
+                      <MasterTriageQueue
+                        cases={patientCases}
+                        appointments={doctorAppointments}
+                        loggedInDoctor={loggedInDoctor}
+                        selectedDate={selectedDate}
+                        onSelectDate={handleSelectDate}
+                        streamStatus={streamStatus}
+                        showArchived={showArchived}
+                        onToggleShowArchived={handleToggleShowArchived}
+                        queueLoading={queueLoading}
+                        queueError={queueError}
+                        onRefreshQueue={() => refreshQueueAndAppointments(showArchived)}
+                        onArchivePatient={handleArchivePatient}
+                        onUnarchivePatient={handleUnarchivePatient}
+                        onSelectPatient={(id) => openPatientChartById(id)}
+                        onNewAssessment={() => handleTabChange('assessment')}
+                        onUpdateAppointmentStatus={handleUpdateAppointmentStatus}
+                        onRescheduleAppointment={handleRescheduleAppointment}
+                        onCreateAppointment={handleCreateAppointment}
+                      />
+                    </>
+                  )}
+
+                  {/* Screen 2, 3, 4: The Patient Command Center */}
+                  {activeTab === 'command_center' && (
+                    <PatientCommandCenter
+                      patient={patient}
                       loggedInDoctor={loggedInDoctor}
-                      selectedDate={selectedDate}
-                      onSelectDate={handleSelectDate}
-                      streamStatus={streamStatus}
-                      showArchived={showArchived}
-                      onToggleShowArchived={handleToggleShowArchived}
-                      queueLoading={queueLoading}
-                      queueError={queueError}
-                      onRefreshQueue={() => refreshQueueAndAppointments(showArchived)}
-                      onArchivePatient={handleArchivePatient}
-                      onUnarchivePatient={handleUnarchivePatient}
-                      onSelectPatient={(id) => openPatientChartById(id)}
-                      onNewAssessment={() => handleTabChange('assessment')}
-                      onUpdateAppointmentStatus={handleUpdateAppointmentStatus}
-                      onRescheduleAppointment={handleRescheduleAppointment}
-                      onCreateAppointment={handleCreateAppointment}
+                      onOpenReportModal={() => setIsReportModalOpen(true)}
+                      onOpenReferralModal={() => setIsReferralModalOpen(true)}
+                      onOpenFhirModal={() => setIsFhirModalOpen(true)}
+                      onOpenScribeModal={() => setIsScribeModalOpen(true)}
+                      onBackToQueue={() => setActiveTab('queue')}
+                      onVerifyPatient={handleVerifyPatient}
                     />
-                  </>
-                )}
+                  )}
 
-                {/* Screen 2, 3, 4: The Patient Command Center */}
-                {activeTab === 'command_center' && (
-                  <PatientCommandCenter
-                    patient={patient}
-                    loggedInDoctor={loggedInDoctor}
-                    onOpenReportModal={() => setIsReportModalOpen(true)}
-                    onOpenReferralModal={() => setIsReferralModalOpen(true)}
-                    onOpenFhirModal={() => setIsFhirModalOpen(true)}
-                    onOpenScribeModal={() => setIsScribeModalOpen(true)}
-                    onBackToQueue={() => setActiveTab('queue')}
-                    onVerifyPatient={handleVerifyPatient}
-                  />
-                )}
+                  {activeTab === 'analytics' && <AnalyticsView cases={patientCases} />}
 
-                {activeTab === 'analytics' && <AnalyticsView cases={patientCases} />}
+                  {activeTab === 'registry' && (
+                    <WoundRegistryView
+                      cases={patientCases}
+                      onSelectPatientWound={(mrn) => openPatientChartById(mrn)}
+                    />
+                  )}
 
-                {activeTab === 'registry' && (
-                  <WoundRegistryView
-                    cases={patientCases}
-                    onSelectPatientWound={(mrn) => openPatientChartById(mrn)}
-                  />
-                )}
+                  {activeTab === 'assessment' && (
+                    <motion.div
+                      initial={{ opacity: 0, y: 15 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      transition={{ duration: 0.4 }}
+                      className="p-4 sm:p-6 max-w-7xl mx-auto w-full"
+                    >
+                      {intakeError && (
+                        <div className="mb-4 p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs font-bold flex items-center gap-2">
+                          <AlertCircle className="w-4 h-4 shrink-0" />
+                          <span>{intakeError}</span>
+                        </div>
+                      )}
+                      {/* 2-Row Layout: Top (Image Intake Left + Physician Parameters Right) & Bottom (Full-Width AI Telemetry) */}
+                      <div className="flex flex-col gap-6 w-full">
+                        {/* Top Row: Clinical Image Intake (Left) & Physician Clinical Parameters (Right) */}
+                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-stretch w-full">
+                          <ImageUploaderCard
+                            imageSrc={imageSrc}
+                            setImageSrc={(val) => {
+                              setImageSrc(val)
+                              setIntakeError('')
+                            }}
+                            onImageFileSelect={(file) => {
+                              setImageFile(file)
+                              setIntakeError('')
+                            }}
+                            isAnalyzing={isAnalyzing}
+                            arucoScale={arucoScale}
+                            woundArea={woundArea}
+                          />
 
-                {activeTab === 'assessment' && (
-                  <motion.div
-                    initial={{ opacity: 0, y: 15 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    transition={{ duration: 0.4 }}
-                    className="p-4 sm:p-6 max-w-7xl mx-auto w-full"
-                  >
-                    {intakeError && (
-                      <div className="mb-4 p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs font-bold flex items-center gap-2">
-                        <AlertCircle className="w-4 h-4 shrink-0" />
-                        <span>{intakeError}</span>
+                          <ClinicalFormCard
+                            existingPatients={allLiveCases}
+                            linkedPatientId={intakeLinkedPatientId}
+                            onSelectExistingPatient={handleLinkExistingIntakePatient}
+                            onSelectMobilePatient={handleSelectMobilePatient}
+                            onClearIntake={() => clearIntakeForm()}
+                            patientName={intakePatientName}
+                            setPatientName={setIntakePatientName}
+                            patientAge={intakePatientAge}
+                            setPatientAge={setIntakePatientAge}
+                            patientGender={intakePatientGender}
+                            setPatientGender={setIntakePatientGender}
+                            diabetesType={intakeDiabetesType}
+                            setDiabetesType={setIntakeDiabetesType}
+                            hba1c={intakeHba1c}
+                            setHba1c={setIntakeHba1c}
+                            patientEmail={intakePatientEmail}
+                            setPatientEmail={setIntakePatientEmail}
+                            patientPhone={intakePatientPhone}
+                            setPatientPhone={setIntakePatientPhone}
+                            locationLabel={intakeLocationLabel}
+                            setLocationLabel={setIntakeLocationLabel}
+                            siteHindfoot={siteHindfoot}
+                            setSiteHindfoot={(v) => { setSiteHindfoot(v); setHasAnalyzed(false); setAnalyzedSinbadScore(null) }}
+                            ischemia={ischemia}
+                            setIschemia={(v) => { setIschemia(v); setHasAnalyzed(false); setAnalyzedSinbadScore(null) }}
+                            neuropathy={neuropathy}
+                            setNeuropathy={(v) => { setNeuropathy(v); setHasAnalyzed(false); setAnalyzedSinbadScore(null) }}
+                            depthDeep={depthDeep}
+                            setDepthDeep={(v) => { setDepthDeep(v); setHasAnalyzed(false); setAnalyzedSinbadScore(null) }}
+                            hasInfection={hasInfection}
+                            setHasInfection={(v) => { setHasInfection(v); setHasAnalyzed(false); setAnalyzedSinbadScore(null) }}
+                            onRunAnalysis={handleRunAnalysis}
+                            isAnalyzing={isAnalyzing}
+                            analysisStep={analysisStep}
+                          />
+                        </div>
+
+                        {/* Bottom Row: Full-Width AI Diagnostic Telemetry & Risk Index */}
+                        <div className="w-full">
+                          <AiResultsColumn
+                            patient={patient}
+                            sinbadScore={calculatedSinbadScore}
+                            woundArea={woundArea}
+                            arucoScale={arucoScale}
+                            infectionRisk={infectionRisk}
+                            convnextConfidence={convnextConfidence}
+                            tissueBreakdown={tissueBreakdown}
+                            healingTime={healingTime}
+                            triageLabel={triageLabel}
+                            triageColor={triageColor}
+                            siteHindfoot={siteHindfoot}
+                            ischemia={ischemia}
+                            neuropathy={neuropathy}
+                            depthDeep={depthDeep}
+                            isAnalyzing={isAnalyzing}
+                            hasAnalyzed={hasAnalyzed}
+                            onGenerateReport={() => setIsReportModalOpen(true)}
+                            onGenerateReferral={() => setIsReferralModalOpen(true)}
+                          />
+                        </div>
                       </div>
-                    )}
-                    {/* 2-Row Layout: Top (Image Intake Left + Physician Parameters Right) & Bottom (Full-Width AI Telemetry) */}
-                    <div className="flex flex-col gap-6 w-full">
-                      {/* Top Row: Clinical Image Intake (Left) & Physician Clinical Parameters (Right) */}
-                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-stretch w-full">
-                        <ImageUploaderCard
-                          imageSrc={imageSrc}
-                          setImageSrc={(val) => {
-                            setImageSrc(val)
-                            setIntakeError('')
-                          }}
-                          onImageFileSelect={(file) => {
-                            setImageFile(file)
-                            setIntakeError('')
-                          }}
-                          isAnalyzing={isAnalyzing}
-                          arucoScale={arucoScale}
-                          woundArea={woundArea}
-                        />
-
-                        <ClinicalFormCard
-                          existingPatients={allLiveCases}
-                          linkedPatientId={intakeLinkedPatientId}
-                          onSelectExistingPatient={handleLinkExistingIntakePatient}
-                          onSelectMobilePatient={handleSelectMobilePatient}
-                          onClearIntake={() => clearIntakeForm()}
-                          patientName={intakePatientName}
-                          setPatientName={setIntakePatientName}
-                          patientAge={intakePatientAge}
-                          setPatientAge={setIntakePatientAge}
-                          patientGender={intakePatientGender}
-                          setPatientGender={setIntakePatientGender}
-                          diabetesType={intakeDiabetesType}
-                          setDiabetesType={setIntakeDiabetesType}
-                          hba1c={intakeHba1c}
-                          setHba1c={setIntakeHba1c}
-                          patientEmail={intakePatientEmail}
-                          setPatientEmail={setIntakePatientEmail}
-                          patientPhone={intakePatientPhone}
-                          setPatientPhone={setIntakePatientPhone}
-                          locationLabel={intakeLocationLabel}
-                          setLocationLabel={setIntakeLocationLabel}
-                          siteHindfoot={siteHindfoot}
-                          setSiteHindfoot={(v) => { setSiteHindfoot(v); setHasAnalyzed(false); setAnalyzedSinbadScore(null) }}
-                          ischemia={ischemia}
-                          setIschemia={(v) => { setIschemia(v); setHasAnalyzed(false); setAnalyzedSinbadScore(null) }}
-                          neuropathy={neuropathy}
-                          setNeuropathy={(v) => { setNeuropathy(v); setHasAnalyzed(false); setAnalyzedSinbadScore(null) }}
-                          depthDeep={depthDeep}
-                          setDepthDeep={(v) => { setDepthDeep(v); setHasAnalyzed(false); setAnalyzedSinbadScore(null) }}
-                          hasInfection={hasInfection}
-                          setHasInfection={(v) => { setHasInfection(v); setHasAnalyzed(false); setAnalyzedSinbadScore(null) }}
-                          onRunAnalysis={handleRunAnalysis}
-                          isAnalyzing={isAnalyzing}
-                          analysisStep={analysisStep}
-                        />
-                      </div>
-
-                      {/* Bottom Row: Full-Width AI Diagnostic Telemetry & Risk Index */}
-                      <div className="w-full">
-                        <AiResultsColumn
-                          patient={patient}
-                          sinbadScore={calculatedSinbadScore}
-                          woundArea={woundArea}
-                          arucoScale={arucoScale}
-                          infectionRisk={infectionRisk}
-                          convnextConfidence={convnextConfidence}
-                          tissueBreakdown={tissueBreakdown}
-                          healingTime={healingTime}
-                          triageLabel={triageLabel}
-                          triageColor={triageColor}
-                          siteHindfoot={siteHindfoot}
-                          ischemia={ischemia}
-                          neuropathy={neuropathy}
-                          depthDeep={depthDeep}
-                          isAnalyzing={isAnalyzing}
-                          hasAnalyzed={hasAnalyzed}
-                          onGenerateReport={() => setIsReportModalOpen(true)}
-                          onGenerateReferral={() => setIsReferralModalOpen(true)}
-                        />
-                      </div>
-                    </div>
-                  </motion.div>
-                )}
+                    </motion.div>
+                  )}
                 </ClinicalErrorBoundary>
               </main>
             </div>
 
             {/* 3. Clinical Modals (protected inside ClinicalErrorBoundary) */}
             <ClinicalErrorBoundary onReset={() => { setIsReportModalOpen(false); setIsReferralModalOpen(false); setIsFhirModalOpen(false); setIsDoctorAuthModalOpen(false); setIsScribeModalOpen(false); }}>
-            <ReportModal
-              isOpen={isReportModalOpen}
-              onClose={() => setIsReportModalOpen(false)}
-              patient={patient}
-              loggedInDoctor={loggedInDoctor}
-              sinbadScore={modalSinbadScore}
-              woundArea={modalWoundArea}
-              infectionRisk={modalInfectionRisk}
-              triageLabel={modalTriageLabel}
-              healingTime={modalHealingTime}
-            />
+              <ReportModal
+                isOpen={isReportModalOpen}
+                onClose={() => setIsReportModalOpen(false)}
+                patient={patient}
+                loggedInDoctor={loggedInDoctor}
+                sinbadScore={modalSinbadScore}
+                woundArea={modalWoundArea}
+                infectionRisk={modalInfectionRisk}
+                triageLabel={modalTriageLabel}
+                healingTime={modalHealingTime}
+              />
 
-            <ReferralModal
-              isOpen={isReferralModalOpen}
-              onClose={() => setIsReferralModalOpen(false)}
-              patient={patient}
-              loggedInDoctor={loggedInDoctor}
-              sinbadScore={modalSinbadScore}
-              woundArea={modalWoundArea}
-              infectionRisk={modalInfectionRisk}
-            />
+              <ReferralModal
+                isOpen={isReferralModalOpen}
+                onClose={() => setIsReferralModalOpen(false)}
+                patient={patient}
+                loggedInDoctor={loggedInDoctor}
+                sinbadScore={modalSinbadScore}
+                woundArea={modalWoundArea}
+                infectionRisk={modalInfectionRisk}
+              />
 
-            {/* HL7 / FHIR Release 4 Document Bundle Modal */}
-            <FhirExportModal
-              isOpen={isFhirModalOpen}
-              onClose={() => setIsFhirModalOpen(false)}
-              patient={patient}
-              sinbadScore={calculatedSinbadScore}
-              woundArea={woundArea}
-              infectionRisk={infectionRisk}
-            />
+              {/* HL7 / FHIR Release 4 Document Bundle Modal */}
+              <FhirExportModal
+                isOpen={isFhirModalOpen}
+                onClose={() => setIsFhirModalOpen(false)}
+                patient={patient}
+                sinbadScore={calculatedSinbadScore}
+                woundArea={woundArea}
+                infectionRisk={infectionRisk}
+              />
 
-            {/* Cryptographic Security & Doctor Authentication Modal */}
-            <DoctorAuthModal
-              isOpen={isDoctorAuthModalOpen}
-              noticeMessage={sessionExpiredNotice}
-              onClose={() => setIsDoctorAuthModalOpen(false)}
-              onLoginSuccess={(doctorProfile) => {
-                if (doctorProfile) setLoggedInDoctor(doctorProfile)
-                setSessionExpiredNotice('')
-                setIsDoctorAuthModalOpen(false)
-                triageStream.connect()
-                refreshQueueAndAppointments(showArchivedRef.current)
-              }}
-            />
+              {/* Cryptographic Security & Doctor Authentication Modal */}
+              <DoctorAuthModal
+                isOpen={isDoctorAuthModalOpen}
+                noticeMessage={sessionExpiredNotice}
+                onClose={() => setIsDoctorAuthModalOpen(false)}
+                onLoginSuccess={(doctorProfile) => {
+                  if (doctorProfile) setLoggedInDoctor(doctorProfile)
+                  setSessionExpiredNotice('')
+                  setIsDoctorAuthModalOpen(false)
+                  triageStream.connect()
+                  refreshQueueAndAppointments(showArchivedRef.current)
+                }}
+              />
 
-            {/* Clinical RAG Agent & IWGDF Scribe Note Generator */}
-            <ClinicalRAGScribeModal
-              isOpen={isScribeModalOpen}
-              onClose={() => setIsScribeModalOpen(false)}
-              activePatient={patient}
-              isLiveBackend={isLiveBackend}
-            />
+              {/* Clinical RAG Agent & IWGDF Scribe Note Generator */}
+              <ClinicalRAGScribeModal
+                isOpen={isScribeModalOpen}
+                onClose={() => setIsScribeModalOpen(false)}
+                activePatient={patient}
+                isLiveBackend={isLiveBackend}
+              />
             </ClinicalErrorBoundary>
           </motion.div>
         )}

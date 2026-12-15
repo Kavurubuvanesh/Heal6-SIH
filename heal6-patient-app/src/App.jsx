@@ -35,7 +35,8 @@ import {
   saveActiveWebReportState,
   loadActiveWebReportState,
   clearActiveWebReportState,
-  getSavedWebPatientUser
+  getSavedWebPatientUser,
+  setSavedWebPatientUser
 } from "./services/api"
 import { runEdgeInference } from "./services/edgeInference"
 import {
@@ -43,7 +44,8 @@ import {
   getPendingSyncCount,
   syncPendingAssessmentsToCloud,
   registerAutoSync,
-  purgeSyncedOfflineRecords
+  purgeSyncedOfflineRecords,
+  clearAllOfflineAssessments
 } from "./services/offlineStorage"
 
 export default function App() {
@@ -332,7 +334,7 @@ export default function App() {
       // Walk-in recovery mints a walk-in token; clear stale registered account banner so tokens never desync
       setWebAccountUser(null)
       setAccountReports([])
-      localStorage.removeItem('heal6_web_patient_user')
+      setSavedWebPatientUser(null)
       openRecoveredReport(recovered)
       showNotice('success', `Report ${recovered.reportNumber} restored with live physician status.`)
     } catch (err) {
@@ -459,10 +461,43 @@ export default function App() {
 
   const handleWebAccountSignOut = async () => {
     await logoutPatientWebSession()
+    await clearAllOfflineAssessments()
+    sessionStorage.removeItem('heal6_web_patient_id')
+    setSavedWebPatientUser(null)
     setWebAccountUser(null)
     setAccountReports([])
-    sessionStorage.removeItem('heal6_web_patient_id')
-    showNotice('info', 'Signed out and revoked your active session.')
+    setAiReport(null)
+    setVascularReferrals([])
+    setAppointmentsList([])
+    setConfirmedAppointment(null)
+    setImageFile(null)
+    setOriginalImageSrc(null)
+    setCropData(null)
+    setImagePreview(null)
+    setReportMetadata({ id: '', date: '' })
+    setFormData({
+      name: "",
+      age: "",
+      gender: "Male",
+      diabetesType: "Type 2 Diabetes",
+      isHindfoot: false,
+      hasIschemia: false,
+      hasNeuropathy: false,
+      hasInfection: false,
+      isDeep: false,
+    })
+    setConsentAccepted(false)
+    setPendingSyncCount(0)
+    setIsScannerOpen(false)
+    setIsScheduleOpen(false)
+    setIsAppointmentOpen(false)
+    setIsRxOpen(false)
+    setIsCareOpen(false)
+    setIsReverifyOpen(false)
+    setIsToolkitOpen(false)
+    setConfirmNewScanOpen(false)
+    setAppState('intake')
+    showNotice('info', 'Signed out, revoked your active session, and cleared local screening data.')
   }
 
   const applyDoctorReviewSnapshot = (prev, review) => {
@@ -1300,7 +1335,9 @@ export default function App() {
                         .catch((err) => {
                           if (err?.status === 401 || err?.status === 403) {
                             setWebAccountUser(null)
-                            localStorage.removeItem('heal6_web_patient_user')
+                            setAccountReports([])
+                            setPatientSessionToken(null)
+                            setSavedWebPatientUser(null)
                             setRecoveryError('Your session expired. Please sign in again to view your saved reports.')
                           }
                         })
@@ -2258,7 +2295,6 @@ export default function App() {
                   setConfirmNewScanOpen(false)
                   clearActiveWebReportState()
                   sessionStorage.removeItem('heal6_web_patient_id')
-                  localStorage.removeItem('heal6_web_patient_id')
                   if (!webAccountUser) {
                     setPatientSessionToken(null)
                   }
@@ -2266,6 +2302,19 @@ export default function App() {
                   setVascularReferrals([])
                   setAppointmentsList([])
                   setConfirmedAppointment(null)
+                  setReportMetadata({ id: '', date: '' })
+                  setFormData({
+                    name: "",
+                    age: "",
+                    gender: "Male",
+                    diabetesType: "Type 2 Diabetes",
+                    isHindfoot: false,
+                    hasIschemia: false,
+                    hasNeuropathy: false,
+                    hasInfection: false,
+                    isDeep: false,
+                  })
+                  setConsentAccepted(false)
                   setAppState('intake')
                   setImageFile(null)
                   setOriginalImageSrc(null)

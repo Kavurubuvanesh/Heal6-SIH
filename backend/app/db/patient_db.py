@@ -18,7 +18,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Optional, Dict, List
+from typing import Any, Optional, Dict, List, Tuple
 
 from sqlalchemy import create_engine, text as sa_text
 from app.core.config import settings
@@ -588,8 +588,19 @@ def init_patient_db(force: bool = False):
             raise
 
 
+def _parse_phone(raw: str) -> Tuple[str, str]:
+    text = (raw or "").strip()
+    digits = re.sub(r"\D", "", text)
+    prefix = digits[:-10] if (text.startswith("+") and len(digits) > 10) else ""
+    return prefix, digits
+
+
 def resolve_mobile_user_by_contact(email: str = "", phone: str = "") -> Optional[int]:
-    """Resolves a registered mobile patient user_id by exact email or phone number (for clinic intake linking)."""
+    """
+    Resolves a single registered mobile patient user_id by exact email or unambiguous
+    phone match. Rejects short 7-digit vs 10-digit suffix overlaps, conflicting
+    country codes (+1 vs +91), and ambiguous multi-account shared family phones.
+    """
     clean_email = (email or "").strip().lower()
     if clean_email and "@" in clean_email:
         row = fetchone(
@@ -598,13 +609,26 @@ def resolve_mobile_user_by_contact(email: str = "", phone: str = "") -> Optional
         )
         if row:
             return int(row["id"])
-    clean_phone = re.sub(r"[^\d+]", "", (phone or "").strip())
-    if len(clean_phone) >= 7:
+    q_prefix, q_digits = _parse_phone(phone)
+    if len(q_digits) >= 7:
         rows = fetchall("SELECT user_id, phone FROM profiles WHERE phone != ''")
+        matched_uids = set()
         for r in rows:
-            stored = re.sub(r"[^\d+]", "", str(r["phone"] or ""))
-            if stored and (stored == clean_phone or stored.endswith(clean_phone[-10:]) or clean_phone.endswith(stored[-10:])):
-                return int(r["user_id"])
+            s_prefix, s_digits = _parse_phone(str(r["phone"] or ""))
+            if len(s_digits) < 7:
+                continue
+            if q_prefix and s_prefix and q_prefix != s_prefix:
+                continue
+            exact_match = s_digits == q_digits
+            national_match = (
+                len(q_digits) >= 10
+                and len(s_digits) >= 10
+                and q_digits[-10:] == s_digits[-10:]
+            )
+            if exact_match or national_match:
+                matched_uids.add(int(r["user_id"]))
+        if len(matched_uids) == 1:
+            return next(iter(matched_uids))
     return None
 
 
@@ -847,19 +871,95 @@ def list_audit_events(limit: int = 100) -> List[Dict[str, Any]]:
         return []
 
 
-def delete_patient_account_data(user_id: int) -> Dict[str, Any]:
+def _purge_reverify_photos_sync(
+    patient_ids: List[str],
+    extra_storage_keys: Optional[List[str]] = None,
+) -> int:
+    from app.services.object_storage import object_storage, UPLOAD_ROOT
+
+    deleted = 0
+    seen_keys = set()
+    for raw_key in (extra_storage_keys or []):
+        k = str(raw_key or "").strip()
+        if not k or k in seen_keys:
+            continue
+        seen_keys.add(k)
+        if object_storage.delete_object(k):
+            deleted += 1
+
+    for pid in patient_ids:
+        safe_pid = re.sub(r"[^\w\-]", "_", str(pid or "")).strip("_")
+        if not safe_pid:
+            continue
+        local_dir = UPLOAD_ROOT / safe_pid
+        if local_dir.is_dir():
+            for p in local_dir.glob("reverify_*"):
+                rel_k = f"uploads/{safe_pid}/{p.name}"
+                if rel_k not in seen_keys and object_storage.delete_object(rel_k):
+                    deleted += 1
+                    seen_keys.add(rel_k)
+    return deleted
+
+
+def scrub_deleted_patient_audit_pii(
+    user_id: Optional[int],
+    patient_ids: List[str],
+    user_email: str = "",
+) -> None:
+    """Anonymizes personal identifiers in clinical_audit_log upon PHI deletion."""
+    anon_id = f"deleted-user-{user_id}" if user_id is not None else "deleted-walkin"
+    if user_id is not None:
+        execute(
+            """UPDATE clinical_audit_log
+               SET actor_id = ?, actor_name = '', ip_address = '', details_json = '{}'
+               WHERE actor_role IN ('patient', 'web_patient', 'anonymous')
+                 AND actor_id = ?""",
+            (anon_id, str(user_id)),
+        )
+    if user_email and user_email.strip():
+        execute(
+            """UPDATE clinical_audit_log
+               SET actor_id = ?, actor_name = '', resource_id = ?, ip_address = '', details_json = '{}'
+               WHERE actor_role IN ('patient', 'web_patient', 'anonymous')
+                 AND LOWER(TRIM(actor_id)) = LOWER(TRIM(?))""",
+            (anon_id, anon_id, user_email.strip()),
+        )
+    for pid in patient_ids:
+        clean_pid = str(pid or "").strip()
+        if not clean_pid:
+            continue
+        execute(
+            """UPDATE clinical_audit_log
+               SET actor_id = ?, actor_name = '', ip_address = '', details_json = '{}'
+               WHERE actor_role IN ('patient', 'web_patient', 'anonymous')
+                 AND LOWER(TRIM(actor_id)) = LOWER(TRIM(?))""",
+            (anon_id, clean_pid),
+        )
+
+
+def delete_patient_account_data(
+    user_id: int,
+    extra_storage_keys: Optional[List[str]] = None,
+) -> Dict[str, Any]:
     """
     Permanently deletes an authenticated mobile patient's account, profile,
-    screening reports, PDF tokens, appointments, referrals, password reset codes,
-    and stored files across local/cloud object storage.
+    screening reports, PDF tokens, appointments, referrals, re-verification photos,
+    password reset codes, push tokens, and stored files across local/cloud object
+    storage, and anonymizes PII in audit logs.
     """
     from app.services.object_storage import object_storage
+
+    user_row = fetchone("SELECT email FROM users WHERE id = ? LIMIT 1", (user_id,))
+    user_email = str(user_row["email"] or "").strip() if user_row else ""
 
     reps = fetchall(
         "SELECT report_number, patient_identifier, image_path FROM mobile_reports WHERE user_id = ?",
         (user_id,),
     )
-    patient_ids = sorted({str(r["patient_identifier"]) for r in reps if r["patient_identifier"]})
+    patient_ids = sorted({
+        *get_owned_patient_identifiers(user_id),
+        *(str(r["patient_identifier"]).strip() for r in reps if r["patient_identifier"]),
+    })
     deleted_reports = len(reps)
     deleted_files = 0
 
@@ -868,16 +968,22 @@ def delete_patient_account_data(user_id: int) -> Dict[str, Any]:
         if rep_num:
             if object_storage.delete_object(f"reports/{rep_num}.pdf"):
                 deleted_files += 1
-            execute("DELETE FROM pdf_tokens WHERE report_number = ?", (rep_num,))
-            execute("DELETE FROM doctor_reviews WHERE report_number = ?", (rep_num,))
+            execute("DELETE FROM pdf_tokens WHERE UPPER(report_number) = UPPER(?)", (rep_num,))
+            execute("DELETE FROM doctor_reviews WHERE UPPER(report_number) = UPPER(?)", (rep_num,))
         img_raw = r["image_path"]
         if img_raw:
             if object_storage.delete_object(img_raw):
                 deleted_files += 1
 
+    deleted_files += _purge_reverify_photos_sync(patient_ids, extra_storage_keys)
+
     for pid in patient_ids:
-        execute("DELETE FROM doctor_reviews WHERE patient_identifier = ?", (pid,))
-        execute("DELETE FROM vascular_referrals WHERE patient_id = ?", (pid,))
+        execute("DELETE FROM doctor_reviews WHERE LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?))", (pid,))
+        execute("DELETE FROM vascular_referrals WHERE LOWER(TRIM(patient_id)) = LOWER(TRIM(?))", (pid,))
+        execute(
+            "DELETE FROM appointments WHERE LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?)) AND (user_id IS NULL OR user_id = ?)",
+            (pid, user_id),
+        )
 
     appts = fetchall("SELECT id FROM appointments WHERE user_id = ?", (user_id,))
     deleted_appointments = len(appts)
@@ -887,6 +993,8 @@ def delete_patient_account_data(user_id: int) -> Dict[str, Any]:
     execute("DELETE FROM mobile_reports WHERE user_id = ?", (user_id,))
     execute("DELETE FROM profiles WHERE user_id = ?", (user_id,))
     execute("DELETE FROM users WHERE id = ?", (user_id,))
+    execute("DELETE FROM revoked_tokens WHERE actor_type = 'patient' AND actor_id = ?", (str(user_id),))
+    scrub_deleted_patient_audit_pii(user_id, patient_ids, user_email)
 
     return {
         "deletedReports": deleted_reports,
@@ -896,11 +1004,15 @@ def delete_patient_account_data(user_id: int) -> Dict[str, Any]:
     }
 
 
-def delete_walkin_report_data(report_number: str) -> Dict[str, Any]:
+def delete_walkin_report_data(
+    report_number: str,
+    extra_storage_keys: Optional[List[str]] = None,
+) -> Dict[str, Any]:
     """
     Permanently deletes a walk-in (unregistered web) patient's screening report,
-    associated wound photo/PDF objects, reviews, tokens, and (if no other reports remain
-    for that walk-in patient_identifier) appointments and referrals.
+    associated wound photo/PDF/reverify objects, reviews, tokens, and (if no other
+    reports remain for that walk-in patient_identifier) appointments and referrals,
+    plus anonymizes walk-in PII from audit logs.
     """
     from app.services.object_storage import object_storage
 
@@ -922,25 +1034,28 @@ def delete_walkin_report_data(report_number: str) -> Dict[str, Any]:
     if row["image_path"] and object_storage.delete_object(str(row["image_path"])):
         deleted_files += 1
 
-    execute("DELETE FROM pdf_tokens WHERE report_number = ?", (actual_rep,))
-    execute("DELETE FROM doctor_reviews WHERE report_number = ?", (actual_rep,))
-    execute("DELETE FROM mobile_reports WHERE report_number = ?", (actual_rep,))
+    execute("DELETE FROM pdf_tokens WHERE UPPER(report_number) = UPPER(?)", (actual_rep,))
+    execute("DELETE FROM doctor_reviews WHERE UPPER(report_number) = UPPER(?)", (actual_rep,))
+    execute("DELETE FROM mobile_reports WHERE UPPER(report_number) = UPPER(?)", (actual_rep,))
 
     remaining = fetchone(
-        "SELECT COUNT(*) AS cnt FROM mobile_reports WHERE patient_identifier = ?",
+        "SELECT COUNT(*) AS cnt FROM mobile_reports WHERE LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?))",
         (pid,),
     )
     remaining_count = int(remaining["cnt"]) if remaining else 0
     deleted_appointments = 0
     if remaining_count == 0 and pid:
+        deleted_files += _purge_reverify_photos_sync([pid], extra_storage_keys)
         appts = fetchall(
-            "SELECT id FROM appointments WHERE patient_identifier = ? AND user_id IS NULL",
+            "SELECT id FROM appointments WHERE LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?)) AND user_id IS NULL",
             (pid,),
         )
         deleted_appointments = len(appts)
-        execute("DELETE FROM appointments WHERE patient_identifier = ? AND user_id IS NULL", (pid,))
-        execute("DELETE FROM doctor_reviews WHERE patient_identifier = ?", (pid,))
-        execute("DELETE FROM vascular_referrals WHERE patient_id = ?", (pid,))
+        execute("DELETE FROM appointments WHERE LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?)) AND user_id IS NULL", (pid,))
+        execute("DELETE FROM doctor_reviews WHERE LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?))", (pid,))
+        execute("DELETE FROM vascular_referrals WHERE LOWER(TRIM(patient_id)) = LOWER(TRIM(?))", (pid,))
+        execute("DELETE FROM revoked_tokens WHERE actor_type = 'web_patient' AND LOWER(TRIM(actor_id)) = LOWER(TRIM(?))", (pid,))
+        scrub_deleted_patient_audit_pii(None, [pid])
 
     return {
         "found": True,

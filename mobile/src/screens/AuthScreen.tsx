@@ -93,7 +93,7 @@ const GoogleSignInSection: React.FC<GoogleSectionProps> = ({
       }
       onStartBusy();
       try {
-        await AuthService.googleLogin(idToken);
+        await AuthService.googleLogin(idToken, consentAccepted);
         const profile = await AuthService.getProfile();
         onAuthenticated(profile, false);
       } catch (error: any) {
@@ -635,6 +635,20 @@ export const AuthScreen = () => {
                 <Text style={styles.primaryText}>Accept & Close</Text>
               </TouchableOpacity>
             </View>
+            <TouchableOpacity
+              style={{ marginTop: 10, paddingVertical: 8, alignItems: 'center' }}
+              onPress={() => {
+                const legalBase = (
+                  process.env.EXPO_PUBLIC_LEGAL_BASE_URL ||
+                  process.env.EXPO_PUBLIC_PATIENT_WEB_URL ||
+                  'https://app.heal6.health'
+                ).replace(/\/+$/, '');
+                WebBrowser.openBrowserAsync(`${legalBase}/privacy`).catch(() => {});
+              }}
+              accessibilityRole="link"
+            >
+              <Text style={styles.publicLegalText}>Open Full Privacy & Data Deletion Page</Text>
+            </TouchableOpacity>
           </View>
         </View>
       </Modal>

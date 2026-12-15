@@ -1,7 +1,9 @@
 import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import { AppStorage, Language } from '../services/appStorage';
+import { OfflineStorage } from '../services/offlineStorage';
 import { UserProfile } from '../types/profile.types';
 import { AuthService } from '../api/authService';
+import { clearCachedClinicalPdfs } from '../utils/pdfDownload';
 
 interface AppContextValue {
   language: Language;
@@ -56,7 +58,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const signOut = async () => {
+    const prevEmail = profile?.email || null;
     await AppStorage.clearAuth();
+    await Promise.all([
+      OfflineStorage.clearUserAssessments(prevEmail).catch(() => {}),
+      clearCachedClinicalPdfs().catch(() => {}),
+    ]);
     setProfileState(null);
     setSymptomFlagsState({
       ulcer: false,
