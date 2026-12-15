@@ -227,7 +227,7 @@ export default function PatientCommandCenter({
         <div className="p-10 rounded-3xl bg-white/90 dark:bg-[#141c17] border border-[#12464e]/15 dark:border-[#223229] shadow-sm space-y-3">
           <p className="text-base font-bold text-[#12464e] dark:text-white">No Patient Case Selected</p>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Select a patient from the Master Triage Queue to inspect wound telemetry and issue directives.
+            Select a patient from the Master Triage Queue to inspect wound findings and issue directives.
           </p>
           {onBackToQueue && (
             <button
@@ -1194,7 +1194,7 @@ export default function PatientCommandCenter({
             {verifySuccess || patient.verifiedStatus === 'Physician Verified' ? (
               <div className="w-full py-2.5 px-4 rounded-xl text-xs font-extrabold shadow-sm bg-emerald-600 text-white flex items-center justify-center gap-2">
                 <Check className="w-4 h-4" />
-                <span>Telemetry Verified &amp; Synced to Directive</span>
+                <span>Assessment Verified &amp; Synced to Directive</span>
               </div>
             ) : (
               <button
@@ -1210,12 +1210,12 @@ export default function PatientCommandCenter({
           </div>
         </div>
 
-        {/* AI Diagnostics Telemetry Row */}
+        {/* Clinical AI Diagnostics Row */}
         <div className="border-t border-slate-100 dark:border-slate-800 pt-3">
           <div className="flex items-center gap-2 mb-3">
             <Sparkles className="w-4 h-4 text-[#0d9488] dark:text-teal-400" />
             <h4 className="text-xs font-black uppercase tracking-wider text-slate-700 dark:text-slate-300">
-              AI Diagnostics Telemetry
+              Clinical AI Diagnostics
             </h4>
           </div>
 
@@ -1230,13 +1230,13 @@ export default function PatientCommandCenter({
               value={Number(tissueBreakdown.slough ?? 0)}
               color="#eab308"
               label="Slough Tissue"
-              subtitle={isIntactSkin ? "No Slough Detected" : hasTissueData ? "UNet++ SOTA" : "Not Analyzed"}
+              subtitle={isIntactSkin ? "No Slough Detected" : hasTissueData ? "UNet++ Segmented" : "Not Analyzed"}
             />
             <CircularProgressGauge
               value={Number(tissueBreakdown.necrotic ?? 0)}
               color="#f43f5e"
               label="Necrotic Tissue"
-              subtitle={isIntactSkin ? "No Necrosis Detected" : hasTissueData ? "UNet++ SOTA" : "Not Analyzed"}
+              subtitle={isIntactSkin ? "No Necrosis Detected" : hasTissueData ? "UNet++ Segmented" : "Not Analyzed"}
             />
             <CircularProgressGauge
               value={isIntactSkin ? 100.0 : Number(tissueBreakdown.granulation ?? 0)}
@@ -1789,11 +1789,11 @@ export default function PatientCommandCenter({
             {/* Top: Wound Area & Infection Risk Metrics */}
             <div className="grid grid-cols-2 gap-3">
               <div className="p-3.5 rounded-2xl bg-white/70 dark:bg-[#15221b] border border-[#12464e]/10 dark:border-[#223229] shadow-2xs">
-                <span className="text-[10.5px] font-bold uppercase text-slate-400 dark:text-slate-500 block">Wound Area</span>
+                <span className="text-[11px] font-bold uppercase text-slate-600 dark:text-slate-400 block">Wound Area</span>
                 <div className="text-xl font-black text-slate-900 dark:text-white mt-0.5 font-mono">
                   {patient.woundAreaCm2 ?? 0.0} <span className="text-xs font-sans font-normal text-slate-500">cm²</span>
                 </div>
-                <span className="text-[10px] text-[#12464e] dark:text-[#aceba7] font-bold">UNet++ SOTA Brain</span>
+                <span className="text-[11px] text-[#12464e] dark:text-[#aceba7] font-bold">UNet++ Segmentation</span>
               </div>
 
               <div className="p-3.5 rounded-2xl bg-white/70 dark:bg-[#15221b] border border-[#12464e]/10 dark:border-[#223229] shadow-2xs">

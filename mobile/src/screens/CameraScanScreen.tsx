@@ -148,11 +148,11 @@ export const CameraScanScreen = ({ navigation }: Props) => {
       }
 
       const nativeSize = { width: imgWidth || 1080, height: imgHeight || 1440 };
-      console.log('📸 [SCAN] Full frame:', nativeSize, '| Reticle:', reticleBox, '| Viewport:', viewport);
+      if (__DEV__) console.log('📸 [SCAN] Full frame:', nativeSize, '| Reticle:', reticleBox, '| Viewport:', viewport);
 
       const croppedUri = await cropPhotoToReticle(photo.uri, nativeSize, reticleBox, viewport);
       const cropData = buildCropDataPayload(reticleBox, viewport, nativeSize);
-      console.log('✂️ [SCAN] Cropped ROI created:', croppedUri, '| cropData:', cropData);
+      if (__DEV__) console.log('✂️ [SCAN] Cropped ROI created:', croppedUri, '| cropData:', cropData);
 
       try { await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success); } catch { }
 
@@ -337,7 +337,7 @@ const styles = StyleSheet.create({
   },
   topCenter: { flex: 1, alignItems: 'center', paddingHorizontal: 8 },
   topTitle: { color: Colors.white, fontSize: 14, fontWeight: '800' },
-  topSubtitle: { color: 'rgba(255,255,255,0.75)', fontSize: 10, fontWeight: '600', marginTop: 2, textAlign: 'center' },
+  topSubtitle: { color: 'rgba(255,255,255,0.85)', fontSize: 11.5, fontWeight: '600', marginTop: 2, textAlign: 'center' },
   tipsStrip: {
     position: 'absolute',
     left: 12,
@@ -359,7 +359,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: 'rgba(255,255,255,0.14)',
   },
-  tipLabel: { color: '#E2E8F0', fontSize: 9.5, fontWeight: '700' },
+  tipLabel: { color: '#E2E8F0', fontSize: 11, fontWeight: '700' },
   shutterRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -379,7 +379,7 @@ const styles = StyleSheet.create({
   },
   gallerySideText: {
     color: Colors.white,
-    fontSize: 9.5,
+    fontSize: 11,
     fontWeight: '700',
   },
   gallerySideSpacer: {

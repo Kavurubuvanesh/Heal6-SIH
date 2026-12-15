@@ -59,14 +59,14 @@ export default function TopActionBar({
         {/* Dynamic Edge vs Cloud Sync Status Badge */}
         {isOfflineEdge ? (
           <div className="flex items-center gap-2">
-            <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-400 border border-amber-500/40 flex items-center gap-1 animate-pulse">
+            <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 flex items-center gap-1 animate-pulse">
               <Lightning weight="fill" className="text-xs" />
               <span>Edge (Offline)</span>
             </span>
             {pendingSyncCount > 0 && (
               <button
                 onClick={onSyncNow}
-                className="text-[10px] font-mono bg-slate-800 hover:bg-slate-700 text-teal-400 px-2 py-0.5 rounded border border-teal-500/30 flex items-center gap-1 cursor-pointer transition-all"
+                className="text-[11px] font-mono bg-slate-800 hover:bg-slate-700 text-teal-300 px-2 py-0.5 rounded border border-teal-500/30 flex items-center gap-1 cursor-pointer transition-all"
                 title="Click to sync offline reports to cloud database"
               >
                 <CloudArrowUp weight="bold" className="text-xs" />
@@ -75,7 +75,7 @@ export default function TopActionBar({
             )}
           </div>
         ) : (
-          <span className="hidden lg:flex items-center gap-1 text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-teal-500/20 text-teal-400 border border-teal-500/40">
+          <span className="hidden lg:flex items-center gap-1 text-[11px] font-mono font-bold px-2 py-0.5 rounded-full bg-teal-500/20 text-teal-300 border border-teal-500/40">
             <CloudCheck weight="fill" className="text-xs" />
             <span>Cloud Connected (FastAPI)</span>
           </span>

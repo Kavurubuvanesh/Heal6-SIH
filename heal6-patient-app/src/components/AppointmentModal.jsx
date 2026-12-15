@@ -225,7 +225,7 @@ export default function AppointmentModal({ isOpen, onClose, data, appointment, a
                           <span>{timeLine}</span>
                         </p>
                       </div>
-                      <span className={`text-[10px] font-extrabold px-2.5 py-1 rounded-lg uppercase tracking-wider self-start sm:self-center ${getStatusBadgeClass(statusUpper)}`}>
+                      <span className={`text-[11px] font-extrabold px-2.5 py-1 rounded-lg uppercase tracking-wider self-start sm:self-center ${getStatusBadgeClass(statusUpper)}`}>
                         {statusUpper}
                       </span>
                     </div>
@@ -290,7 +290,7 @@ export default function AppointmentModal({ isOpen, onClose, data, appointment, a
                         {reschedId === rawId && (
                           <div className="p-3 rounded-xl bg-white border border-teal-200 grid grid-cols-1 sm:grid-cols-3 gap-2 items-end">
                             <div>
-                              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">New Date</label>
+                              <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">New Date</label>
                               <input
                                 type="date"
                                 min={todayIso}
@@ -300,7 +300,7 @@ export default function AppointmentModal({ isOpen, onClose, data, appointment, a
                               />
                             </div>
                             <div>
-                              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">New Time</label>
+                              <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">New Time</label>
                               <select
                                 value={reschedTime}
                                 onChange={(e) => setReschedTime(e.target.value)}

@@ -128,7 +128,7 @@ export default function AiResultsColumn({
           Ready for Fresh Clinic Intake Analysis
         </h3>
         <p className="text-xs text-slate-500 dark:text-slate-400 max-w-xl mx-auto leading-relaxed">
-          Upload or capture today&apos;s foot photograph on the left, enter patient demographics (or link an existing patient for a follow-up visit), toggle clinical exam findings, and run <span className="font-bold text-[#12464e] dark:text-[#aceba7]">Execute SOTA SINBAD Analysis</span> to generate live wound telemetry.
+          Upload or capture today&apos;s foot photograph on the left, enter patient demographics (or link an existing patient for a follow-up visit), toggle clinical exam findings, and run <span className="font-bold text-[#12464e] dark:text-[#aceba7]">Run SINBAD Wound Analysis</span> to generate a live wound assessment.
         </p>
       </div>
     )
@@ -143,7 +143,7 @@ export default function AiResultsColumn({
             <Sparkles className="w-5 h-5" />
           </div>
           <h3 className="text-lg font-serif-luxury font-bold text-slate-900 dark:text-white tracking-wide">
-            AI Diagnostic Telemetry
+            Clinical AI Diagnostics
           </h3>
         </div>
 

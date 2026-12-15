@@ -37,6 +37,7 @@ if "DATABASE_URL" not in os.environ:
 from app.main import app
 from app.core.security import create_access_token
 from app.core.database import init_db, AsyncSessionLocal, engine as _fhir_engine
+from app.db.patient_db import init_patient_db
 from app.crud.crud_patient import get_patient_by_id
 from app.api.routes_patients import add_or_update_patient_in_db
 from app.crud.crud_assessment import get_patient_latest_assessment
@@ -169,6 +170,7 @@ async def test_fhir_bundle_serializer():
 async def test_fhir_endpoints():
     """Test all FastAPI FHIR R4 HTTP endpoints."""
     await init_db()
+    init_patient_db()
     async with AsyncSessionLocal() as db:
         await add_or_update_patient_in_db(db, TEST_PATIENT_PAYLOAD)
 

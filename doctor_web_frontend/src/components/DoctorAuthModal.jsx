@@ -223,7 +223,7 @@ export default function DoctorAuthModal({ isOpen, onClose, onLoginSuccess, notic
           <Heal6Logo size="large" className="my-0.5" />
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-2">
             {authMode === 'signin'
-              ? 'Enter your verified clinical credentials to access patient telemetry'
+              ? 'Enter your verified clinical credentials to access patient records'
               : 'Clinician onboarding requires a clinic invite code & medical license'}
           </p>
         </div>

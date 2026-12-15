@@ -461,7 +461,7 @@ export default function ClinicalFormCard({
           ) : (
             <>
               <Sparkles className="w-4 h-4 text-[#12464e]" />
-              <span className="font-bold text-[#12464e]">Execute SOTA SINBAD Analysis</span>
+              <span className="font-bold text-[#12464e]">Run SINBAD Wound Analysis</span>
               <ArrowRight className="w-4 h-4 ml-1 text-[#12464e]" />
             </>
           )}

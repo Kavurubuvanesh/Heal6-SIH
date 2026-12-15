@@ -39,7 +39,7 @@ export const AnalysisLoadingScreen = ({ route, navigation }: Props) => {
     lastLocationRef.current = location;
     setStep(2);
     try {
-      console.log('⚡ [SCREENING] Submitting foot image to live AI backend...');
+      if (__DEV__) console.log('⚡ [SCREENING] Submitting foot image to live AI backend...');
       const result: SinbadResponse = await ScreeningService.submit({
         patientIdentifier: patientId,
         image: { uri: imageUri, type: 'image/jpeg', name: 'foot_scan.jpg' },
@@ -50,7 +50,7 @@ export const AnalysisLoadingScreen = ({ route, navigation }: Props) => {
         idempotencyKey: idempotencyKeyRef.current,
         onUploadProgress: (pct) => setUploadPct(pct),
       });
-      console.log('✅ [SCREENING] Live ML pipeline result received:', result.reportNumber, result.aiDiagnostics?.task1Classification);
+      if (__DEV__) console.log('✅ [SCREENING] Live ML pipeline result received:', result.reportNumber, result.aiDiagnostics?.task1Classification);
       setStep(3);
 
       const record: PatientRecord = {
@@ -419,7 +419,7 @@ const styles = StyleSheet.create({
   stepText: { fontSize: 13, fontWeight: '700', color: Colors.textMuted },
   stepTextDone: { color: Colors.success },
   stepTextActive: { color: Colors.primaryTeal, fontWeight: '800' },
-  stepSubText: { fontSize: 10, color: Colors.primaryTeal, marginTop: 2 },
+  stepSubText: { fontSize: 11.5, color: Colors.primaryTeal, marginTop: 2 },
   footNote: {
     marginTop: 20,
     fontSize: 11,

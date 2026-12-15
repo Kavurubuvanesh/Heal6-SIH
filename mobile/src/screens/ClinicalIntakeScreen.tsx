@@ -245,7 +245,7 @@ const styles = StyleSheet.create({
   progressTrack: { height: 6, backgroundColor: '#E2E8F0', borderRadius: 4, overflow: 'hidden', marginBottom: 8 },
   progressFill: { height: 6, backgroundColor: Colors.primaryTeal, borderRadius: 4 },
   progressLabels: { flexDirection: 'row', justifyContent: 'space-between' },
-  progressStepDone: { fontSize: 10, fontWeight: '700', color: Colors.success },
-  progressStepActive: { fontSize: 10, fontWeight: '900', color: Colors.primaryTeal },
-  progressStepNext: { fontSize: 10, fontWeight: '600', color: Colors.textMuted },
+  progressStepDone: { fontSize: 11.5, fontWeight: '700', color: Colors.success },
+  progressStepActive: { fontSize: 11.5, fontWeight: '900', color: Colors.primaryTeal },
+  progressStepNext: { fontSize: 11.5, fontWeight: '600', color: Colors.textMuted },
 });

@@ -388,7 +388,7 @@ export const HomeScreen = ({ navigation }: Props) => {
               {syncingPending ? (
                 <ActivityIndicator size="small" color={Colors.white} />
               ) : (
-                <Text style={styles.pendingSyncBtnText}>Sync Now</Text>
+                <Text style={styles.pendingSyncBtnText}>{t.syncNow || 'Sync Now'}</Text>
               )}
             </TouchableOpacity>
           </View>
@@ -429,7 +429,7 @@ export const HomeScreen = ({ navigation }: Props) => {
                 activeOpacity={0.85}
               >
                 <Ionicons name="calendar-outline" size={15} color={Colors.white} />
-                <Text style={styles.referralActionText}>Request Priority Consultation</Text>
+                <Text style={styles.referralActionText}>{t.priorityConsultation || 'Request Priority Consultation'}</Text>
                 <Ionicons name="chevron-forward" size={14} color={Colors.white} />
               </TouchableOpacity>
             </View>
@@ -453,9 +453,9 @@ export const HomeScreen = ({ navigation }: Props) => {
                   <Ionicons name="pulse" size={14} color="#38BDF8" />
                 </View>
                 <View>
-                  <Text style={styles.dnaCategory}>FOOT HEALTH DNA</Text>
+                  <Text style={styles.dnaCategory}>{t.footHealthSummary || 'FOOT HEALTH SUMMARY'}</Text>
                   <Text style={styles.dnaScanDate}>
-                    {latest ? `Last scan ${scanTimeFormatted}` : 'Awaiting first scan'}
+                    {latest ? `${t.lastScanLabel || 'Last scan'} ${scanTimeFormatted}` : (t.awaitingFirstScan || 'Awaiting first scan')}
                   </Text>
                 </View>
               </View>
@@ -475,15 +475,15 @@ export const HomeScreen = ({ navigation }: Props) => {
                     <Text style={styles.dnaScoreUnit}>/100</Text>
                   </View>
                 </View>
-                <Text style={styles.dnaRingLabel}>Health Score</Text>
+                <Text style={styles.dnaRingLabel}>{t.healthScoreLabel || 'Health Score'}</Text>
               </Animated.View>
 
               <View style={styles.dnaTissueWrap}>
-                <Text style={styles.dnaTissueTitle}>TISSUE COMPOSITION</Text>
+                <Text style={styles.dnaTissueTitle}>{t.woundTissueComposition || 'TISSUE COMPOSITION'}</Text>
                 {[
-                  { label: latest && !isWoundDetected ? 'Intact Skin' : 'Granulation', value: tissueBreakdown.granulation, color: '#10B981' },
-                  { label: 'Slough', value: tissueBreakdown.slough, color: '#F59E0B' },
-                  { label: 'Necrotic', value: tissueBreakdown.necrotic, color: '#EF4444' },
+                  { label: latest && !isWoundDetected ? (t.intactSkinLabel || 'Intact Skin') : (t.granulation || 'Granulation'), value: tissueBreakdown.granulation, color: '#10B981' },
+                  { label: t.slough || 'Slough', value: tissueBreakdown.slough, color: '#F59E0B' },
+                  { label: t.necrotic || 'Necrotic', value: tissueBreakdown.necrotic, color: '#EF4444' },
                 ].map((row) => (
                   <View key={row.label} style={styles.tissueRow}>
                     <Text style={styles.tissueRowLabel}>{row.label}</Text>
@@ -498,23 +498,23 @@ export const HomeScreen = ({ navigation }: Props) => {
 
             <View style={styles.dnaBottomRow}>
               <View style={styles.dnaMetric}>
-                <Text style={styles.dnaMetricLabel}>Wound Area</Text>
+                <Text style={styles.dnaMetricLabel}>{t.woundAreaLabel || 'Wound Area'}</Text>
                 <Text style={[styles.dnaMetricVal, { color: isWoundDetected ? '#F87171' : '#34D399' }]}>
                   {latest ? (isWoundDetected ? `${calculatedArea.toFixed(1)} cm²` : '0.0 cm²') : '—'}
                 </Text>
               </View>
               <View style={styles.dnaMetricDivider} />
               <View style={styles.dnaMetric}>
-                <Text style={styles.dnaMetricLabel}>Infection Risk</Text>
+                <Text style={styles.dnaMetricLabel}>{t.infectionSignalLabel || 'Infection Signal'}</Text>
                 <Text style={[styles.dnaMetricVal, { color: infectionRisk > 40 ? '#F87171' : infectionRisk > 20 ? '#FBBF24' : '#34D399' }]}>
                   {latest ? `${infectionRisk}%` : '—'}
                 </Text>
               </View>
               <View style={styles.dnaMetricDivider} />
               <View style={styles.dnaMetric}>
-                <Text style={styles.dnaMetricLabel}>Dermal Status</Text>
+                <Text style={styles.dnaMetricLabel}>{t.skinStatusLabel || 'Skin Status'}</Text>
                 <Text style={[styles.dnaMetricVal, { color: isWoundDetected ? '#F87171' : '#34D399' }]}>
-                  {latest ? (isWoundDetected ? 'Compromised' : 'Intact') : 'Awaiting Scan'}
+                  {latest ? (isWoundDetected ? (t.ulcerFlaggedLabel || 'Needs Check') : (t.intactSkinLabel || 'Intact')) : (t.awaitingFirstScan || 'Awaiting Scan')}
                 </Text>
               </View>
             </View>
@@ -530,15 +530,15 @@ export const HomeScreen = ({ navigation }: Props) => {
                 size={13}
                 color={riskColor}
               />
-              <Text style={[styles.riskEngineTitleText, { color: riskColor }]}>CLINICAL RISK ENGINE</Text>
+              <Text style={[styles.riskEngineTitleText, { color: riskColor }]}>{(t.riskLevelTitle || 'RISK LEVEL').toUpperCase()}</Text>
             </View>
-            <Text style={styles.riskEngineProtocol}>SINBAD Protocol v2.1</Text>
+            <Text style={styles.riskEngineProtocol}>SINBAD (0–6)</Text>
           </View>
 
           <View style={styles.riskScoreRow}>
             <View>
               <Text style={[styles.riskBigScore, { color: riskColor }]}>{sinbadScore !== null ? sinbadScore : '—'}</Text>
-              <Text style={styles.riskBigScoreSub}>{sinbadScore !== null ? 'out of 6 points' : 'No scan recorded'}</Text>
+              <Text style={styles.riskBigScoreSub}>{sinbadScore !== null ? (t.outOfSixPoints || 'out of 6 points') : (t.noScanRecorded || 'No scan recorded')}</Text>
             </View>
             <View style={{ flex: 1, paddingLeft: 16 }}>
               <Text style={[styles.riskUrgencyLabel, { color: riskColor }]}>
@@ -546,12 +546,12 @@ export const HomeScreen = ({ navigation }: Props) => {
               </Text>
               <Text style={styles.riskUrgencyDesc}>
                 {!latest
-                  ? 'No active screening on file. Capture a calibrated foot scan to determine objective SINBAD risk staging.'
-                  : sinbadScore === 0
-                    ? 'Routine surveillance. Continue daily foot care protocol.'
-                    : (sinbadScore ?? 0) <= 2
-                      ? 'Elevated markers detected. Physician monitoring advised.'
-                      : 'Urgent clinical review required. Escalate immediately.'}
+                  ? 'No screening on file yet. Take a quick foot photo to check your foot health.'
+                  : (sinbadScore ?? 0) <= 1
+                    ? (t.keepRoutine || 'Routine surveillance. Continue daily foot care protocol.')
+                    : (sinbadScore ?? 0) <= 3
+                      ? (t.moderateRiskDesc || 'Elevated markers detected. Physician monitoring advised.')
+                      : (t.urgentRiskDesc || 'Urgent clinical review required. Escalate immediately.')}
               </Text>
             </View>
           </View>
@@ -631,8 +631,8 @@ export const HomeScreen = ({ navigation }: Props) => {
             <View style={[styles.riskProgressFill, { width: `${sinbadScore !== null ? ((sinbadScore / 6) * 100) : 0}%` as any, backgroundColor: riskColor }]} />
           </View>
           <View style={styles.riskProgressLabels}>
-            <Text style={styles.riskProgressLabelText}>Low Risk</Text>
-            <Text style={styles.riskProgressLabelText}>High Risk</Text>
+            <Text style={styles.riskProgressLabelText}>{t.lowRisk || 'Low Risk'}</Text>
+            <Text style={styles.riskProgressLabelText}>{t.highRisk || 'High Risk'}</Text>
           </View>
         </View>
 
@@ -713,16 +713,16 @@ export const HomeScreen = ({ navigation }: Props) => {
             <View style={styles.triageQueueHeader}>
               <View style={styles.triageQueuePulseWrap}>
                 <View style={styles.triageQueuePulseDot} />
-                <Text style={styles.triageQueueBadgeText}>IN CLINICAL TRIAGE QUEUE</Text>
+                <Text style={styles.triageQueueBadgeText}>{t.inClinicQueue || 'IN CLINIC REVIEW QUEUE'}</Text>
               </View>
               <Text style={styles.triageQueueReportId}>
                 #{latest.reportNumber || (latest.id ? String(latest.id).slice(0, 8).toUpperCase() : 'SCAN')}
               </Text>
             </View>
 
-            <Text style={styles.triageQueueTitle}>Awaiting Specialist Sign-off</Text>
+            <Text style={styles.triageQueueTitle}>{t.awaitingDoctorTitle || 'Awaiting Doctor Review'}</Text>
             <Text style={styles.triageQueueDesc}>
-              Your foot scan & SINBAD telemetry have been forwarded to the hospital clinical queue. An attending physician will review your biomarkers and issue verified directives.
+              {t.awaitingDoctorDesc || 'Your foot photo and symptom check have been sent to your clinic. A doctor will review your report and share your care plan.'}
             </Text>
 
             <View style={styles.queueTimelineRow}>
@@ -759,7 +759,7 @@ export const HomeScreen = ({ navigation }: Props) => {
               activeOpacity={0.85}
             >
               <Ionicons name="calendar-outline" size={15} color={Colors.primaryTeal} />
-              <Text style={styles.queueConsultBtnText}>Request Priority Consultation</Text>
+              <Text style={styles.queueConsultBtnText}>{t.priorityConsultation || 'Request Priority Consultation'}</Text>
               <Ionicons name="chevron-forward" size={14} color={Colors.primaryTeal} />
             </TouchableOpacity>
           </LinearGradient>
@@ -1197,8 +1197,8 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: 'rgba(56, 189, 248, 0.25)',
   },
-  dnaCategory: { fontSize: 9.5, fontWeight: '800', color: '#94A3B8', letterSpacing: 1.5 },
-  dnaScanDate: { fontSize: 11, fontWeight: '600', color: '#475569', marginTop: 1 },
+  dnaCategory: { fontSize: 11.5, fontWeight: '800', color: '#CBD5E1', letterSpacing: 1.1 },
+  dnaScanDate: { fontSize: 12, fontWeight: '600', color: '#94A3B8', marginTop: 2 },
   dnaStatusPill: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1209,7 +1209,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
   },
   dnaStatusDot: { width: 6, height: 6, borderRadius: 3 },
-  dnaStatusText: { fontSize: 11, fontWeight: '800' },
+  dnaStatusText: { fontSize: 12, fontWeight: '800' },
   dnaMainRow: { flexDirection: 'row', alignItems: 'center', gap: 16, marginBottom: 16 },
   dnaRingWrap: { alignItems: 'center', gap: 6 },
   dnaRingOuter: {
@@ -1234,27 +1234,27 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(0,0,0,0.15)',
   },
   dnaScoreVal: { fontSize: 28, fontWeight: '900', lineHeight: 30 },
-  dnaScoreUnit: { fontSize: 10, color: '#64748B', fontWeight: '700' },
-  dnaRingLabel: { fontSize: 9.5, fontWeight: '700', color: '#94A3B8', letterSpacing: 0.3 },
+  dnaScoreUnit: { fontSize: 11.5, color: '#CBD5E1', fontWeight: '700' },
+  dnaRingLabel: { fontSize: 11.5, fontWeight: '700', color: '#CBD5E1', letterSpacing: 0.3 },
   dnaTissueWrap: { flex: 1, gap: 7 },
-  dnaTissueTitle: { fontSize: 8.5, fontWeight: '800', color: '#64748B', letterSpacing: 1, marginBottom: 2 },
+  dnaTissueTitle: { fontSize: 11, fontWeight: '800', color: '#CBD5E1', letterSpacing: 0.8, marginBottom: 2 },
   tissueRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  tissueRowLabel: { width: 76, fontSize: 10, fontWeight: '700', color: '#94A3B8' },
-  tissueTrack: { flex: 1, height: 6, backgroundColor: 'rgba(255,255,255,0.08)', borderRadius: 3, overflow: 'hidden' },
+  tissueRowLabel: { width: 84, fontSize: 11.5, fontWeight: '700', color: '#E2E8F0' },
+  tissueTrack: { flex: 1, height: 6, backgroundColor: 'rgba(255,255,255,0.12)', borderRadius: 3, overflow: 'hidden' },
   tissueFill: { height: 6, borderRadius: 3 },
-  tissueRowVal: { width: 32, fontSize: 10, fontWeight: '900', textAlign: 'right' },
+  tissueRowVal: { width: 38, fontSize: 11.5, fontWeight: '900', textAlign: 'right' },
   dnaBottomRow: {
     flexDirection: 'row',
-    backgroundColor: 'rgba(255,255,255,0.05)',
+    backgroundColor: 'rgba(255,255,255,0.06)',
     borderRadius: 14,
     paddingVertical: 12,
     borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.08)',
+    borderColor: 'rgba(255,255,255,0.1)',
   },
   dnaMetric: { flex: 1, alignItems: 'center' },
-  dnaMetricDivider: { width: 1, backgroundColor: 'rgba(255,255,255,0.08)' },
-  dnaMetricLabel: { fontSize: 9, fontWeight: '800', color: '#475569', letterSpacing: 0.5, marginBottom: 4 },
-  dnaMetricVal: { fontSize: 13, fontWeight: '900' },
+  dnaMetricDivider: { width: 1, backgroundColor: 'rgba(255,255,255,0.1)' },
+  dnaMetricLabel: { fontSize: 11, fontWeight: '800', color: '#CBD5E1', letterSpacing: 0.3, marginBottom: 4 },
+  dnaMetricVal: { fontSize: 13.5, fontWeight: '900' },
   riskEngineCard: {
     backgroundColor: Colors.white,
     borderRadius: 20,
@@ -1277,13 +1277,13 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     borderWidth: 1,
   },
-  riskEngineTitleText: { fontSize: 10, fontWeight: '900', letterSpacing: 0.8 },
-  riskEngineProtocol: { fontSize: 9.5, fontWeight: '700', color: '#94A3B8' },
+  riskEngineTitleText: { fontSize: 11.5, fontWeight: '900', letterSpacing: 0.6 },
+  riskEngineProtocol: { fontSize: 11.5, fontWeight: '700', color: Colors.textSecondary },
   riskScoreRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 16 },
   riskBigScore: { fontSize: 52, fontWeight: '900', lineHeight: 52 },
-  riskBigScoreSub: { fontSize: 10, color: '#94A3B8', fontWeight: '600', marginTop: 2 },
+  riskBigScoreSub: { fontSize: 11.5, color: Colors.textSecondary, fontWeight: '700', marginTop: 2 },
   riskUrgencyLabel: { fontSize: 16, fontWeight: '900', marginBottom: 4 },
-  riskUrgencyDesc: { fontSize: 11, color: '#64748B', lineHeight: 16, fontWeight: '500' },
+  riskUrgencyDesc: { fontSize: 13, color: Colors.textSecondary, lineHeight: 19, fontWeight: '500' },
   sinbadPillarBlock: { flexDirection: 'row', gap: 6, marginBottom: 14 },
   sinbadPillar: { flex: 1, alignItems: 'center', gap: 4 },
   sinbadPillarBar: {
@@ -1294,8 +1294,8 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     shadowOffset: { width: 0, height: 2 },
   },
-  sinbadPillarLetter: { fontSize: 14, fontWeight: '900' },
-  sinbadPillarSubLabel: { fontSize: 8, fontWeight: '700', textAlign: 'center', letterSpacing: -0.2 },
+  sinbadPillarLetter: { fontSize: 15, fontWeight: '900' },
+  sinbadPillarSubLabel: { fontSize: 10.5, fontWeight: '700', textAlign: 'center', letterSpacing: -0.2 },
   riskProgressTrack: {
     height: 6,
     backgroundColor: '#F1F5F9',
@@ -1305,7 +1305,7 @@ const styles = StyleSheet.create({
   },
   riskProgressFill: { height: 6, borderRadius: 3 },
   riskProgressLabels: { flexDirection: 'row', justifyContent: 'space-between' },
-  riskProgressLabelText: { fontSize: 9, fontWeight: '700', color: '#94A3B8' },
+  riskProgressLabelText: { fontSize: 11.5, fontWeight: '700', color: Colors.textSecondary },
   scanBanner: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1382,12 +1382,12 @@ const styles = StyleSheet.create({
   quickCardTitle: {
     color: Colors.textPrimary,
     fontWeight: '800',
-    fontSize: 12,
+    fontSize: 13.5,
   },
   quickCardDesc: {
     color: Colors.textSecondary,
-    fontSize: 10,
-    marginTop: 1,
+    fontSize: 12,
+    marginTop: 2,
   },
   activeCheckbox: {
     width: 22,
@@ -1441,7 +1441,7 @@ const styles = StyleSheet.create({
     backgroundColor: '#CCFBF1',
   },
   symptomSinbadTagText: {
-    fontSize: 9.5,
+    fontSize: 11.5,
     fontWeight: '800',
     color: Colors.textMuted,
     letterSpacing: 0.2,
@@ -1512,7 +1512,7 @@ const styles = StyleSheet.create({
   symptomIconSelected: {
     backgroundColor: '#E0F2FE',
   },
-  symptomDesc: { color: Colors.textSecondary, fontSize: 11, marginTop: 2 },
+  symptomDesc: { color: Colors.textSecondary, fontSize: 12.5, lineHeight: 18, marginTop: 2 },
   triageActionBtn: {
     marginTop: 12,
     backgroundColor: Colors.primaryTeal,
@@ -1542,9 +1542,9 @@ const styles = StyleSheet.create({
   notificationsList: { paddingBottom: 16 },
   notificationCard: { flexDirection: 'row', backgroundColor: '#F8FAFC', borderRadius: 14, padding: 14, marginBottom: 10, borderWidth: 1, borderColor: '#E2E8F0' },
   notifIcon: { width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center', marginRight: 12 },
-  notifTitle: { fontSize: 13, fontWeight: '800', color: Colors.textPrimary },
-  notifBody: { fontSize: 11, color: Colors.textSecondary, lineHeight: 16, marginTop: 3 },
-  notifTime: { fontSize: 10, color: Colors.textMuted, marginTop: 6, fontWeight: '600' },
+  notifTitle: { fontSize: 14, fontWeight: '800', color: Colors.textPrimary },
+  notifBody: { fontSize: 13, color: Colors.textSecondary, lineHeight: 19, marginTop: 3 },
+  notifTime: { fontSize: 11.5, color: Colors.textMuted, marginTop: 6, fontWeight: '600' },
   dismissBtn: { height: 48, borderRadius: 12, backgroundColor: Colors.primaryTeal, alignItems: 'center', justifyContent: 'center', marginTop: 8 },
   dismissBtnText: { color: Colors.white, fontWeight: '800', fontSize: 14 },
   doctorReviewCard: {
@@ -1588,22 +1588,22 @@ const styles = StyleSheet.create({
     borderRadius: 6,
   },
   doctorStatusText: {
-    fontSize: 10,
+    fontSize: 11.5,
     fontWeight: '800',
     color: '#FFFFFF',
     textTransform: 'uppercase',
     letterSpacing: 0.5,
   },
   doctorCardTitle: {
-    fontSize: 14,
+    fontSize: 15,
     fontWeight: '900',
     color: Colors.textPrimary,
     marginBottom: 4,
   },
   doctorCardNotes: {
-    fontSize: 12,
+    fontSize: 13.5,
     color: Colors.textSecondary,
-    lineHeight: 18,
+    lineHeight: 20,
     marginBottom: 10,
   },
   doctorSection: {
@@ -1613,7 +1613,7 @@ const styles = StyleSheet.create({
     paddingTop: 8,
   },
   doctorSectionLabel: {
-    fontSize: 10,
+    fontSize: 11.5,
     fontWeight: '800',
     color: '#0F766E',
     textTransform: 'uppercase',
@@ -1705,27 +1705,27 @@ const styles = StyleSheet.create({
     backgroundColor: '#0284C7',
   },
   triageQueueBadgeText: {
-    fontSize: 9.5,
+    fontSize: 11.5,
     fontWeight: '800',
     color: '#0369A1',
     letterSpacing: 0.4,
   },
   triageQueueReportId: {
-    fontSize: 11,
+    fontSize: 12,
     fontWeight: '800',
     color: Colors.textMuted,
     letterSpacing: 0.5,
   },
   triageQueueTitle: {
-    fontSize: 14,
+    fontSize: 15,
     fontWeight: '900',
     color: Colors.textPrimary,
-    marginBottom: 3,
+    marginBottom: 4,
   },
   triageQueueDesc: {
-    fontSize: 11.5,
+    fontSize: 13,
     color: Colors.textSecondary,
-    lineHeight: 16,
+    lineHeight: 19,
     marginBottom: 12,
   },
   queueTimelineRow: {
@@ -1765,7 +1765,7 @@ const styles = StyleSheet.create({
     borderColor: '#CBD5E1',
   },
   queueStepLabel: {
-    fontSize: 9,
+    fontSize: 11.5,
     fontWeight: '700',
     color: Colors.textSecondary,
   },
@@ -1791,7 +1791,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
   },
   queueConsultBtnText: {
-    fontSize: 11.5,
+    fontSize: 13,
     fontWeight: '800',
     color: Colors.primaryTeal,
     flex: 1,
@@ -1829,31 +1829,31 @@ const styles = StyleSheet.create({
     backgroundColor: '#FEE2E2',
   },
   referralBadgeText: {
-    fontSize: 10,
+    fontSize: 11.5,
     fontWeight: '900',
     color: '#B45309',
     letterSpacing: 0.4,
   },
   referralCode: {
-    fontSize: 10.5,
+    fontSize: 11.5,
     fontWeight: '800',
-    color: '#64748B',
+    color: Colors.textSecondary,
   },
   referralDept: {
-    fontSize: 14,
+    fontSize: 15,
     fontWeight: '900',
     color: '#0F172A',
     marginBottom: 2,
   },
   referralMeta: {
-    fontSize: 11,
+    fontSize: 12,
     fontWeight: '600',
-    color: '#64748B',
+    color: Colors.textSecondary,
     marginBottom: 6,
   },
   referralNotes: {
-    fontSize: 12,
-    lineHeight: 17,
+    fontSize: 13.5,
+    lineHeight: 19,
     color: '#334155',
     marginBottom: 10,
   },

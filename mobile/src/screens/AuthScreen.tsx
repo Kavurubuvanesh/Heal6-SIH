@@ -917,7 +917,7 @@ const styles = StyleSheet.create({
   },
   googleG: { color: '#4285F4', fontWeight: '900', fontSize: 20, marginRight: 10 },
   googleText: { color: Colors.textPrimary, fontWeight: '700', fontSize: 14 },
-  disclaimer: { color: Colors.textMuted, fontSize: 10, lineHeight: 14, textAlign: 'center', marginTop: 16 },
+  disclaimer: { color: Colors.textMuted, fontSize: 11.5, lineHeight: 16, textAlign: 'center', marginTop: 16 },
   langSwitcherRow: {
     flexDirection: 'row',
     justifyContent: 'center',

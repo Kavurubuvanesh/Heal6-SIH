@@ -134,16 +134,16 @@ export default function HealingTracker({ currentArea = 0, healingEstimateText = 
     return (
       <div className="bg-[#111315] rounded-2xl p-6 text-white border border-[#2a2d32] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <span className="inline-block text-[10px] font-bold uppercase tracking-wider text-emerald-400 bg-emerald-500/10 border border-emerald-500/30 px-2.5 py-0.5 rounded-full mb-2">
+          <span className="inline-block text-[11px] font-bold uppercase tracking-wider text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 px-2.5 py-0.5 rounded-full mb-2">
             No Open Ulcer Area Measured
           </span>
           <h2 className="text-lg font-semibold text-white">Longitudinal Healing Curve Not Applicable</h2>
-          <p className="text-xs text-gray-400 mt-1">
+          <p className="text-xs text-slate-300 mt-1">
             No active ulcerative surface area (0.0 cm²) was segmented on this scan. Continue preventive foot checks and physician follow-ups.
           </p>
         </div>
         <div className="text-right shrink-0">
-          <p className="text-[11px] text-gray-400 font-semibold uppercase tracking-widest">Measured Area</p>
+          <p className="text-[11px] text-slate-300 font-semibold uppercase tracking-widest">Measured Area</p>
           <p className="text-xl font-bold text-emerald-400">0.0 cm²</p>
         </div>
       </div>
@@ -155,11 +155,11 @@ export default function HealingTracker({ currentArea = 0, healingEstimateText = 
       <div className="flex flex-wrap items-start justify-between gap-3 mb-8">
         <div>
           <h2 className="text-[22px] font-normal tracking-wide text-white">Illustrative Guided Recovery Reference</h2>
-          <p className="text-xs text-gray-400 mt-1">
+          <p className="text-xs text-slate-300 mt-1">
             Educational benchmark curve with consistent clinical care and offloading — <strong className="text-amber-300">not measured longitudinal scan history</strong>.
           </p>
         </div>
-        <span className="text-[10px] font-bold uppercase tracking-wider px-2.5 py-1 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30">
+        <span className="text-[11px] font-bold uppercase tracking-wider px-2.5 py-1 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30">
           Educational Model Only
         </span>
       </div>
@@ -169,18 +169,18 @@ export default function HealingTracker({ currentArea = 0, healingEstimateText = 
       </div>
 
       <div className="flex flex-col md:flex-row md:items-center justify-between mt-10 pt-6 border-t border-[#2a2d32] gap-6">
-        <p className="text-xs text-gray-400 max-w-md leading-relaxed">
+        <p className="text-xs text-slate-300 max-w-md leading-relaxed">
           Actual wound recovery depends on blood sugar control, vascular circulation, pressure offloading, and clinician-supervised follow-ups.
         </p>
 
         <div className="flex items-center gap-10">
           <div className="text-center">
-            <p className="text-[11px] text-gray-400 font-semibold uppercase tracking-widest mb-1.5">Current Status</p>
+            <p className="text-[11px] text-slate-300 font-semibold uppercase tracking-widest mb-1.5">Current Status</p>
             <p className="text-[17px] font-bold text-white">{status}</p>
           </div>
           <div className="w-px h-10 bg-[#2a2d32]"></div>
           <div className="text-center">
-            <p className="text-[11px] text-gray-400 font-semibold uppercase tracking-widest mb-1.5">Current Area</p>
+            <p className="text-[11px] text-slate-300 font-semibold uppercase tracking-widest mb-1.5">Current Area</p>
             <p className="text-[17px] font-bold text-teal-400">{currentAreaText}</p>
           </div>
         </div>

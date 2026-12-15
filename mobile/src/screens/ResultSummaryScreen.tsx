@@ -793,7 +793,7 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
               <Text style={[styles.sectionTitle, { color: isStat ? '#B91C1C' : '#B45309', marginBottom: 0 }]}>
                 Vascular Specialist Directive ({String(ref.priority || 'EXPEDITED').toUpperCase()})
               </Text>
-              <Text style={{ fontSize: 10.5, fontWeight: '800', color: '#64748B' }}>{ref.referralCode}</Text>
+              <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#475569' }}>{ref.referralCode}</Text>
             </View>
             <Text style={{ fontSize: 13.5, fontWeight: '800', color: '#0F172A', marginTop: 6 }}>
               {ref.departmentLabel}
@@ -910,16 +910,16 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
           <View style={styles.triagePendingHeader}>
             <View style={styles.triagePendingBadge}>
               <View style={styles.pulseDotBlue} />
-              <Text style={styles.triagePendingBadgeText}>CLINICAL REVIEW QUEUE</Text>
+              <Text style={styles.triagePendingBadgeText}>{t.inClinicQueue || 'IN CLINIC QUEUE'}</Text>
             </View>
             <Text style={styles.triagePendingReportId}>
               #{response?.reportNumber || (response?.assessmentId ? String(response.assessmentId).slice(0, 8).toUpperCase() : 'ACTIVE')}
             </Text>
           </View>
 
-          <Text style={styles.triagePendingTitle}>Awaiting Attending Physician Review</Text>
+          <Text style={styles.triagePendingTitle}>{t.awaitingDoctorTitle || 'Awaiting Attending Doctor Review'}</Text>
           <Text style={styles.triagePendingDesc}>
-            Your automated SINBAD telemetry and wound scan are in the doctor triage queue. Your attending clinician will review this assessment and provide custom directives.
+            {t.awaitingDoctorDesc || 'Your foot scan and wound summary are in the doctor review queue. Your clinician will review this report and add your care plan.'}
           </Text>
 
           <View style={styles.triagePendingTimeline}>
@@ -988,7 +988,7 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
         >
           <Ionicons name="code-slash-outline" size={18} color="#0284C7" />
           <Text style={[styles.outlineText, { color: '#0284C7' }]}>
-            {exportingFhir ? 'Exporting FHIR R4...' : 'Export HL7 FHIR R4 Bundle'}
+            {exportingFhir ? 'Exporting Summary...' : (t.exportFhirBtn || 'Export Medical Summary (FHIR)')}
           </Text>
         </TouchableOpacity>
       )}
@@ -1009,8 +1009,8 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
             {requestingReverify
               ? 'Sending Re-Verification Request...'
               : reverifySent
-              ? 'Re-Verification Requested — Awaiting Doctor'
-              : 'Request Physician Re-Verification'}
+              ? (t.reverifyPendingBtn || 'Re-Review Requested — Waiting for Doctor')
+              : (t.requestReverifyBtn || 'Request Doctor Re-Review')}
           </Text>
         </TouchableOpacity>
       )}
@@ -1184,7 +1184,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     marginBottom: 8,
   },
-  reportLabel: { fontSize: 9, fontWeight: '900', color: Colors.textMuted, letterSpacing: 1 },
+  reportLabel: { fontSize: 11, fontWeight: '900', color: Colors.textMuted, letterSpacing: 0.8 },
   reportNumber: { fontSize: 17, fontWeight: '900', color: Colors.primaryTeal, marginTop: 2 },
   dateLabel: { fontSize: 12, fontWeight: '600', color: Colors.textSecondary },
   offline: {
@@ -1269,7 +1269,7 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
     borderRadius: 8,
   },
-  arucoText: { fontSize: 10, fontWeight: '700', color: Colors.success },
+  arucoText: { fontSize: 11.5, fontWeight: '700', color: Colors.success },
   image: { width: '100%', height: 250, borderRadius: 12, backgroundColor: '#EEF2F4' },
   placeholderImage: {
     alignItems: 'center',
@@ -1296,7 +1296,7 @@ const styles = StyleSheet.create({
   tissueDot: { width: 10, height: 10, borderRadius: 5, marginTop: 4, marginRight: 6 },
   tissueTitle: { fontSize: 11, fontWeight: '700', color: Colors.textPrimary },
   tissuePercent: { fontSize: 16, fontWeight: '900', color: Colors.textPrimary, marginTop: 1 },
-  tissueDesc: { fontSize: 9, color: Colors.textMuted, marginTop: 1 },
+  tissueDesc: { fontSize: 11, color: Colors.textMuted, marginTop: 1 },
   dataRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
@@ -1320,10 +1320,10 @@ const styles = StyleSheet.create({
   sinbadBadge: { paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6 },
   sinbadBadgeActive: { backgroundColor: '#FEE2E2' },
   sinbadBadgeZero: { backgroundColor: '#E2E8F0' },
-  sinbadBadgeText: { fontSize: 10, fontWeight: '900' },
+  sinbadBadgeText: { fontSize: 11.5, fontWeight: '900' },
   sinbadActiveText: { color: '#DC2626' },
   sinbadZeroText: { color: '#64748B' },
-  sinbadDesc: { fontSize: 10, color: Colors.textSecondary, marginTop: 4 },
+  sinbadDesc: { fontSize: 11.5, color: Colors.textSecondary, marginTop: 4 },
   findingRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 6, marginBottom: 6 },
   findingText: { fontSize: 12, color: Colors.textPrimary, lineHeight: 18, flex: 1 },
   actionHeader: { flexDirection: 'row', alignItems: 'center', marginBottom: 8 },
@@ -1390,9 +1390,9 @@ const styles = StyleSheet.create({
   },
   disclaimerText: {
     flex: 1,
-    fontSize: 10,
+    fontSize: 11.5,
     color: Colors.textSecondary,
-    lineHeight: 15,
+    lineHeight: 16,
     marginLeft: 8,
   },
   syncBadge: {
@@ -1414,7 +1414,7 @@ const styles = StyleSheet.create({
     borderColor: '#BBF7D0',
   },
   syncBadgeText: {
-    fontSize: 9,
+    fontSize: 11,
     fontWeight: '800',
   },
   syncBadgeTextLocal: {
@@ -1447,7 +1447,7 @@ const styles = StyleSheet.create({
     borderColor: Colors.primaryTeal,
   },
   maskToggleText: {
-    fontSize: 10,
+    fontSize: 11.5,
     fontWeight: '800',
     color: Colors.primaryTeal,
   },
@@ -1473,7 +1473,7 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgb(250, 117, 106)',
   },
   maskLegendText: {
-    fontSize: 10,
+    fontSize: 11.5,
     fontWeight: '700',
     color: '#F8FAFC',
   },
@@ -1489,7 +1489,7 @@ const styles = StyleSheet.create({
     borderColor: '#BAE6FD',
   },
   metrologyBadgeText: {
-    fontSize: 10,
+    fontSize: 11.5,
     fontWeight: '800',
     color: '#0369A1',
   },
@@ -1514,7 +1514,7 @@ const styles = StyleSheet.create({
     color: Colors.primaryTeal,
   },
   metricLabel: {
-    fontSize: 10,
+    fontSize: 11.5,
     fontWeight: '700',
     color: Colors.textSecondary,
     marginTop: 2,
@@ -1541,7 +1541,7 @@ const styles = StyleSheet.create({
     color: Colors.primaryTeal,
   },
   healingStatLabel: {
-    fontSize: 10,
+    fontSize: 11.5,
     fontWeight: '700',
     color: Colors.textSecondary,
     marginTop: 2,
@@ -1575,7 +1575,7 @@ const styles = StyleSheet.create({
     borderRadius: 4,
   },
   legendText: {
-    fontSize: 10,
+    fontSize: 11.5,
     fontWeight: '700',
     color: Colors.textSecondary,
   },
@@ -1620,7 +1620,7 @@ const styles = StyleSheet.create({
     borderRadius: 6,
   },
   doctorStatusText: {
-    fontSize: 10,
+    fontSize: 11,
     fontWeight: '800',
     color: '#FFFFFF',
     textTransform: 'uppercase',
@@ -1645,11 +1645,11 @@ const styles = StyleSheet.create({
     paddingTop: 8,
   },
   doctorSectionLabel: {
-    fontSize: 10,
+    fontSize: 11.5,
     fontWeight: '800',
     color: '#0F766E',
     textTransform: 'uppercase',
-    letterSpacing: 0.5,
+    letterSpacing: 0.4,
     marginBottom: 6,
   },
   medsChipsRow: {
@@ -1739,10 +1739,10 @@ const styles = StyleSheet.create({
     backgroundColor: '#0284C7',
   },
   triagePendingBadgeText: {
-    fontSize: 9.5,
+    fontSize: 11,
     fontWeight: '800',
     color: '#0369A1',
-    letterSpacing: 0.4,
+    letterSpacing: 0.3,
   },
   triagePendingReportId: {
     fontSize: 11,
@@ -1798,7 +1798,7 @@ const styles = StyleSheet.create({
     borderColor: '#CBD5E1',
   },
   timelineStepLabel: {
-    fontSize: 9,
+    fontSize: 11,
     fontWeight: '700',
     color: Colors.textSecondary,
   },

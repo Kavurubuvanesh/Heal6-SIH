@@ -314,28 +314,28 @@ export default function ReportModal({
           {/* Patient Identification Strip */}
           <div className="bg-[#f6faf7] dark:bg-[#131d17] p-4 rounded-2xl border border-[#12464e]/12 dark:border-[#223229] grid grid-cols-2 sm:grid-cols-5 gap-3.5 items-center">
             <div>
-              <span className="text-[10px] uppercase tracking-wider font-bold text-slate-400">Patient</span>
+              <span className="text-[11px] uppercase tracking-wider font-bold text-slate-500">Patient</span>
               <p className="font-extrabold text-sm text-slate-900 dark:text-white mt-0.5">{displayName}</p>
             </div>
             <div>
-              <span className="text-[10px] uppercase tracking-wider font-bold text-slate-400">MRN</span>
+              <span className="text-[11px] uppercase tracking-wider font-bold text-slate-500">MRN</span>
               <p className="font-mono font-bold text-slate-800 dark:text-slate-200 mt-0.5">{patient.id || 'N/A'}</p>
             </div>
             <div>
-              <span className="text-[10px] uppercase tracking-wider font-bold text-slate-400">Age / Sex</span>
+              <span className="text-[11px] uppercase tracking-wider font-bold text-slate-500">Age / Sex</span>
               <p className="font-semibold text-slate-800 dark:text-slate-200 mt-0.5">
                 {patient.age ? `${patient.age}y` : 'Adult'} • {patient.gender || 'N/A'}
               </p>
             </div>
             <div>
-              <span className="text-[10px] uppercase tracking-wider font-bold text-slate-400">Glycemic Profile</span>
+              <span className="text-[11px] uppercase tracking-wider font-bold text-slate-500">Glycemic Profile</span>
               <p className="font-bold text-amber-700 dark:text-amber-400 mt-0.5">
                 HbA1c {patient.hba1c || 'Not Recorded'}
               </p>
             </div>
             <div className="sm:text-right">
-              <span className="text-[10px] uppercase tracking-wider font-bold text-slate-400 block mb-1">Status</span>
-              <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[10.5px] font-bold border ${severityBadgeClass}`}>
+              <span className="text-[11px] uppercase tracking-wider font-bold text-slate-500 block mb-1">Status</span>
+              <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${severityBadgeClass}`}>
                 {displayTriage}
               </span>
             </div>

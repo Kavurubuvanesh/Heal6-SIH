@@ -36,7 +36,7 @@ function CircularGauge({ value, color, label, subtitle }) {
       </div>
       <h4 className="text-[11px] font-extrabold text-gray-900 uppercase tracking-wide">{label}</h4>
       {subtitle && (
-        <span className="text-[9px] text-gray-400 font-mono mt-0.5">{subtitle}</span>
+        <span className="text-[11px] text-slate-600 font-mono mt-0.5">{subtitle}</span>
       )}
     </div>
   )
@@ -116,7 +116,7 @@ export default function DiagnosticVisuals({ data, onOpenToolkit }) {
       <section>
         <div className="flex items-center border-b-2 border-heal6-light pb-2 mb-4">
           <ChartDonut weight="fill" className="text-heal6-teal text-xl mr-2" />
-          <h2 className="text-base font-bold text-heal6-dark">AI Diagnostics Telemetry</h2>
+          <h2 className="text-base font-bold text-heal6-dark">Visual Wound Screening Summary</h2>
         </div>
 
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5 mb-4">

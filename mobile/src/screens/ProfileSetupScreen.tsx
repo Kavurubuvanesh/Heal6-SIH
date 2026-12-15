@@ -277,7 +277,7 @@ export const ProfileSetupScreen = ({ navigation }: Props) => {
       />
 
       <Field
-        label="Latest HbA1c (%)"
+        label={t.latestHba1cLabel || 'Latest HbA1c (%)'}
         value={profile.hba1c || ''}
         onChange={(v: string) => update('hba1c', v)}
         placeholder="e.g. 7.4%"

@@ -419,7 +419,7 @@ export default function LandingPage({ onEnterWorkstation, onOpenLegal }) {
           className="grid grid-cols-2 md:grid-cols-4 gap-4 p-5 mt-6 rounded-3xl bg-white/80 dark:bg-[#0c1524]/85 backdrop-blur-xl/70 border border-slate-200/90 dark:border-slate-800 backdrop-blur-xl shadow-md shadow-slate-200/60 dark:shadow-none divide-y md:divide-y-0 md:divide-x divide-slate-200/80 dark:divide-slate-800 w-full transition-all duration-300"
         >
           <motion.div variants={itemVariants} className="flex flex-col p-2 sm:px-4">
-            <span className="text-[11px] font-bold uppercase text-slate-400 dark:text-slate-500">SOTA AI Brain</span>
+            <span className="text-[11px] font-bold uppercase text-slate-500 dark:text-slate-400">Clinical AI Engine</span>
             <span className="text-sm md:text-base font-bold text-slate-900 dark:text-white mt-0.5">UNet++ EfficientNet-B4</span>
             <span className="text-[11px] text-[#0f766e] dark:text-teal-400 font-bold mt-0.5">4-Class Tissue Segmentation</span>
           </motion.div>
@@ -794,7 +794,7 @@ export default function LandingPage({ onEnterWorkstation, onOpenLegal }) {
                 Physician Workstation & Portal
               </h3>
               <p className="text-xs text-slate-600 dark:text-slate-300 mt-2.5 leading-relaxed">
-                Authenticated role-based access for endocrinologists, podiatrists, and vascular surgeons. Priority escalation, telemetry overrides, and 1-click vascular referral tracking.
+                Authenticated role-based access for endocrinologists, podiatrists, and vascular surgeons. Priority escalation, clinical overrides, and 1-click vascular referral tracking.
               </p>
             </div>
             <div className="mt-7 pt-5 border-t border-slate-200/70 dark:border-white/5 flex items-center justify-between">
@@ -954,7 +954,7 @@ export default function LandingPage({ onEnterWorkstation, onOpenLegal }) {
                   <div className="flex flex-col items-end gap-1">
                     <span className="text-[11px] font-mono font-black uppercase tracking-wider text-teal-700 dark:text-teal-300 bg-teal-500/15 dark:bg-teal-950/80 px-3 py-1 rounded-lg border border-teal-500/30 flex items-center gap-1.5 shadow-2xs">
                       <span className="w-1.5 h-1.5 rounded-full bg-teal-500 animate-ping" />
-                      Module 3 • Flagship SOTA Brain
+                      Module 3 • Tissue Segmentation Engine
                     </span>
                   </div>
                 </div>
@@ -995,7 +995,7 @@ export default function LandingPage({ onEnterWorkstation, onOpenLegal }) {
                 <span className="px-3 py-1 rounded-lg bg-teal-500/15 dark:bg-teal-950/70 border border-teal-500/30 text-xs font-mono">
                   UNet++ EfficientNet-B4
                 </span>
-                <span className="font-mono text-xs">4-Class Pixel SOTA</span>
+                <span className="font-mono text-xs">4-Class Tissue Model</span>
               </div>
             </motion.div>
           </motion.div>

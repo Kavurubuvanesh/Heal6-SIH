@@ -11,7 +11,7 @@ export default function ReportFooter({ data, onOpenLegal }) {
       <div className="w-full md:w-1/2">
         <h3 className="font-extrabold text-gray-900 text-lg">Heal6 Screening Support Engine</h3>
         <p className="text-xs text-gray-500 mt-1">Automated Visual Screening Aid (ConvNeXt &amp; UNet++ — Not a Standalone Medical Diagnosis)</p>
-        <p className="text-[10px] text-gray-500 mt-4 leading-relaxed pr-4 border-l-2 border-teal-500 pl-3">
+        <p className="text-[11.5px] text-slate-600 mt-4 leading-relaxed pr-4 border-l-2 border-teal-500 pl-3">
           <strong>Medical Disclaimer:</strong>{' '}
           {data?.verifiedByDoctor
             ? `This screening report has been reviewed by ${data?.reviewingPhysician || 'an attending physician'}. Automated visual measurements (wound area, tissue ratios, and illustrative timelines) remain decision-support estimates and should be correlated with in-person examination.`

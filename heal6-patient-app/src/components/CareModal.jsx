@@ -99,7 +99,7 @@ export default function CareModal({ isOpen, onClose }) {
           <div className="bg-teal-50 border border-teal-100 p-4 rounded-2xl space-y-3">
             <h4 className="font-extrabold text-teal-900 text-xs uppercase tracking-wider flex items-center justify-between">
               <span>General Daily Foot-Care Checklist:</span>
-              <span className="text-[10px] text-teal-700 font-mono">Tap item to check off</span>
+              <span className="text-[11px] text-teal-800 font-mono font-semibold">Tap item to check off</span>
             </h4>
 
             <div className="space-y-2">

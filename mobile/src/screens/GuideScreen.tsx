@@ -65,7 +65,7 @@ export const GuideScreen = () => {
         t.step4Point1 || 'Sit comfortably and rest your foot on a clean, flat surface in a brightly lit room.',
         t.step4Point2 || 'Hold the phone 20–30 cm away, keeping the camera lens parallel to the sole of your foot.',
         t.step4Point3 || 'Place the 25mm Heal6 reference marker flat next to your foot if available, without covering any skin.',
-        'Hold the camera steady and tap Capture once the foot is sharply in focus.',
+        t.step4Point4 || 'Hold the camera steady and tap Capture once the foot is sharply in focus.',
       ],
     },
     {
@@ -152,7 +152,7 @@ const styles = StyleSheet.create({
   content: { paddingHorizontal: 16 },
   headerArea: { paddingVertical: 4 },
   title: { fontSize: 24, fontWeight: '900', color: Colors.textPrimary },
-  lead: { fontSize: 12, color: Colors.textSecondary, lineHeight: 18, marginTop: 4 },
+  lead: { fontSize: 13.5, color: Colors.textSecondary, lineHeight: 20, marginTop: 4 },
   patientOnlyHeaderBadge: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -167,7 +167,7 @@ const styles = StyleSheet.create({
     marginBottom: 8,
   },
   patientOnlyHeaderBadgeText: {
-    fontSize: 11,
+    fontSize: 12,
     fontWeight: '700',
     color: '#0F766E',
   },
@@ -197,9 +197,9 @@ const styles = StyleSheet.create({
     color: Colors.white,
   },
   patientBannerSub: {
-    fontSize: 12,
-    color: 'rgba(255,255,255,0.9)',
-    lineHeight: 16,
+    fontSize: 13,
+    color: 'rgba(255,255,255,0.95)',
+    lineHeight: 19,
     marginTop: 2,
   },
   tipCard: {
@@ -222,7 +222,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   tipStep: {
-    fontSize: 10,
+    fontSize: 12,
     fontWeight: '800',
     textTransform: 'uppercase',
     letterSpacing: 0.6,
@@ -249,9 +249,9 @@ const styles = StyleSheet.create({
   },
   tipBulletText: {
     flex: 1,
-    fontSize: 13,
+    fontSize: 14,
     color: Colors.textSecondary,
-    lineHeight: 19,
+    lineHeight: 21,
   },
 });
 

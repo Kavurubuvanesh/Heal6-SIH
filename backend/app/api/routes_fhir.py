@@ -63,16 +63,21 @@ async def _require_authenticated_fhir_caller(authorization: Optional[str]) -> Di
 
 
 def _fetch_patient_referrals_sync(patient_id: str) -> List[Dict[str, Any]]:
-    rows = fetchall(
-        """
-        SELECT referral_code, department, department_label, priority, clinical_notes,
-               fhir_json, created_at
-        FROM vascular_referrals
-        WHERE LOWER(TRIM(patient_id)) = LOWER(TRIM(?))
-        ORDER BY id DESC LIMIT 20
-        """,
-        (str(patient_id or "").strip(),),
-    )
+    try:
+        rows = fetchall(
+            """
+            SELECT referral_code, department, department_label, priority, clinical_notes,
+                   fhir_json, created_at
+            FROM vascular_referrals
+            WHERE LOWER(TRIM(patient_id)) = LOWER(TRIM(?))
+            ORDER BY id DESC LIMIT 20
+            """,
+            (str(patient_id or "").strip(),),
+        )
+    except Exception as exc:
+        if "vascular_referrals" in str(exc).lower() and ("no such table" in str(exc).lower() or "does not exist" in str(exc).lower()):
+            return []
+        raise
     out: List[Dict[str, Any]] = []
     for r in rows:
         out.append({

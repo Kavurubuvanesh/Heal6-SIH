@@ -903,7 +903,7 @@ export default function WoundDepthVisualizer3D({
             <div className="absolute bottom-24 sm:bottom-16 left-2.5 sm:left-3.5 right-14 sm:right-auto pointer-events-none z-10 flex flex-col gap-1.5">
               <div className="px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-2xl bg-slate-900/85 backdrop-blur-md border border-slate-800 text-white shadow-xl flex flex-wrap items-center gap-2 sm:gap-3 w-fit max-w-full">
                 <div>
-                  <span className="text-[8.5px] sm:text-[9px] font-bold text-slate-400 uppercase tracking-wide block">
+                  <span className="text-[11px] font-bold text-slate-300 uppercase tracking-wide block">
                     {isZeroDepth ? 'Max Surface Depth' : 'Max Crater Depth'}
                   </span>
                   <div className={`text-sm sm:text-base font-black font-mono ${isZeroDepth ? 'text-emerald-400' : 'text-[#f43f5e]'}`}>
@@ -912,14 +912,14 @@ export default function WoundDepthVisualizer3D({
                 </div>
                 <div className="h-5 sm:h-6 w-px bg-slate-700" />
                 <div>
-                  <span className="text-[8.5px] sm:text-[9px] font-bold text-slate-400 uppercase tracking-wide block">Est. Volume</span>
+                  <span className="text-[11px] font-bold text-slate-300 uppercase tracking-wide block">Est. Volume</span>
                   <div className="text-sm sm:text-base font-black font-mono text-teal-400">
                     {Number(woundVolumeCm3).toFixed(2)} cm³
                   </div>
                 </div>
                 <div className="h-5 sm:h-6 w-px bg-slate-700" />
                 <div>
-                  <span className="text-[8.5px] sm:text-[9px] font-bold text-slate-400 uppercase tracking-wide block">Mean Depth</span>
+                  <span className="text-[11px] font-bold text-slate-300 uppercase tracking-wide block">Mean Depth</span>
                   <div className="text-sm sm:text-base font-black font-mono text-amber-400">
                     {Number(meanDepthMm).toFixed(1)} mm
                   </div>

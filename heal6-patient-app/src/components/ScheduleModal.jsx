@@ -198,13 +198,13 @@ export default function ScheduleModal({ isOpen, onClose, onConfirm, data }) {
                         <div className="flex items-center gap-2 flex-wrap">
                           <h4 className="font-extrabold text-slate-900 text-sm">{slot.title}</h4>
                           {slot.fastTrack && (
-                            <span className="text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-rose-600 text-white">
+                            <span className="text-[11px] font-extrabold uppercase px-2 py-0.5 rounded bg-rose-600 text-white">
                               Priority
                             </span>
                           )}
                         </div>
                         <p className="text-xs text-slate-600 mt-0.5">{slot.description}</p>
-                        <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold border mt-2 ${slot.badgeColor}`}>
+                        <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold border mt-2 ${slot.badgeColor}`}>
                           {slot.type}
                         </span>
                       </div>

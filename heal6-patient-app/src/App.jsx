@@ -2178,7 +2178,7 @@ export default function App() {
     return (
       <div className="min-h-screen bg-[#050507] flex flex-col items-center justify-center p-6 text-center">
         <div className="animate-spin rounded-full h-16 w-16 border-t-4 border-b-4 border-teal-500 mb-6 shadow-[0_0_20px_#14b8a6]"></div>
-        <h2 className="text-2xl font-semibold text-white tracking-wide">Analyzing Telemetry...</h2>
+        <h2 className="text-2xl font-semibold text-white tracking-wide">Analyzing Your Foot Photo...</h2>
         <p className="text-teal-400 mt-3 opacity-90 text-sm font-mono max-w-md">{analyzingStatus}</p>
         {isOnline && (
           <button
@@ -2296,7 +2296,7 @@ export default function App() {
                 >
                   <div className="space-y-1">
                     <div className="flex items-center gap-2 flex-wrap">
-                      <span className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full ${isStat ? 'bg-rose-600 text-white' : 'bg-amber-600 text-white'}`}>
+                      <span className={`text-[11px] font-extrabold uppercase px-2.5 py-0.5 rounded-full ${isStat ? 'bg-rose-600 text-white' : 'bg-amber-600 text-white'}`}>
                         Specialist Directive · {String(ref.priority || 'EXPEDITED').toUpperCase()}
                       </span>
                       <span className="text-[11px] font-mono font-bold opacity-75">{ref.referralCode}</span>

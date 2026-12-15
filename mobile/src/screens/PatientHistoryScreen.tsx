@@ -120,11 +120,11 @@ const SparklineChart: React.FC<{
 
 const sparkStyles = StyleSheet.create({
   wrap: { flex: 1, paddingHorizontal: 4 },
-  label: { fontSize: 9, fontWeight: '800', color: '#64748B', letterSpacing: 0.5, marginBottom: 6, textTransform: 'uppercase' },
+  label: { fontSize: 11, fontWeight: '800', color: '#475569', letterSpacing: 0.5, marginBottom: 6, textTransform: 'uppercase' },
   chartRow: { flexDirection: 'row', alignItems: 'flex-end', gap: 4, height: 50, justifyContent: 'center' },
   barWrap: { alignItems: 'center', gap: 2 },
   bar: { width: 10, borderRadius: 3, minHeight: 3 },
-  barVal: { fontSize: 7, fontWeight: '700', color: '#64748B' },
+  barVal: { fontSize: 10.5, fontWeight: '700', color: '#475569' },
 });
 
 // ── Healing Trajectory Analytics Panel ────────────────────────
@@ -245,15 +245,15 @@ const trajStyles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  title: { fontSize: 9.5, fontWeight: '800', color: '#94A3B8', letterSpacing: 1.2 },
-  velocityLabel: { fontSize: 13, fontWeight: '900', marginTop: 1 },
+  title: { fontSize: 11.5, fontWeight: '800', color: '#CBD5E1', letterSpacing: 0.8 },
+  velocityLabel: { fontSize: 13.5, fontWeight: '900', marginTop: 1 },
   badge: {
     paddingHorizontal: 10,
     paddingVertical: 4,
     borderRadius: 8,
     borderWidth: 1,
   },
-  badgeText: { fontSize: 10, fontWeight: '800' },
+  badgeText: { fontSize: 11.5, fontWeight: '800' },
   compareRow: { flexDirection: 'row', alignItems: 'center', gap: 0, marginBottom: 14 },
   compareCard: {
     flex: 1,
@@ -264,14 +264,14 @@ const trajStyles = StyleSheet.create({
     padding: 12,
     alignItems: 'center',
   },
-  compareEpoch: { fontSize: 8, fontWeight: '800', color: '#64748B', letterSpacing: 1, marginBottom: 4 },
+  compareEpoch: { fontSize: 11, fontWeight: '800', color: '#CBD5E1', letterSpacing: 0.6, marginBottom: 4 },
   compareSinbad: { fontSize: 28, fontWeight: '900', color: '#F8FAFC', lineHeight: 30 },
   compareUnit: { fontSize: 14, color: '#64748B', fontWeight: '600' },
-  compareMetric: { fontSize: 8.5, color: '#94A3B8', fontWeight: '700', letterSpacing: 0.5, marginTop: 1 },
+  compareMetric: { fontSize: 11, color: '#CBD5E1', fontWeight: '700', letterSpacing: 0.4, marginTop: 1 },
   compareAreaRow: { flexDirection: 'row', alignItems: 'baseline', gap: 2, marginTop: 6 },
   compareArea: { fontSize: 18, fontWeight: '900', color: '#CBD5E1' },
-  compareAreaUnit: { fontSize: 10, fontWeight: '700', color: '#64748B' },
-  compareDate: { fontSize: 9, color: '#64748B', fontWeight: '600', marginTop: 4 },
+  compareAreaUnit: { fontSize: 11.5, fontWeight: '700', color: '#CBD5E1' },
+  compareDate: { fontSize: 11, color: '#CBD5E1', fontWeight: '600', marginTop: 4 },
   arrowBridge: { width: 56, alignItems: 'center', justifyContent: 'center', gap: 4 },
   arrowLine: { position: 'absolute', left: 0, right: 0, height: 1 },
   arrowCircle: {
@@ -284,7 +284,7 @@ const trajStyles = StyleSheet.create({
     justifyContent: 'center',
   },
   deltaBadges: { alignItems: 'center', gap: 2, marginTop: 4 },
-  deltaVal: { fontSize: 8.5, fontWeight: '900' },
+  deltaVal: { fontSize: 11, fontWeight: '900' },
   sparklinesRow: {
     flexDirection: 'row',
     backgroundColor: 'rgba(255,255,255,0.04)',
@@ -436,7 +436,7 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
       >
         <View style={styles.headerTop}>
           <View style={{ flex: 1, paddingRight: 12 }}>
-            <Text style={styles.title}>Clinical Reports</Text>
+            <Text style={styles.title}>{t.clinicalReportsTitle || 'Clinical Reports'}</Text>
             <Text style={styles.subtitle}>
               {totalScans > 0 ? `${totalScans} screenings · SINBAD avg ${avgSinbad}/6` : 'Every screening generates a unique clinical report'}
             </Text>
@@ -704,7 +704,7 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
                   </View>
                   <View style={styles.metricDivider} />
                   <View style={styles.metricCell}>
-                    <Text style={styles.metricLabel}>WOUND AREA</Text>
+                    <Text style={styles.metricLabel}>{t.woundAreaLabel || 'WOUND AREA'}</Text>
                     <Text style={styles.metricValue}>{areaDisplay}</Text>
                   </View>
                   <View style={styles.metricDivider} />
@@ -877,7 +877,7 @@ const styles = StyleSheet.create({
     elevation: 1,
   },
   statVal: { fontSize: 22, fontWeight: '900', color: '#0F172A' },
-  statLabel: { fontSize: 9.5, fontWeight: '700', color: '#64748B', marginTop: 2, textAlign: 'center' },
+  statLabel: { fontSize: 11.5, fontWeight: '700', color: '#475569', marginTop: 2, textAlign: 'center' },
   // Timeline
   timelineItem: { flexDirection: 'row', marginBottom: 0, minHeight: 80 },
   timelineLeft: { alignItems: 'center', width: 28, paddingTop: 12 },
@@ -910,9 +910,9 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     marginBottom: 8,
   },
-  latestBadgeText: { fontSize: 9, fontWeight: '900', letterSpacing: 0.5 },
+  latestBadgeText: { fontSize: 11, fontWeight: '900', letterSpacing: 0.4 },
   timelineCardRow: { flexDirection: 'row', alignItems: 'center' },
-  timelineDate: { fontSize: 10, color: '#64748B', fontWeight: '600' },
+  timelineDate: { fontSize: 11.5, color: '#475569', fontWeight: '600' },
   timelineReportNo: { fontSize: 12, fontWeight: '900', color: '#0F172A', marginTop: 2 },
   timelineMetrics: { alignItems: 'center', gap: 4 },
   scoreCircle: {
@@ -926,8 +926,8 @@ const styles = StyleSheet.create({
     alignContent: 'center',
   },
   scoreCircleVal: { fontSize: 16, fontWeight: '900' },
-  scoreCircleMax: { fontSize: 9, color: '#94A3B8', fontWeight: '600' },
-  timelineArea: { fontSize: 10, fontWeight: '800' },
+  scoreCircleMax: { fontSize: 11, color: '#475569', fontWeight: '600' },
+  timelineArea: { fontSize: 11.5, fontWeight: '800' },
   // Report Cards
   reportCard: {
     backgroundColor: Colors.white,
@@ -948,7 +948,7 @@ const styles = StyleSheet.create({
   reportNo: { fontSize: 13, fontWeight: '900', color: '#0F172A' },
   reportMetaRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 4 },
   latestPill: { paddingHorizontal: 7, paddingVertical: 2, borderRadius: 6, borderWidth: 1 },
-  latestPillText: { fontSize: 9, fontWeight: '900', letterSpacing: 0.5 },
+  latestPillText: { fontSize: 11, fontWeight: '900', letterSpacing: 0.4 },
   syncBadge: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -960,10 +960,10 @@ const styles = StyleSheet.create({
   },
   syncBadgeLocal: { backgroundColor: '#FEF3C7', borderColor: '#FDE68A' },
   syncBadgeSynced: { backgroundColor: '#DCFCE7', borderColor: '#BBF7D0' },
-  syncBadgeText: { fontSize: 9, fontWeight: '800' },
+  syncBadgeText: { fontSize: 11, fontWeight: '800' },
   syncBadgeTextLocal: { color: '#B45309' },
   syncBadgeTextSynced: { color: '#15803D' },
-  reportDate: { fontSize: 10, color: '#94A3B8', fontWeight: '600' },
+  reportDate: { fontSize: 11.5, color: '#475569', fontWeight: '600' },
   riskBadge: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -973,7 +973,7 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     borderWidth: 1,
   },
-  riskText: { fontSize: 10, fontWeight: '900' },
+  riskText: { fontSize: 11.5, fontWeight: '900' },
   metricsBar: {
     flexDirection: 'row',
     backgroundColor: '#F8FAFC',
@@ -987,12 +987,12 @@ const styles = StyleSheet.create({
   },
   metricCell: { flex: 1, alignItems: 'center' },
   metricDivider: { width: 1, height: 24, backgroundColor: '#E2E8F0' },
-  metricLabel: { fontSize: 8.5, fontWeight: '800', color: '#94A3B8', letterSpacing: 0.5, marginBottom: 3 },
+  metricLabel: { fontSize: 11, fontWeight: '800', color: '#475569', letterSpacing: 0.4, marginBottom: 3 },
   metricValRow: { flexDirection: 'row', alignItems: 'baseline', gap: 3 },
   metricValue: { fontSize: 14, color: '#0F172A', fontWeight: '900' },
-  metricUnit: { fontSize: 10, color: '#94A3B8', fontWeight: '600' },
+  metricUnit: { fontSize: 11.5, color: '#475569', fontWeight: '600' },
   deltaPill: { paddingHorizontal: 5, paddingVertical: 1, borderRadius: 5 },
-  deltaPillText: { fontSize: 9, fontWeight: '900' },
+  deltaPillText: { fontSize: 11, fontWeight: '900' },
   sinbadBarWrap: {
     flexDirection: 'row',
     gap: 3,

@@ -116,7 +116,7 @@ export default function AnalyticsView({ cases = [] }) {
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
           <h2 className="text-2xl md:text-3xl font-serif-luxury font-bold text-slate-900 dark:text-white tracking-tight">
-            Population Health & Clinical Telemetry
+            Population Health & Clinical Analytics
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
             Computed strictly from live authenticated patient records in your clinic database.
@@ -155,7 +155,7 @@ export default function AnalyticsView({ cases = [] }) {
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="spotlight-card glass-panel-luxury p-5 rounded-3xl border border-slate-200/80 dark:border-white/10 shadow-sm flex items-center justify-between transition-all hover:border-[#aceba7]/40">
               <div>
-                <span className="text-[10px] font-mono uppercase font-bold text-slate-400 dark:text-slate-500">Live Cohort Size</span>
+                <span className="text-[11px] font-mono uppercase font-bold text-slate-600 dark:text-slate-400">Live Cohort Size</span>
                 <div className="text-3xl font-bold font-serif-luxury text-slate-900 dark:text-white mt-1">
                   {count} {count === 1 ? 'Case' : 'Cases'}
                 </div>
@@ -167,7 +167,7 @@ export default function AnalyticsView({ cases = [] }) {
 
             <div className="spotlight-card glass-panel-luxury p-5 rounded-3xl border border-slate-200/80 dark:border-white/10 shadow-sm flex items-center justify-between transition-all hover:border-[#aceba7]/40">
               <div>
-                <span className="text-[10px] font-mono uppercase font-bold text-slate-400 dark:text-slate-500">Physician Sign-Off Rate</span>
+                <span className="text-[11px] font-mono uppercase font-bold text-slate-600 dark:text-slate-400">Physician Sign-Off Rate</span>
                 <div className="text-3xl font-bold font-serif-luxury text-[#12464e] dark:text-[#aceba7] mt-1">
                   {verifiedCases.length}/{count} ({verifiedPct}%)
                 </div>
@@ -179,7 +179,7 @@ export default function AnalyticsView({ cases = [] }) {
 
             <div className="spotlight-card glass-panel-luxury p-5 rounded-3xl border border-slate-200/80 dark:border-white/10 shadow-sm flex items-center justify-between transition-all hover:border-rose-400/40">
               <div>
-                <span className="text-[10px] font-mono uppercase font-bold text-slate-400 dark:text-slate-500">Urgent SINBAD (≥4)</span>
+                <span className="text-[11px] font-mono uppercase font-bold text-slate-600 dark:text-slate-400">Urgent SINBAD (≥4)</span>
                 <div className="text-3xl font-bold font-serif-luxury text-rose-600 dark:text-rose-400 mt-1">
                   {sinbad4to5.length + sinbad6.length} ({pct(sinbad4to5.length + sinbad6.length)}%)
                 </div>
@@ -191,7 +191,7 @@ export default function AnalyticsView({ cases = [] }) {
 
             <div className="spotlight-card glass-panel-luxury p-5 rounded-3xl border border-slate-200/80 dark:border-white/10 shadow-sm flex items-center justify-between transition-all hover:border-[#aceba7]/40">
               <div>
-                <span className="text-[10px] font-mono uppercase font-bold text-slate-400 dark:text-slate-500">Mean Wound Area</span>
+                <span className="text-[11px] font-mono uppercase font-bold text-slate-600 dark:text-slate-400">Mean Wound Area</span>
                 <div className="text-3xl font-bold font-serif-luxury text-slate-900 dark:text-white mt-1">
                   {meanArea} cm²
                 </div>
@@ -206,7 +206,7 @@ export default function AnalyticsView({ cases = [] }) {
           <div className="spotlight-card glass-panel-luxury p-5.5 rounded-3xl border border-slate-200/80 dark:border-white/10 shadow-sm flex flex-col gap-4">
             <div className="flex items-center justify-between border-b border-slate-200/60 dark:border-white/5 pb-3">
               <h3 className="text-base font-serif-luxury font-semibold text-slate-900 dark:text-white">
-                Active Ulcer Tissue Morphometry & Calibration Telemetry
+                Active Ulcer Tissue Morphometry & Calibration Overview
               </h3>
               <span className="text-xs font-mono font-bold text-[#12464e] dark:text-[#aceba7] bg-[#aceba7]/15 px-3 py-1 rounded-full border border-[#aceba7]/30">
                 Mean SINBAD: {meanSinbad} / 6

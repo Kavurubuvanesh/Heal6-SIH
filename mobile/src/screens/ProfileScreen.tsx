@@ -329,7 +329,7 @@ export const ProfileScreen = ({ navigation }: Props) => {
         />
 
         <Field
-          label="Latest HbA1c (%)"
+          label={t.latestHba1cLabel || 'Latest HbA1c (%)'}
           value={draft.hba1c || ''}
           onChange={(v: string) => update('hba1c', v)}
           placeholder="e.g. 7.4%"
@@ -560,7 +560,7 @@ const styles = StyleSheet.create({
   chipText: { fontSize: 11, color: Colors.textSecondary, fontWeight: '700' },
   chipTextActive: { color: Colors.primaryDark, fontWeight: '900' },
   switchRow: { flexDirection: 'row', alignItems: 'center', marginTop: 6 },
-  helper: { fontSize: 10, color: Colors.textMuted, marginTop: 2 },
+  helper: { fontSize: 11.5, color: Colors.textMuted, marginTop: 3 },
   saveBtn: {
     height: 50,
     borderRadius: 12,

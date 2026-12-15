@@ -105,7 +105,7 @@ export default function RxModal({ isOpen, onClose, data }) {
                     Status: {data?.reviewStatus || 'Verified by Physician'}
                   </p>
                 </div>
-                <span className="bg-emerald-100 text-emerald-800 text-[10px] font-bold px-2.5 py-1 rounded-lg border border-emerald-200 flex items-center gap-1">
+                <span className="bg-emerald-100 text-emerald-800 text-[11px] font-bold px-2.5 py-1 rounded-lg border border-emerald-200 flex items-center gap-1">
                   <CheckCircle weight="fill" className="text-xs" />
                   Physician Signed
                 </span>
@@ -113,7 +113,7 @@ export default function RxModal({ isOpen, onClose, data }) {
 
               {/* Prescribed Items List */}
               <div>
-                <h4 className="text-[10.5px] font-extrabold text-slate-400 uppercase tracking-wider mb-2.5">
+                <h4 className="text-[11px] font-extrabold text-slate-600 uppercase tracking-wider mb-2.5">
                   Physician-Authorized Regimen &amp; Dressings:
                 </h4>
                 {medsList.length === 0 ? (
@@ -129,7 +129,7 @@ export default function RxModal({ isOpen, onClose, data }) {
                         </div>
                         <div>
                           <p className="text-xs font-bold text-slate-900 leading-snug">{med}</p>
-                          <p className="text-[10px] text-slate-500 mt-0.5">
+                          <p className="text-[11px] text-slate-600 mt-0.5">
                             Confirm exact dosing and fulfillment with your clinic or licensed pharmacist.
                           </p>
                         </div>

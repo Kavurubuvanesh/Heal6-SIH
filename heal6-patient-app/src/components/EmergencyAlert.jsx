@@ -99,7 +99,7 @@ export default function EmergencyAlert({ onOpenSchedule, onOpenRx, onOpenCare, o
 
           {/* DYNAMIC: Clinical Notes / Preliminary Summary */}
           <div>
-            <h3 className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-2">
+            <h3 className="text-xs font-bold text-slate-600 uppercase tracking-wider mb-2">
               {isPending ? 'Preliminary AI Screening Note (Unverified)' : "Physician's Clinical Notes"}
             </h3>
             <p className="text-sm text-gray-700 bg-gray-50 p-3 rounded-lg border-l-4 italic" style={{ borderColor: data?.triageColor }}>
@@ -123,7 +123,7 @@ export default function EmergencyAlert({ onOpenSchedule, onOpenRx, onOpenCare, o
 
           {/* DYNAMIC: Action Required Timeline */}
           <div>
-            <h3 className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-2">Recommended Next Step</h3>
+            <h3 className="text-xs font-bold text-slate-600 uppercase tracking-wider mb-2">Recommended Next Step</h3>
             <div className="flex items-center gap-3 p-3 rounded-lg border" style={{ backgroundColor: `${data?.triageColor}10`, borderColor: `${data?.triageColor}30` }}>
               <Hospital weight="fill" className="text-xl shrink-0" style={{ color: data?.triageColor }} />
               <div>
@@ -141,7 +141,7 @@ export default function EmergencyAlert({ onOpenSchedule, onOpenRx, onOpenCare, o
               <h3 className={`text-xs font-bold uppercase tracking-wider ${isPending ? 'text-amber-900' : 'text-blue-900'}`}>
                 {isPending ? 'Care & Follow-Up Resources' : 'Physician Directives Ready'}
               </h3>
-              <span className={`inline-flex items-center text-[10px] font-bold px-2 py-1 rounded-md ${isPending ? 'text-amber-800 bg-amber-200/80' : 'text-green-800 bg-green-200'}`}>
+              <span className={`inline-flex items-center text-[11px] font-bold px-2.5 py-1 rounded-md ${isPending ? 'text-amber-800 bg-amber-200/80' : 'text-green-800 bg-green-200'}`}>
                 {isPending ? (
                   <>
                     <Circle weight="fill" className="mr-1 text-[8px] animate-pulse" /> Pending Sign-Off
@@ -168,7 +168,7 @@ export default function EmergencyAlert({ onOpenSchedule, onOpenRx, onOpenCare, o
                       {isPending ? 'Medications & Prescriptions' : 'Prescribed Medications & Dressings'}
                     </span>
                     {isPending && (
-                      <span className="text-[10px] text-amber-700 font-semibold">Pending physician review — none issued yet</span>
+                      <span className="text-[11px] text-amber-800 font-semibold">Pending physician review — none issued yet</span>
                     )}
                   </div>
                 </div>

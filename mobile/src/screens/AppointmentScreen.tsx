@@ -321,7 +321,7 @@ export const AppointmentScreen = ({ route, navigation }: Props) => {
         minimumDate={new Date()}
       />
 
-      <Text style={styles.label}>Preferred Time Window</Text>
+      <Text style={styles.label}>{t.preferredTimeWindow || 'Preferred Time Window'}</Text>
       <View style={styles.chips}>
         {TIME_SLOTS.map((slot) => (
           <TouchableOpacity
@@ -421,7 +421,7 @@ export const AppointmentScreen = ({ route, navigation }: Props) => {
                       style={[styles.reschedApptBtn, { flex: 1 }]}
                       onPress={() => openReschedule(apt)}
                     >
-                      <Text style={styles.reschedApptText}>Reschedule</Text>
+                      <Text style={styles.reschedApptText}>{t.rescheduleBtn || 'Reschedule'}</Text>
                     </TouchableOpacity>
                     <TouchableOpacity
                       style={[styles.cancelApptBtn, { flex: 1, marginTop: 0 }]}
@@ -460,7 +460,7 @@ export const AppointmentScreen = ({ route, navigation }: Props) => {
               allowFuture={true}
               minimumDate={new Date()}
             />
-            <Text style={styles.label}>Preferred Time Window</Text>
+            <Text style={styles.label}>{t.preferredTimeWindow || 'Preferred Time Window'}</Text>
             <View style={styles.chips}>
               {TIME_SLOTS.map((slot) => (
                 <TouchableOpacity
@@ -572,7 +572,7 @@ const styles = StyleSheet.create({
   apptReason: { fontSize: 13.5, fontWeight: '800', color: Colors.textPrimary },
   apptDate: { fontSize: 12, fontWeight: '600', color: Colors.textSecondary, marginTop: 3 },
   statusBadge: { paddingHorizontal: 8, paddingVertical: 4, borderRadius: 8 },
-  statusBadgeText: { fontSize: 10, fontWeight: '900' },
+  statusBadgeText: { fontSize: 11, fontWeight: '900' },
   cancelApptBtn: {
     marginTop: 10,
     paddingVertical: 7,

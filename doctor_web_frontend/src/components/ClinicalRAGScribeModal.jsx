@@ -237,7 +237,7 @@ ${citationsMd}`
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-0.5">
-                Deterministic IWGDF 2023 template populated from wound telemetry — physician edit &amp; sign-off required
+                Deterministic IWGDF 2023 template populated from wound findings — physician edit &amp; sign-off required
               </p>
             </div>
           </div>
@@ -247,7 +247,7 @@ ${citationsMd}`
               onClick={handleGenerateNote}
               disabled={loading}
               className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition disabled:opacity-50 cursor-pointer"
-              title="Reset draft from latest wound telemetry"
+              title="Reset draft from latest wound findings"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-cyan-400' : ''}`} />
               <span>Refresh Draft</span>
