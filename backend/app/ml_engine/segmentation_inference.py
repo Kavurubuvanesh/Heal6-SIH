@@ -185,6 +185,13 @@ def _classify_wound_pixels_cielab(rgb_224: np.ndarray, binary_mask_224: np.ndarr
     a_star = lab[:, :, 1] - 128.0     # [-128..127] Red-Green
     b_star = lab[:, :, 2] - 128.0     # [-128..127] Yellow-Blue
 
+    # Fitzpatrick I-VI normalization: anchor necrotic luminance threshold relative to intact
+    # surrounding skin L* so deep-toned skin is never conflated with necrotic eschar.
+    bg_skin = (~wound_bool) & (a_star >= -2.0) & (L_star >= 15.0) & (L_star <= 92.0)
+    skin_ref_L = float(np.median(L_star[bg_skin])) if int(np.sum(bg_skin)) >= 30 else 60.0
+    necrotic_abs_L = min(38.0, skin_ref_L * 0.62)
+    necrotic_low_a_L = min(48.0, skin_ref_L * 0.78)
+
     # Default all wound pixels to Class 1 (Granulation)
     class_map[wound_bool] = 1
 
@@ -192,8 +199,8 @@ def _classify_wound_pixels_cielab(rgb_224: np.ndarray, binary_mask_224: np.ndarr
     slough_mask = wound_bool & (L_star >= 40.0) & (b_star > 10.0) & ((b_star - a_star * 0.65) > 6.0)
     class_map[slough_mask] = 2
 
-    # Class 3: Necrotic Eschar (Dark devitalized tissue: low L* and non-red)
-    necrotic_mask = wound_bool & ((L_star < 38.0) | ((L_star < 48.0) & (a_star < 6.0)))
+    # Class 3: Necrotic Eschar (Dark devitalized tissue: significantly darker than intact surround and non-red)
+    necrotic_mask = wound_bool & ((L_star < necrotic_abs_L) | ((L_star < necrotic_low_a_L) & (a_star < 6.0)))
     class_map[necrotic_mask] = 3
 
     return class_map
@@ -223,7 +230,13 @@ def predict_wound_mask(image: Image.Image, threshold: float = 0.5) -> dict:
             probs = torch.softmax(logits, dim=1).squeeze(0).cpu().numpy()  # (4, 256, 256)
 
             tissue_confidence = probs[1] + probs[2] + probs[3]
-            raw_classes = np.argmax(probs, axis=0)  # 0: BG, 1: Granulation, 2: Slough, 3: Necrotic
+            # Canonical output indices:
+            #   0: Background
+            #   1: Granulation (DFUTissue Green)
+            #   2: Fibrin/Slough (DFUTissue Red)
+            #   3: Callus/Devitalized Rim (DFUTissue Blue — mapped into the 3rd non-granulation
+            #      tissue bucket for schema parity with CIELAB / Attention U-Net)
+            raw_classes = np.argmax(probs, axis=0)
 
             valid_wound = (raw_classes > 0) & (tissue_confidence >= threshold)
             pred_classes_grid = (raw_classes * valid_wound).astype(np.uint8)
@@ -360,6 +373,7 @@ def predict_wound_mask(image: Image.Image, threshold: float = 0.5) -> dict:
             "tissue_breakdown": tissue_breakdown,
             "mask_image_base64": mask_base64,
             "raw_mask_np": (full_res_mask * 255).astype(np.uint8) if is_wound else np.zeros((orig_h, orig_w), dtype=np.uint8),
+            "pred_classes_full_np": full_res_classes if is_wound else np.zeros((orig_h, orig_w), dtype=np.uint8),
             "wound_roi": wound_roi,
             "cropped_image_base64": cropped_image_b64,
             "cropped_mask_base64": cropped_mask_b64,

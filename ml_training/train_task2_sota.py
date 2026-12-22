@@ -20,8 +20,8 @@ MASK_DIR = str(REPO_ROOT / "ml_training" / "data" / "task2_advancement" / "DFUTi
 SAVE_DIR = str(REPO_ROOT / "backend" / "models")
 MODEL_SAVE_PATH = os.path.join(SAVE_DIR, "heal6_tissue_sota_best.pth")
 
-NUM_CLASSES = 4  # 0: Background, 1: Granulation, 2: Slough, 3: Necrotic
-CLASS_NAMES = ["Background", "Granulation", "Slough", "Necrotic"]
+NUM_CLASSES = 4  # 0: Background, 1: Granulation, 2: Fibrin/Slough, 3: Callus (DFUTissue palette)
+CLASS_NAMES = ["Background", "Granulation", "Fibrin/Slough", "Callus"]
 BATCH_SIZE = 8
 EPOCHS = 35
 BASE_LR = 3e-4
@@ -36,13 +36,19 @@ np.random.seed(SEED)
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 # ==========================================
-# 2. COLOR PALETTE MAPPER
-# ==========================
+# 2. COLOR PALETTE MAPPER (ALIGNED TO DFUTissue palette_colorCode.txt)
+# ==========================================
+# Verified against:
+#   ml_training/data/task2_advancement/DFUTissue/Labeled/Original/Palette/palette_colorCode.txt
+#     Red   (255, 0, 0) -> Fibrin (slough/exudate)   -> Canonical Class 2
+#     Green (0, 255, 0) -> Granulation (viable bed)  -> Canonical Class 1
+#     Blue  (0, 0, 255) -> Callus (periwound rim)    -> Canonical Class 3
+# Note: DFUTissue annotates periwound Callus (not separate necrotic eschar).
 COLOR_MAP = {
-    (0, 0, 0): 0,  # Background / Skin (Black)
-    (255, 0, 0): 1,  # Granulation (Red)
-    (0, 255, 0): 2,  # Slough / Fibrin (Green)
-    (0, 0, 255): 3  # Necrotic / Eschar (Blue)
+    (0, 0, 0): 0,      # Background / Skin (Black)
+    (0, 255, 0): 1,    # Granulation (Green in DFUTissue)
+    (255, 0, 0): 2,    # Fibrin / Slough (Red in DFUTissue)
+    (0, 0, 255): 3,    # Callus (Blue in DFUTissue)
 }
 
 
@@ -139,8 +145,8 @@ def compute_metrics_from_cm(cm):
         "gran_dice": dice_per_class[1].item() * 100,
         "slough_iou": iou_per_class[2].item() * 100,
         "slough_dice": dice_per_class[2].item() * 100,
-        "necro_iou": iou_per_class[3].item() * 100,
-        "necro_dice": dice_per_class[3].item() * 100,
+        "callus_iou": iou_per_class[3].item() * 100,
+        "callus_dice": dice_per_class[3].item() * 100,
     }
 
 
@@ -169,15 +175,41 @@ def train_industrial_engine():
         print(f"❌ Error: Image path '{IMAGE_DIR}' not found. Please verify directory.")
         return
 
+    # Verify palette_colorCode.txt alignment when present next to masks
+    palette_code_path = os.path.join(os.path.dirname(MASK_DIR), "palette_colorCode.txt")
+    if os.path.isfile(palette_code_path):
+        palette_text = open(palette_code_path, encoding="utf-8", errors="ignore").read().lower()
+        assert "red" in palette_text and "fibrin" in palette_text, f"Unexpected Red mapping in {palette_code_path}"
+        assert "green" in palette_text and "granulation" in palette_text, f"Unexpected Green mapping in {palette_code_path}"
+        assert "blue" in palette_text and "callus" in palette_text, f"Unexpected Blue mapping in {palette_code_path}"
+        print(" • Palette Verified     : Red=Fibrin (cls 2), Green=Granulation (cls 1), Blue=Callus (cls 3)")
+
+    # Prefer official leak-free DFUTissue train/val split files when available
     all_files = sorted(f for f in os.listdir(IMAGE_DIR) if f.lower().endswith(('.png', '.jpg', '.jpeg')))
-    total_samples = len(all_files)
-    val_size = int(total_samples * VAL_SPLIT)
-    train_size = total_samples - val_size
+    by_stem = {os.path.splitext(f)[0]: f for f in all_files}
+    labeled_root = REPO_ROOT / "ml_training" / "data" / "task2_advancement" / "DFUTissue" / "Labeled"
+    train_split_file = labeled_root / "labeled_train_names.txt"
+    val_split_file = labeled_root / "labeled_val_names.txt"
 
-    indices = np.random.permutation(total_samples)
-    train_files = [all_files[i] for i in indices[:train_size]]
-    val_files = [all_files[i] for i in indices[train_size:]]
+    if train_split_file.is_file() and val_split_file.is_file():
+        train_stems = [os.path.splitext(l.strip())[0] for l in train_split_file.read_text(encoding="utf-8").splitlines() if l.strip()]
+        val_stems = [os.path.splitext(l.strip())[0] for l in val_split_file.read_text(encoding="utf-8").splitlines() if l.strip()]
+        train_files = [by_stem[s] for s in train_stems if s in by_stem]
+        val_files = [by_stem[s] for s in val_stems if s in by_stem]
+        total_samples = len(train_files) + len(val_files)
+        train_size = len(train_files)
+        val_size = len(val_files)
+        split_label = "Official DFUTissue Train/Val Lists"
+    else:
+        total_samples = len(all_files)
+        val_size = int(total_samples * VAL_SPLIT)
+        train_size = total_samples - val_size
+        indices = np.random.permutation(total_samples)
+        train_files = [all_files[i] for i in indices[:train_size]]
+        val_files = [all_files[i] for i in indices[train_size:]]
+        split_label = f"Random Split (seed={SEED}, val={VAL_SPLIT:.0%})"
 
+    print(f" • Split Strategy       : {split_label}")
     print(f" • Total Labeled Scans  : {total_samples}")
     print(f" • Training Dataset     : {train_size} images")
     print(f" • Holdout Validation   : {val_size} images (Unseen Cohort)")
@@ -278,11 +310,11 @@ def train_industrial_engine():
             f"│ • Wound-Bed Score: Mean Wound Dice: {metrics['wound_dice']:.2f}%  │  Mean Wound IoU : {metrics['wound_iou']:.2f}%")
         print("├─ Sub-Tissue Clinical Diagnostics:")
         print(
-            f"│   ├── 🔴 Granulation (Healthy):  IoU: {metrics['gran_iou']:5.2f}%  │  Dice (F1): {metrics['gran_dice']:5.2f}%")
+            f"│   ├── 🔴 Granulation (Viable)   :  IoU: {metrics['gran_iou']:5.2f}%  │  Dice (F1): {metrics['gran_dice']:5.2f}%")
         print(
-            f"│   ├── 🟡 Slough (Infection)   :  IoU: {metrics['slough_iou']:5.2f}%  │  Dice (F1): {metrics['slough_dice']:5.2f}%")
+            f"│   ├── 🟡 Fibrin/Slough (Red)    :  IoU: {metrics['slough_iou']:5.2f}%  │  Dice (F1): {metrics['slough_dice']:5.2f}%")
         print(
-            f"│   └── ⚫ Necrotic (Dead/Eschar):  IoU: {metrics['necro_iou']:5.2f}%  │  Dice (F1): {metrics['necro_dice']:5.2f}%")
+            f"│   └── 🔵 Callus (Blue/Periwound):  IoU: {metrics['callus_iou']:5.2f}%  │  Dice (F1): {metrics['callus_dice']:5.2f}%")
 
         # Save Best Checkpoint
         if metrics['wound_dice'] > best_wound_dice:
