@@ -1,9 +1,11 @@
 import React, { useState } from 'react';
-import { View, Text, StyleSheet, Image, ScrollView, TouchableOpacity } from 'react-native';
+import { View, Text, StyleSheet, Image, ScrollView } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { Colors } from '../constants/colors';
+import { AmbientCanvas, FluidPressable, FluidTabs } from '../components/fluid';
+import { FluidColors, FluidRadii, FluidShadows, FluidTypography, MIN_TOUCH_TARGET } from '../theme/fluidTokens';
 import { Heal6Button } from '../components/common/Heal6Button';
 import { ScanStackParamList, ROUTES } from '../navigation/routes';
 import { useApp } from '../context/AppContext';
@@ -26,57 +28,51 @@ export const ImageReviewScreen = ({ route, navigation }: Props) => {
   const canProceed = blurConfirmed;
 
   return (
-    <View style={styles.container}>
+    <AmbientCanvas>
+      <View style={styles.container}>
       <ScrollView
+        showsVerticalScrollIndicator={false}
         contentContainerStyle={[
           styles.content,
           {
-            paddingTop: Math.max(insets.top + 6, 18),
+            paddingTop: Math.max(insets.top + 8, 20),
             paddingBottom: 36 + insets.bottom,
           },
         ]}
       >
-        <Text style={styles.title}>{t.reviewFootPhoto || 'Review Foot Photograph'}</Text>
+        <View style={styles.headerRow}>
+          {navigation.canGoBack() && (
+            <FluidPressable
+              haptic
+              style={styles.backHeaderBtn}
+              onPress={() => navigation.goBack()}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              accessibilityLabel="Go back"
+            >
+              <Ionicons name="chevron-back" size={20} color={Colors.primaryDark} />
+            </FluidPressable>
+          )}
+          <Text style={styles.title}>{t.reviewFootPhoto || 'Review Foot Photograph'}</Text>
+        </View>
         <Text style={styles.subtitle}>
           {t.confirmQualitySubtitle || 'Confirm image quality and proper framing before proceeding to clinical intake.'}
         </Text>
 
         {/* View Mode Toggle (Proper Photo Part vs Full Capture) */}
         {originalUri && originalUri !== imageUri && (
-          <View style={styles.modeToggleContainer}>
-            <TouchableOpacity
-              style={[styles.modeToggleBtn, activeMode === 'proper' && styles.modeToggleBtnActive]}
-              onPress={() => setActiveMode('proper')}
-              activeOpacity={0.8}
-            >
-              <Ionicons
-                name="crop"
-                size={14}
-                color={activeMode === 'proper' ? Colors.white : Colors.textSecondary}
-              />
-              <Text style={[styles.modeToggleText, activeMode === 'proper' && styles.modeToggleTextActive]}>
-                Proper Photo Part (Framed)
-              </Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={[styles.modeToggleBtn, activeMode === 'full' && styles.modeToggleBtnActive]}
-              onPress={() => setActiveMode('full')}
-              activeOpacity={0.8}
-            >
-              <Ionicons
-                name="scan-outline"
-                size={14}
-                color={activeMode === 'full' ? Colors.white : Colors.textSecondary}
-              />
-              <Text style={[styles.modeToggleText, activeMode === 'full' && styles.modeToggleTextActive]}>
-                Full Sensor Capture
-              </Text>
-            </TouchableOpacity>
-          </View>
+          <FluidTabs
+            tone="teal"
+            activeId={activeMode}
+            onChange={(next) => setActiveMode(next)}
+            style={{ marginBottom: 14 }}
+            tabs={[
+              { id: 'proper', label: 'Framed Region', icon: 'crop-outline' },
+              { id: 'full', label: 'Full Capture', icon: 'scan-outline' },
+            ]}
+          />
         )}
 
-        {/* Image Preview with Calibration Badge */}
+        {/* Image Preview with Calibration Badge (zero blur over medical image) */}
         <View style={styles.imageContainer}>
           {activeUri && activeUri.trim().length > 0 ? (
             <Image source={{ uri: activeUri }} style={styles.previewImage} resizeMode="contain" />
@@ -86,10 +82,10 @@ export const ImageReviewScreen = ({ route, navigation }: Props) => {
             </View>
           )}
           <View style={styles.aspectBadge}>
-            <Ionicons name="checkmark-circle" size={14} color="#0D9488" />
-            <Text style={styles.aspectBadgeText}>
+            <Ionicons name="checkmark-circle" size={14} color={Colors.primaryTeal} />
+            <Text style={styles.aspectBadgeText} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.82}>
               {activeMode === 'proper'
-                ? (t.calibratedBadge || 'Ready for Cloud Calibration Check')
+                ? (t.calibratedBadge || 'Ready for Calibration Check')
                 : 'Full Sensor Frame'}
             </Text>
           </View>
@@ -102,10 +98,10 @@ export const ImageReviewScreen = ({ route, navigation }: Props) => {
             <Text style={styles.cardHeader}>{t.qualityChecks || 'Quality Checks'}</Text>
           </View>
 
-          <TouchableOpacity
-            style={styles.checkRow}
+          <FluidPressable
+            haptic
+            style={[styles.checkRow, blurConfirmed && styles.checkRowActive]}
             onPress={() => setBlurConfirmed((v: boolean) => !v)}
-            activeOpacity={0.75}
           >
             <Ionicons
               name={blurConfirmed ? 'checkmark-circle' : 'ellipse-outline'}
@@ -115,16 +111,16 @@ export const ImageReviewScreen = ({ route, navigation }: Props) => {
             <Text style={[styles.checkLabel, blurConfirmed && styles.checkLabelActive]}>
               {t.checkBlur || 'Image is clear and in focus'}
             </Text>
-          </TouchableOpacity>
+          </FluidPressable>
 
           <View style={styles.infoNoteRow}>
             <Ionicons
-              name="qr-code-outline"
+              name="sunny-outline"
               size={20}
               color={Colors.primaryTeal}
             />
             <Text style={styles.infoNoteText}>
-              25mm ArUco marker (optional) — automatically detected by the server on the full frame if included.
+              Make sure your foot is well-lit, sharply focused, and fully visible before continuing.
             </Text>
           </View>
         </View>
@@ -152,46 +148,27 @@ export const ImageReviewScreen = ({ route, navigation }: Props) => {
           />
         </View>
       </ScrollView>
-    </View>
+      </View>
+    </AmbientCanvas>
   );
 };
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: Colors.background },
+  container: { flex: 1, backgroundColor: 'transparent' },
   content: { padding: 20 },
-  title: { fontSize: 20, fontWeight: '800', color: Colors.textPrimary },
-  subtitle: { fontSize: 13, color: Colors.textSecondary, marginBottom: 16, marginTop: 2 },
-  modeToggleContainer: {
-    flexDirection: 'row',
-    backgroundColor: '#E2E8F0',
-    borderRadius: 12,
-    padding: 3,
-    marginBottom: 12,
-  },
-  modeToggleBtn: {
-    flex: 1,
-    flexDirection: 'row',
+  headerRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 4 },
+  backHeaderBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: 'rgba(18, 70, 78, 0.14)',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 6,
-    paddingVertical: 8,
-    borderRadius: 10,
   },
-  modeToggleBtnActive: {
-    backgroundColor: Colors.primaryTeal,
-    shadowColor: '#000',
-    shadowOpacity: 0.1,
-    shadowRadius: 3,
-    elevation: 2,
-  },
-  modeToggleText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: Colors.textSecondary,
-  },
-  modeToggleTextActive: {
-    color: Colors.white,
-  },
+  title: { ...FluidTypography.screenTitle, color: Colors.primaryDark, flex: 1, minWidth: 0 },
+  subtitle: { fontSize: 13, color: Colors.textSecondary, marginBottom: 16, marginTop: 2 },
   imageContainer: {
     width: '100%',
     height: 340,
@@ -208,41 +185,59 @@ const styles = StyleSheet.create({
     position: 'absolute',
     bottom: 12,
     right: 12,
+    maxWidth: '92%',
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    backgroundColor: 'rgba(255, 255, 255, 0.94)',
+    backgroundColor: '#FFFFFF',
     paddingVertical: 6,
-    paddingHorizontal: 10,
-    borderRadius: 9999,
-    shadowColor: '#000',
-    shadowOpacity: 0.12,
-    shadowRadius: 4,
-    elevation: 2,
+    paddingHorizontal: 11,
+    borderRadius: FluidRadii.pill,
+    borderWidth: 1,
+    borderColor: 'rgba(18, 70, 78, 0.14)',
+    elevation: 0,
   },
   aspectBadgeText: {
-    color: '#0D9488',
+    color: Colors.primaryDark,
     fontSize: 11,
     fontWeight: '800',
+    flexShrink: 1,
+    ...FluidTypography.base,
   },
   qualityCard: {
-    backgroundColor: Colors.white,
-    padding: 16,
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: Colors.border,
+    backgroundColor: FluidColors.cardSurfaceStrong,
+    padding: 18,
+    borderRadius: 24,
+    borderWidth: 1.25,
+    borderColor: 'rgba(255, 255, 255, 0.94)',
     marginBottom: 20,
+    ...FluidShadows.card,
   },
   qualityHeaderRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    marginBottom: 10,
+    marginBottom: 12,
   },
-  cardHeader: { fontSize: 15, fontWeight: '800', color: Colors.textPrimary },
-  checkRow: { flexDirection: 'row', alignItems: 'center', marginVertical: 6 },
-  checkLabel: { fontSize: 13, color: Colors.textSecondary, marginLeft: 10 },
-  checkLabelActive: { color: Colors.textPrimary, fontWeight: '600' },
+  cardHeader: { fontSize: 15, fontWeight: '800', color: Colors.primaryDark },
+  checkRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    minHeight: MIN_TOUCH_TARGET,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: 'rgba(18, 70, 78, 0.12)',
+    backgroundColor: 'rgba(255, 255, 255, 0.92)',
+    marginVertical: 4,
+  },
+  checkRowActive: {
+    backgroundColor: '#EDF7F6',
+    borderColor: Colors.primaryTeal,
+  },
+  checkLabel: { fontSize: 13.5, color: Colors.textSecondary, marginLeft: 10, flex: 1, fontWeight: '600' },
+  checkLabelActive: { color: Colors.primaryDark, fontWeight: '800' },
   infoNoteRow: {
     flexDirection: 'row',
     alignItems: 'center',

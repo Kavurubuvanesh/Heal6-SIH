@@ -23,11 +23,13 @@ self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
-  if (url.origin !== self.location.origin) return;
-  // Never cache authenticated or clinical PHI API routes
-  if (url.pathname.startsWith('/api/') || url.pathname === '/health') return;
+    if (url.pathname.startsWith('/api/') || url.pathname === '/health') return;
+
+  const isOnnxModel = url.pathname.endsWith('.onnx');
+  if (url.origin !== self.location.origin && !isOnnxModel) return;
 
   const isEdgeAsset =
+    isOnnxModel ||
     url.pathname.startsWith('/models/') ||
     url.pathname.startsWith('/ort-wasm/') ||
     /\.(onnx|wasm|mjs)$/i.test(url.pathname);

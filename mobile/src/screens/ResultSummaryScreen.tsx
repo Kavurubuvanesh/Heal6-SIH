@@ -1,12 +1,11 @@
-import React, { useState, useEffect } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
   AppState,
   AppStateStatus,
   Image,
-  KeyboardAvoidingView,
-  Modal,
   Platform,
+  RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
@@ -24,6 +23,8 @@ import { File, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { Colors } from '../constants/colors';
+import { AmbientCanvas, FluidModal, FluidModalHeader, FluidPressable, MetricBadge } from '../components/fluid';
+import { FLUID_TAB_BAR_CLEARANCE, FluidColors, FluidRadii, FluidShadows, FluidTypography } from '../theme/fluidTokens';
 import { RootStackParamList, ROUTES } from '../navigation/routes';
 import { SinbadResponse } from '../types/sinbad.types';
 import { PatientRecord } from '../types/assessment.types';
@@ -48,6 +49,9 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
   const [fullResponse, setFullResponse] = useState<SinbadResponse>(initialResponse);
   const response = fullResponse;
   const [openingPdf, setOpeningPdf] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const fetchedDetailForRef = useRef<string | null>(null);
+  const lastVerifiedAtRef = useRef<string | null>(null);
   const [exportingFhir, setExportingFhir] = useState(false);
   const [requestingReverify, setRequestingReverify] = useState(false);
   const [reverifySent, setReverifySent] = useState(false);
@@ -59,6 +63,7 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
   const [viewMode, setViewMode] = useState<'framed' | 'roi'>('framed');
   const [doctorReview, setDoctorReview] = useState<any>(null);
   const [referrals, setReferrals] = useState<PatientReferral[]>([]);
+  const [acknowledgingRef, setAcknowledgingRef] = useState<string | null>(null);
   const { language } = useApp();
   const t = getDictionary(language);
   const tabNav = navigation.getParent?.();
@@ -68,11 +73,13 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
   const canGoBack = Boolean(navigation.canGoBack?.());
 
   const reportId = response.reportNumber || record.reportNumber || response.assessmentId || '';
-  const patientIdentifier = (response as any).patientIdentifier || record.patientIdentifier || '';
+  const patientIdentifier = (response as any).patientIdentifier || (response as any).patient_id || record.patientIdentifier || '';
   const isLocal = reportId.includes('LOCAL') || record.syncStatus === 'pending_upload';
 
   useEffect(() => {
     setFullResponse(initialResponse);
+    fetchedDetailForRef.current = null;
+    lastVerifiedAtRef.current = null;
     setImgLoadFailed(false);
     setDoctorReview(null);
     setReverifySent(false);
@@ -85,10 +92,25 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
 
   useEffect(() => {
     if (isLocal || !reportId) return;
-    const hasHeavyFields = Boolean(
-      fullResponse?.aiDiagnostics?.maskImageBase64 || (fullResponse as any)?.originalImage
+    const expectsHeavyOverlay = Boolean(
+      fullResponse?.aiDiagnostics?.woundDetected ||
+      fullResponse?.aiDiagnostics?.doctorConfirmedUlcerOverride ||
+      Number(fullResponse?.aiDiagnostics?.calculatedAreaCm2 ?? 0) > 0
     );
-    if (hasHeavyFields) return;
+    const hasHeavyFields = Boolean(
+      fullResponse?.aiDiagnostics?.maskImageBase64 ||
+      fullResponse?.aiDiagnostics?.croppedImageBase64 ||
+      fullResponse?.aiDiagnostics?.volumetric?.depth_map_base64 ||
+      fullResponse?.aiDiagnostics?.volumetric?.mesh_3d ||
+      (!expectsHeavyOverlay && Boolean(fullResponse?.aiDiagnostics?.task1Classification))
+    );
+    const hasImageUri = Boolean(
+      (fullResponse as any)?.originalImage ||
+      (fullResponse as any)?.croppedImage ||
+      record?.imageUri
+    );
+    if ((hasHeavyFields && hasImageUri && !imgLoadFailed) || fetchedDetailForRef.current === reportId) return;
+    fetchedDetailForRef.current = reportId;
     let mounted = true;
     ScreeningService.getReportDetail(reportId)
       .then((detail) => {
@@ -96,10 +118,46 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
           setFullResponse((prev) => ({ ...prev, ...detail }));
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        fetchedDetailForRef.current = null;
+      });
     return () => {
       mounted = false;
     };
+  }, [isLocal, reportId, fullResponse, imgLoadFailed, record?.imageUri]);
+
+  const handleRefresh = useCallback(async () => {
+    if (isLocal || !reportId) return;
+    setRefreshing(true);
+    try {
+      const [detailRes, revRes, refsRes] = await Promise.allSettled([
+        ScreeningService.getReportDetail(reportId),
+        ScreeningService.getLatestDoctorReview(reportId || undefined),
+        ScreeningService.getMyReferralsResult(),
+      ]);
+      if (detailRes.status === 'fulfilled' && detailRes.value) {
+        setFullResponse((prev) => ({ ...prev, ...detailRes.value! }));
+        setImgLoadFailed(false);
+      }
+      if (revRes.status === 'fulfilled' && revRes.value && revRes.value.ok !== false) {
+        const rev = revRes.value;
+        if (rev.reverificationRequested && !rev.hasReview) {
+          setDoctorReview(null);
+          setReverifySent(true);
+        } else if (rev.hasReview && (!rev.reportNumber || rev.reportNumber === reportId)) {
+          setDoctorReview(rev);
+          setReverifySent(false);
+        } else if (!rev.hasReview) {
+          setDoctorReview(null);
+          setReverifySent(false);
+        }
+      }
+      if (refsRes.status === 'fulfilled' && refsRes.value.ok) {
+        setReferrals(refsRes.value.referrals);
+      }
+    } finally {
+      setRefreshing(false);
+    }
   }, [isLocal, reportId]);
 
   useEffect(() => {
@@ -132,8 +190,21 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
             setReverifySent(true);
           } else if (rev.hasReview) {
             if (!rev.reportNumber || !reportId || rev.reportNumber === reportId) {
+              const nextVerifiedAt = rev.verifiedAt || 'reviewed';
+              const reviewChanged = lastVerifiedAtRef.current !== nextVerifiedAt;
+              lastVerifiedAtRef.current = nextVerifiedAt;
               setDoctorReview(rev);
               setReverifySent(false);
+              if (reviewChanged && reportId) {
+                ScreeningService.getReportDetail(reportId)
+                  .then((detail) => {
+                    if (isSubscribed && detail) {
+                      setFullResponse((prev) => ({ ...prev, ...detail }));
+                      setImgLoadFailed(false);
+                    }
+                  })
+                  .catch(() => {});
+              }
             }
           } else {
             setDoctorReview(null);
@@ -153,6 +224,19 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
     };
   }, [isLocal, isFocused, isAppActive, reportId, doctorReview?.hasReview]);
 
+  const handleAcknowledgeReferral = async (referralCode: string) => {
+    if (!referralCode || acknowledgingRef) return;
+    setAcknowledgingRef(referralCode);
+    try {
+      await ScreeningService.acknowledgeReferral(referralCode);
+      setReferrals((prev) => prev.filter((r) => r.referralCode !== referralCode));
+    } catch {
+      Alert.alert('Could Not Update', 'Please check your connection and try again.');
+    } finally {
+      setAcknowledgingRef(null);
+    }
+  };
+
   const handleRequestReverify = () => {
     if (isLocal || !patientIdentifier) {
       Alert.alert('Offline Report', 'Connect to the Heal6 server to request a physician re-verification.');
@@ -163,22 +247,32 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
     setReverifyModalOpen(true);
   };
 
-  const handleAddReverifyPhoto = async () => {
-    if (reverifyPhotos.length >= 4) {
-      Alert.alert('Photo Limit Reached', 'You can attach up to 4 additional wound photos per request.');
-      return;
-    }
+  const pickReverifyPhotoFromSource = async (source: 'camera' | 'gallery') => {
     try {
-      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      const perm =
+        source === 'camera'
+          ? await ImagePicker.requestCameraPermissionsAsync()
+          : await ImagePicker.requestMediaLibraryPermissionsAsync();
       if (!perm.granted) {
-        Alert.alert('Permission Needed', 'Please allow photo library access to attach wound photographs.');
+        Alert.alert(
+          'Permission Needed',
+          source === 'camera'
+            ? 'Please allow camera access to take a wound photograph.'
+            : 'Please allow photo library access to attach wound photographs.'
+        );
         return;
       }
-      const picked = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ['images'],
-        allowsMultipleSelection: false,
-        quality: 0.85,
-      });
+      const picked =
+        source === 'camera'
+          ? await ImagePicker.launchCameraAsync({
+              mediaTypes: ['images'],
+              quality: 0.85,
+            })
+          : await ImagePicker.launchImageLibraryAsync({
+              mediaTypes: ['images'],
+              allowsMultipleSelection: false,
+              quality: 0.85,
+            });
       if (picked.canceled || !picked.assets?.[0]?.uri) return;
       const manipulated = await ImageManipulator.manipulateAsync(
         picked.assets[0].uri,
@@ -189,8 +283,29 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
         setReverifyPhotos((prev) => [...prev, `data:image/jpeg;base64,${manipulated.base64}`].slice(0, 4));
       }
     } catch {
-      Alert.alert('Photo Error', 'Could not attach selected photo. Please try another image.');
+      Alert.alert(
+        'Photo Error',
+        source === 'camera'
+          ? 'Could not capture photo with camera. Please try again.'
+          : 'Could not attach selected photo. Please try another image.'
+      );
     }
+  };
+
+  const handleAddReverifyPhoto = () => {
+    if (reverifyPhotos.length >= 4) {
+      Alert.alert('Photo Limit Reached', 'You can attach up to 4 additional wound photos per request.');
+      return;
+    }
+    Alert.alert(
+      'Add Wound Photo',
+      'Choose how to attach an additional wound photograph:',
+      [
+        { text: 'Take Photo (Camera)', onPress: () => { void pickReverifyPhotoFromSource('camera'); } },
+        { text: 'Choose from Gallery', onPress: () => { void pickReverifyPhotoFromSource('gallery'); } },
+        { text: 'Cancel', style: 'cancel' },
+      ]
+    );
   };
 
   const submitReverificationRequest = async () => {
@@ -202,15 +317,16 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
         patientIdentifier,
         noteText,
         reportId || undefined,
-        reverifyPhotos
+        reverifyPhotos,
+        response.assessmentId || record.id || undefined
       );
       setReverifyModalOpen(false);
       setReverifyPhotos([]);
       setDoctorReview(null);
       setReverifySent(true);
       Alert.alert('Request Sent', 'Your attending physician has been notified in real time with your notes.');
-    } catch {
-      Alert.alert('Request Failed', 'Could not reach the clinical server. Please try again.');
+    } catch (err: any) {
+      Alert.alert('Request Failed', extractApiErrorMessage(err, 'Could not reach the clinical server. Please try again.'));
     } finally {
       setRequestingReverify(false);
     }
@@ -220,7 +336,7 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
     if (isLocal) return;
     setExportingFhir(true);
     try {
-      const bundle = await ScreeningService.fetchFhirBundle(reportId || patientIdentifier);
+      const bundle = await ScreeningService.fetchFhirBundle(response.assessmentId || record.id || patientIdentifier);
       const jsonStr = JSON.stringify(bundle, null, 2);
       const safeId = String(reportId || patientIdentifier || 'export').replace(/[^A-Za-z0-9_-]/g, '_');
       if (Platform.OS === 'web') {
@@ -292,7 +408,24 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
   const formattedClassification = rawClassification
     .replace('Normal(Healthy skin)', 'Normal (Healthy skin)')
     .replace('Abnormal(Ulcer)', 'Abnormal (Ulcer)');
-  const isNormalSkin = formattedClassification.includes('Normal') || !d?.woundDetected || isZeroWound;
+  const doctorCleared = Boolean((doctorReview as any)?.doctorClearedUlcer || d?.doctorClearedUlcer);
+  const doctorConfirmedOverride = Boolean(
+    (doctorReview as any)?.doctorConfirmedUlcerOverride ||
+    d?.doctorConfirmedUlcerOverride ||
+    rawClassification.toLowerCase().includes('clinician confirmed ulcer')
+  );
+  const doctorOverrideSummary = String(
+    (doctorReview as any)?.doctorOverrideSummary || d?.doctorOverrideSummary || ''
+  ).trim();
+  const isNormalSkin = doctorCleared
+    ? true
+    : doctorConfirmedOverride
+    ? false
+    : rawClassification.startsWith('Normal') || !d?.woundDetected || isZeroWound;
+  const hasRealCalipers = !isNormalSkin && Number(d?.majorAxisCm || 0) > 0 && Number(d?.minorAxisCm || 0) > 0;
+  const modelWarningsList = Array.isArray(d?.modelWarnings)
+    ? d!.modelWarnings.filter((w) => String(w || '').trim().length > 0)
+    : [];
 
   // Prefer attending physician's verified overrides across ALL top-level cards once signed off
   const hasDocReview = Boolean(doctorReview?.hasReview);
@@ -317,7 +450,7 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
           : sinbadScore >= 2
           ? 'ATTENTION_RECOMMENDED'
           : 'LOW_CONCERN')) as any)
-    : record.triageStatus;
+    : (response.triageCategory || record.triageStatus);
   const effectiveRiskLevel =
     hasDocReview && doctorReview.triageLevel
       ? doctorReview.triageLevel
@@ -355,41 +488,53 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
   // Report only real model confidence — never fabricate 98.8% / 94.5% fallbacks
   const hasRealConfidence = typeof d?.convnextConfidence === 'number' && d.convnextConfidence > 0;
   const confidenceLabel = hasRealConfidence
-    ? isNormalSkin || isZeroWound
+    ? doctorConfirmedOverride
+      ? `${d!.convnextConfidence}% (AI Baseline — Overridden by Physician)`
+      : isNormalSkin
       ? `${d!.convnextConfidence}% (No Ulcer Flagged)`
       : `${d!.convnextConfidence}% (Ulcer Screening)`
     : 'N/A (Not Reported)';
 
   return (
-    <ScrollView
-      style={styles.container}
-      contentContainerStyle={[
-        styles.content,
-        {
-          paddingTop: Math.max(insets.top + 8, 20),
-          paddingBottom: Math.max(insets.bottom + 24, 40),
-        },
-      ]}
+    <AmbientCanvas>
+      <ScrollView
+        showsVerticalScrollIndicator={false}
+        style={styles.container}
+        contentContainerStyle={[
+          styles.content,
+          {
+            paddingTop: Math.max(insets.top + 8, 20),
+            paddingBottom: isInsideScanStack ? FLUID_TAB_BAR_CLEARANCE + insets.bottom : Math.max(insets.bottom + 24, 40),
+          },
+        ]}
+      refreshControl={
+        !isLocal && reportId ? (
+          <RefreshControl
+            refreshing={refreshing}
+            tintColor={Colors.primaryTeal}
+            colors={[Colors.primaryTeal]}
+            onRefresh={handleRefresh}
+          />
+        ) : undefined
+      }
     >
       {/* Header Bar */}
       <View style={styles.headerRow}>
         <View style={styles.headerTitleGroup}>
           {canGoBack && (
-            <TouchableOpacity
+            <FluidPressable
+              haptic
               style={styles.backHeaderBtn}
               onPress={() => navigation.goBack()}
               hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
               accessibilityLabel="Go back"
             >
-              <Ionicons name="chevron-back" size={20} color={Colors.primaryTeal} />
-            </TouchableOpacity>
+              <Ionicons name="chevron-back" size={20} color={Colors.primaryDark} />
+            </FluidPressable>
           )}
           <Text style={styles.header}>{t.screeningResult || 'Screening Result'}</Text>
         </View>
-        <View style={styles.completeBadge}>
-          <Ionicons name="checkmark-circle" size={16} color={Colors.success} />
-          <Text style={styles.completeText}>{t.completed || 'Completed'}</Text>
-        </View>
+        <MetricBadge label={t.completed || 'Completed'} tone="low" dot />
       </View>
 
       {/* Report Identifier Card */}
@@ -413,11 +558,16 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
           </View>
         </View>
         <Text style={styles.dateLabel}>
-          {new Date(response.generatedAt).toLocaleDateString(undefined, {
-            month: 'short',
-            day: 'numeric',
-            year: 'numeric',
-          })}
+          {(() => {
+            const dt = new Date(response.generatedAt);
+            return Number.isNaN(dt.getTime())
+              ? 'Date pending'
+              : dt.toLocaleDateString(undefined, {
+                  month: 'short',
+                  day: 'numeric',
+                  year: 'numeric',
+                });
+          })()}
         </Text>
       </View>
 
@@ -435,7 +585,7 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
       <TriageCard
         category={effectiveCategory}
         reportNumber={response.reportNumber}
-        patientId={record.patientIdentifier}
+        patientId={patientIdentifier}
         date={response.generatedAt}
         score={sinbadScore}
       />
@@ -457,51 +607,51 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
       <View style={styles.card}>
         <View style={styles.cardHeaderRow}>
           <Text style={styles.sectionTitle}>{t.capturedPhotograph || 'Captured Photograph'}</Text>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
             {d?.croppedImageBase64 ? (
-              <TouchableOpacity
+              <FluidPressable
+                haptic
                 style={[styles.maskToggleBtn, viewMode === 'roi' && styles.maskToggleBtnActive]}
                 onPress={() => setViewMode((prev) => (prev === 'framed' ? 'roi' : 'framed'))}
-                activeOpacity={0.8}
               >
                 <Ionicons
                   name={viewMode === 'roi' ? 'crop' : 'crop-outline'}
                   size={13}
-                  color={viewMode === 'roi' ? '#FFFFFF' : Colors.primaryTeal}
+                  color={viewMode === 'roi' ? Colors.accentMint : Colors.primaryTeal}
                 />
                 <Text style={[styles.maskToggleText, viewMode === 'roi' && styles.maskToggleTextActive]}>
                   {viewMode === 'roi' ? 'Wound ROI: ON' : 'Wound ROI: OFF'}
                 </Text>
-              </TouchableOpacity>
+              </FluidPressable>
             ) : null}
 
-            {d?.maskImageBase64 ? (
-              <TouchableOpacity
+            {Boolean(
+              d?.maskImageBase64 ||
+              d?.croppedMaskBase64 ||
+              (response as any)?.aiMaskImage ||
+              (response as any)?.maskImage ||
+              (response as any)?.croppedMaskImage
+            ) ? (
+              <FluidPressable
+                haptic
                 style={[styles.maskToggleBtn, showMask && styles.maskToggleBtnActive]}
                 onPress={() => setShowMask((prev) => !prev)}
-                activeOpacity={0.8}
               >
                 <Ionicons
                   name={showMask ? 'layers' : 'layers-outline'}
                   size={13}
-                  color={showMask ? '#FFFFFF' : Colors.primaryTeal}
+                  color={showMask ? Colors.accentMint : Colors.primaryTeal}
                 />
                 <Text style={[styles.maskToggleText, showMask && styles.maskToggleTextActive]}>
                   {showMask ? (t.aiMaskOn || 'AI Mask: ON') : (t.aiMaskOff || 'AI Mask: OFF')}
                 </Text>
-              </TouchableOpacity>
+              </FluidPressable>
             ) : null}
 
             {d?.arucoDetected ? (
-              <View style={styles.arucoBadge}>
-                <Ionicons name="scan-outline" size={14} color={Colors.success} />
-                <Text style={styles.arucoText}>{t.arucoCalibrated || 'ArUco Calibrated'}</Text>
-              </View>
+              <MetricBadge label={t.arucoCalibrated || 'ArUco Calibrated'} tone="low" dot />
             ) : (
-              <View style={[styles.arucoBadge, { backgroundColor: '#FEF3C7' }]}>
-                <Ionicons name="alert-circle-outline" size={14} color="#B45309" />
-                <Text style={[styles.arucoText, { color: '#B45309' }]}>Uncalibrated Estimate</Text>
-              </View>
+              <MetricBadge label="Uncalibrated Est." tone="moderate" dot />
             )}
           </View>
         </View>
@@ -509,10 +659,10 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
         {/* Frame / ROI Image Rendering */}
         {(() => {
           const resolvedBaseUri =
-            (record?.imageUri && typeof record.imageUri === 'string' && record.imageUri.trim().length > 0)
-              ? record.imageUri.trim()
-              : ((response as any)?.originalImage && typeof (response as any).originalImage === 'string' && (response as any).originalImage.trim().length > 0)
+            ((response as any)?.originalImage && typeof (response as any).originalImage === 'string' && (response as any).originalImage.trim().length > 0)
               ? (response as any).originalImage.trim()
+              : (record?.imageUri && typeof record.imageUri === 'string' && record.imageUri.trim().length > 0)
+              ? record.imageUri.trim()
               : ((response as any)?.croppedImage && typeof (response as any).croppedImage === 'string' && (response as any).croppedImage.trim().length > 0)
               ? (response as any).croppedImage.trim()
               : null;
@@ -581,15 +731,29 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
           <Text style={styles.subText}>{t.tissueBreakdownSub || 'Automated deep learning tissue segment breakdown'}</Text>
 
           {isZeroWound ? (
-            <View style={styles.intactEpitheliumContainer}>
-              <View style={styles.intactEpitheliumBar}>
-                <Ionicons name="shield-checkmark" size={17} color="#059669" />
-                <Text style={styles.intactEpitheliumText}>{t.intactEpithelium || 'Intact Epithelium: 100% (Healthy tissue)'}</Text>
+            doctorConfirmedOverride ? (
+              <View style={[styles.intactEpitheliumContainer, { backgroundColor: '#FEF2F2', borderColor: '#FECACA' }]}>
+                <View style={styles.intactEpitheliumBar}>
+                  <Ionicons name="alert-circle" size={17} color="#DC2626" />
+                  <Text style={[styles.intactEpitheliumText, { color: '#991B1B' }]}>
+                    Ulcer Confirmed by Physician
+                  </Text>
+                </View>
+                <Text style={[styles.intactSubtext, { color: '#7F1D1D' }]}>
+                  Automated segmentation did not measure an open boundary on this photo, but your attending clinician confirmed an active ulcer. Follow your physician care plan and confirm measurements at bedside.
+                </Text>
               </View>
-              <Text style={styles.intactSubtext}>
-                {t.intactEpitheliumSub || 'No necrotic tissue, slough, or active ulcerative breach identified by computer vision segmentation.'}
-              </Text>
-            </View>
+            ) : (
+              <View style={styles.intactEpitheliumContainer}>
+                <View style={styles.intactEpitheliumBar}>
+                  <Ionicons name="shield-checkmark" size={17} color="#059669" />
+                  <Text style={styles.intactEpitheliumText}>{t.intactEpithelium || 'Intact Epithelium: 100% (Healthy tissue)'}</Text>
+                </View>
+                <Text style={styles.intactSubtext}>
+                  {t.intactEpitheliumSub || 'No necrotic tissue, slough, or active ulcerative breach identified by computer vision segmentation.'}
+                </Text>
+              </View>
+            )
           ) : (
             <>
               {/* Stacked Progress Bar */}
@@ -603,28 +767,28 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
               <View style={styles.tissueGrid}>
                 <View style={styles.tissueItem}>
                   <View style={[styles.tissueDot, { backgroundColor: '#10B981' }]} />
-                  <View>
-                    <Text style={styles.tissueTitle}>{t.granulation || 'Granulation'}</Text>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={styles.tissueTitle} numberOfLines={1}>{t.granulation || 'Granulation'}</Text>
                     <Text style={styles.tissuePercent}>{gran}%</Text>
-                    <Text style={styles.tissueDesc}>{t.healingTissue || 'Healing tissue'}</Text>
+                    <Text style={styles.tissueDesc} numberOfLines={2}>{t.healingTissue || 'Healing tissue'}</Text>
                   </View>
                 </View>
 
                 <View style={styles.tissueItem}>
                   <View style={[styles.tissueDot, { backgroundColor: '#F59E0B' }]} />
-                  <View>
-                    <Text style={styles.tissueTitle}>{t.slough || 'Slough'}</Text>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={styles.tissueTitle} numberOfLines={1}>{t.slough || 'Slough'}</Text>
                     <Text style={styles.tissuePercent}>{slough}%</Text>
-                    <Text style={styles.tissueDesc}>{t.nonViableSlough || 'Non-viable slough'}</Text>
+                    <Text style={styles.tissueDesc} numberOfLines={2}>{t.nonViableSlough || 'Non-viable slough'}</Text>
                   </View>
                 </View>
 
                 <View style={styles.tissueItem}>
                   <View style={[styles.tissueDot, { backgroundColor: '#334155' }]} />
-                  <View>
-                    <Text style={styles.tissueTitle}>{t.necrotic || 'Necrotic'}</Text>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={styles.tissueTitle} numberOfLines={1}>{t.necrotic || 'Necrotic'}</Text>
                     <Text style={styles.tissuePercent}>{necrotic}%</Text>
-                    <Text style={styles.tissueDesc}>{t.necroticEschar || 'Necrotic eschar'}</Text>
+                    <Text style={styles.tissueDesc} numberOfLines={2}>{t.necroticEschar || 'Necrotic eschar'}</Text>
                   </View>
                 </View>
               </View>
@@ -645,8 +809,32 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
             <Row label="Ulcer / Infection Signal" value={`${d.infectionRiskPercent}% (Confirm clinically)`} />
             <Row
               label="Estimated Wound Area"
-              value={`${d.calculatedAreaCm2} cm²${d.arucoDetected ? '' : ' (Uncalibrated)'}`}
+              value={
+                doctorCleared
+                  ? '0.00 cm² (Ruled out by physician)'
+                  : doctorConfirmedOverride && isZeroWound
+                  ? 'Confirm at bedside (Physician Override)'
+                  : `${d.calculatedAreaCm2} cm²${d.arucoDetected ? '' : ' (Uncalibrated)'}`
+              }
             />
+            {hasRealCalipers && (
+              <Row
+                label="Measured Axes"
+                value={`${Number(d.majorAxisCm).toFixed(1)} × ${Number(d.minorAxisCm).toFixed(1)} cm${d.arucoDetected ? '' : ' (Uncalibrated)'}`}
+              />
+            )}
+            {Boolean(d.depthVisualAlert) && (
+              <View style={{ backgroundColor: '#FFFBEB', borderColor: '#FDE68A', borderWidth: 1, borderRadius: 10, padding: 10, marginTop: 8 }}>
+                <Text style={{ fontSize: 12, fontWeight: '700', color: '#92400E' }}>
+                  Depth Notice: 2D visual shading suggests a potentially deeper lesion. Clinical bedside exam required.
+                </Text>
+              </View>
+            )}
+            {modelWarningsList.map((warning, idx) => (
+              <View key={`mw-${idx}`} style={{ backgroundColor: '#FFFBEB', borderColor: '#FDE68A', borderWidth: 1, borderRadius: 10, padding: 10, marginTop: 6 }}>
+                <Text style={{ fontSize: 12, color: '#92400E', lineHeight: 17 }}>{String(warning)}</Text>
+              </View>
+            ))}
             <Row label="Foot Coverage" value={`${d.coveragePercentage}%`} />
             <Row
               label="Spatial Scale"
@@ -667,7 +855,7 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
           <View style={styles.cardHeaderRow}>
             <Text style={styles.sectionTitle}>Estimated Depth (2D Visual Heuristic)</Text>
             <View style={styles.metrologyBadge}>
-              <Ionicons name="cube-outline" size={13} color="#0284C7" />
+              <Ionicons name="cube-outline" size={13} color={Colors.primaryTeal} />
               <Text style={styles.metrologyBadgeText}>
                 {d.volumetric.depth_classification || '2D Heuristic'}
               </Text>
@@ -743,7 +931,7 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
         <View style={[styles.card, { borderColor: Colors.primaryTeal }]}>
           <View style={styles.actionHeader}>
             <Ionicons name="medical-outline" size={20} color={Colors.primaryTeal} />
-            <Text style={[styles.sectionTitle, { marginBottom: 0, marginLeft: 8 }]}>
+            <Text style={[styles.sectionTitle, { marginBottom: 0, marginLeft: 8, flex: 1 }]}>
               {hasDocReview ? 'Physician-Verified Care Protocol' : 'Recommended Care Protocol'}
             </Text>
           </View>
@@ -760,7 +948,7 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
       <View style={styles.card}>
         <View style={styles.actionHeader}>
           <Ionicons name="analytics-outline" size={20} color={Colors.primaryTeal} />
-          <Text style={[styles.sectionTitle, { marginBottom: 0, marginLeft: 8 }]}>Healing Timeline & Area Summary</Text>
+          <Text style={[styles.sectionTitle, { marginBottom: 0, marginLeft: 8, flex: 1 }]}>Healing Timeline & Area Summary</Text>
         </View>
 
         <View style={styles.healingRow}>
@@ -774,10 +962,20 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
           </View>
           <View style={styles.healingStatBox}>
             <Text style={[styles.healingStatVal, { color: isNormalSkin ? Colors.success : Colors.warning }]}>
-              {isNormalSkin ? '0.0 cm²' : `${d?.calculatedAreaCm2 != null ? d.calculatedAreaCm2.toFixed(2) : '0.00'} cm²`}
+              {doctorCleared
+                ? '0.0 cm²'
+                : doctorConfirmedOverride && isZeroWound
+                ? 'Bedside Exam'
+                : isNormalSkin
+                ? '0.0 cm²'
+                : `${d?.calculatedAreaCm2 != null ? d.calculatedAreaCm2.toFixed(2) : '0.00'} cm²`}
             </Text>
             <Text style={styles.healingStatLabel}>
-              {d?.arucoDetected ? 'Calibrated Area' : 'Uncalibrated Area Est.'}
+              {doctorConfirmedOverride && isZeroWound
+                ? 'Physician Confirmed'
+                : d?.arucoDetected
+                ? 'Calibrated Area'
+                : 'Uncalibrated Area Est.'}
             </Text>
           </View>
         </View>
@@ -799,36 +997,66 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
               {ref.departmentLabel}
             </Text>
             <Text style={{ fontSize: 11, color: '#64748B', marginTop: 2, marginBottom: 6 }}>
-              Ordered by {ref.physicianName} · {new Date(ref.createdAt).toLocaleString()}
+              Ordered by {ref.physicianName} · {(() => {
+                const dt = new Date(ref.createdAt);
+                return Number.isNaN(dt.getTime()) ? 'Recent' : dt.toLocaleString();
+              })()}
             </Text>
             {!!ref.clinicalNotes && (
               <Text style={{ fontSize: 12, lineHeight: 17, color: '#334155', marginBottom: 10 }}>
                 {ref.clinicalNotes}
               </Text>
             )}
-            <TouchableOpacity
+            <FluidPressable
+              haptic
               style={{
                 flexDirection: 'row',
                 alignItems: 'center',
                 justifyContent: 'center',
                 gap: 6,
                 backgroundColor: isStat ? '#DC2626' : '#D97706',
-                paddingVertical: 10,
-                borderRadius: 10,
+                minHeight: 46,
+                paddingVertical: 12,
+                paddingHorizontal: 16,
+                borderRadius: FluidRadii.buttonMd,
               }}
               onPress={() =>
                 root?.navigate(ROUTES.APPOINTMENT, {
                   isPriority: true,
                   patientIdentifier: patientIdentifier || ref.patientId,
+                  referralCode: ref.referralCode,
                 })
               }
-              activeOpacity={0.85}
             >
               <Ionicons name="calendar-outline" size={16} color={Colors.white} />
-              <Text style={{ color: Colors.white, fontSize: 12.5, fontWeight: '800' }}>
+              <Text style={{ color: Colors.white, fontSize: 13, fontWeight: '800' }} numberOfLines={1}>
                 Request Priority Consultation
               </Text>
-            </TouchableOpacity>
+            </FluidPressable>
+            <FluidPressable
+              haptic
+              disabled={acknowledgingRef === ref.referralCode}
+              style={{
+                marginTop: 8,
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 6,
+                backgroundColor: 'rgba(255, 255, 255, 0.80)',
+                borderWidth: 1,
+                borderColor: isStat ? 'rgba(185, 28, 28, 0.28)' : 'rgba(180, 83, 9, 0.28)',
+                minHeight: 40,
+                paddingVertical: 9,
+                paddingHorizontal: 14,
+                borderRadius: FluidRadii.buttonMd,
+              }}
+              onPress={() => handleAcknowledgeReferral(ref.referralCode)}
+            >
+              <Ionicons name="checkmark-done-outline" size={15} color={isStat ? '#B91C1C' : '#92400E'} />
+              <Text style={{ color: isStat ? '#B91C1C' : '#92400E', fontSize: 12.5, fontWeight: '800' }}>
+                {acknowledgingRef === ref.referralCode ? 'Clearing...' : 'Mark as Handled'}
+              </Text>
+            </FluidPressable>
           </View>
         );
       })()}
@@ -854,6 +1082,22 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
           <Text style={styles.doctorCardTitle}>
             {t.doctorAssessment || 'Attending Physician Assessment & Directives'}
           </Text>
+          {Boolean(doctorOverrideSummary) && (
+            <View
+              style={{
+                backgroundColor: doctorCleared ? '#ECFDF5' : '#FEF2F2',
+                borderColor: doctorCleared ? '#A7F3D0' : '#FECACA',
+                borderWidth: 1,
+                borderRadius: 10,
+                padding: 10,
+                marginBottom: 8,
+              }}
+            >
+              <Text style={{ fontSize: 12, fontWeight: '700', color: doctorCleared ? '#065F46' : '#991B1B', lineHeight: 17 }}>
+                {doctorOverrideSummary}
+              </Text>
+            </View>
+          )}
           {!!doctorReview.doctorNotes && (
             <Text style={styles.doctorCardNotes}>{doctorReview.doctorNotes}</Text>
           )}
@@ -861,9 +1105,12 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
           {/* Prescriptions */}
           {doctorReview.prescriptions && doctorReview.prescriptions.length > 0 && (
             <View style={styles.doctorSection}>
-              <Text style={styles.doctorSectionLabel}>
-                <Ionicons name="medkit-outline" size={13} color={Colors.primaryTeal} /> {t.prescribedMedications || 'Prescribed Regimen & Dressings'}
-              </Text>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, marginBottom: 6 }}>
+                <Ionicons name="medkit-outline" size={13} color={Colors.primaryTeal} />
+                <Text style={[styles.doctorSectionLabel, { marginBottom: 0 }]}>
+                  {t.prescribedMedications || 'Prescribed Regimen & Dressings'}
+                </Text>
+              </View>
               <View style={styles.medsChipsRow}>
                 {doctorReview.prescriptions.map((med: string, idx: number) => (
                   <View key={idx} style={styles.medChip}>
@@ -878,9 +1125,12 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
           {/* Precautions */}
           {doctorReview.precautions && doctorReview.precautions.length > 0 && (
             <View style={styles.doctorSection}>
-              <Text style={styles.doctorSectionLabel}>
-                <Ionicons name="checkmark-done-circle-outline" size={13} color={Colors.primaryTeal} /> {t.carePrecautions || 'Clinical Precautions & Care Plan'}
-              </Text>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, marginBottom: 6 }}>
+                <Ionicons name="checkmark-done-circle-outline" size={13} color={Colors.primaryTeal} />
+                <Text style={[styles.doctorSectionLabel, { marginBottom: 0 }]}>
+                  {t.carePrecautions || 'Clinical Precautions & Care Plan'}
+                </Text>
+              </View>
               {doctorReview.precautions.map((prec: string, idx: number) => (
                 <View key={idx} style={styles.precRow}>
                   <Ionicons name="checkmark-circle" size={13} color={Colors.primaryTeal} style={{ marginTop: 2 }} />
@@ -932,9 +1182,9 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
             <View style={[styles.timelineConnector, styles.timelineConnectorActive]} />
             <View style={styles.triageTimelineStep}>
               <View style={[styles.timelineIconCircle, styles.timelineIconCurrent]}>
-                <Ionicons name="time-outline" size={12} color="#0284C7" />
+                <Ionicons name="time-outline" size={12} color={Colors.primaryTeal} />
               </View>
-              <Text style={[styles.timelineStepLabel, { color: '#0284C7', fontWeight: '800' }]}>Doctor Review</Text>
+              <Text style={[styles.timelineStepLabel, { color: Colors.primaryTeal, fontWeight: '800' }]}>Doctor Review</Text>
             </View>
             <View style={styles.timelineConnector} />
             <View style={styles.triageTimelineStep}>
@@ -948,19 +1198,20 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
       )}
 
       {/* Action Buttons */}
-      <TouchableOpacity
+      <FluidPressable
+        haptic
         style={styles.pdfButton}
         onPress={openPdf}
         disabled={openingPdf}
-        activeOpacity={0.85}
       >
-        <Ionicons name="document-attach-outline" size={20} color={Colors.white} />
+        <Ionicons name="document-attach-outline" size={20} color={Colors.accentMint} />
         <Text style={styles.pdfText}>
           {openingPdf ? 'Generating PDF Report...' : (t.downloadPdfBtn || 'Download / View PDF Report')}
         </Text>
-      </TouchableOpacity>
+      </FluidPressable>
 
-      <TouchableOpacity
+      <FluidPressable
+        haptic
         style={[
           styles.bookApptBtn,
           sinbadScore >= 4 && { backgroundColor: '#DC2626' },
@@ -971,167 +1222,179 @@ export const ResultSummaryScreen = ({ route, navigation }: Props) => {
             patientIdentifier,
           })
         }
-        activeOpacity={0.85}
       >
-        <Ionicons name="calendar-outline" size={19} color={Colors.white} />
+        <Ionicons name="calendar-outline" size={19} color={sinbadScore >= 4 ? Colors.white : Colors.accentMint} />
         <Text style={styles.pdfText}>
           {sinbadScore >= 4 ? 'Book Priority Clinic Consultation' : (t.bookAppointment || 'Book Clinic Appointment')}
         </Text>
-      </TouchableOpacity>
+      </FluidPressable>
 
       {!isLocal && (
-        <TouchableOpacity
-          style={[styles.outlineBtn, { marginTop: 10, borderColor: '#0284C7' }]}
+        <FluidPressable
+          haptic
+          style={[styles.outlineBtn, { marginTop: 10 }]}
           onPress={handleExportFhir}
           disabled={exportingFhir}
-          activeOpacity={0.85}
         >
-          <Ionicons name="code-slash-outline" size={18} color="#0284C7" />
-          <Text style={[styles.outlineText, { color: '#0284C7' }]}>
+          <Ionicons name="code-slash-outline" size={18} color={Colors.primaryTeal} />
+          <Text style={styles.outlineText}>
             {exportingFhir ? 'Exporting Summary...' : (t.exportFhirBtn || 'Export Medical Summary (FHIR)')}
           </Text>
-        </TouchableOpacity>
+        </FluidPressable>
       )}
 
       {!isLocal && (
-        <TouchableOpacity
-          style={[styles.outlineBtn, { marginTop: 10, marginBottom: 4, borderColor: reverifySent ? '#10B981' : '#0D9488' }]}
+        <FluidPressable
+          haptic
+          style={[styles.outlineBtn, { marginTop: 10, marginBottom: 4, borderColor: reverifySent ? '#10B981' : 'rgba(18, 70, 78, 0.24)' }]}
           onPress={handleRequestReverify}
           disabled={requestingReverify || reverifySent}
-          activeOpacity={0.85}
         >
           <Ionicons
             name={reverifySent ? 'checkmark-circle-outline' : 'refresh-circle-outline'}
             size={18}
-            color={reverifySent ? '#10B981' : Colors.primaryTeal}
+            color={reverifySent ? '#047857' : Colors.primaryTeal}
           />
-          <Text style={[styles.outlineText, reverifySent && { color: '#10B981' }]}>
+          <Text style={[styles.outlineText, reverifySent && { color: '#047857' }]}>
             {requestingReverify
               ? 'Sending Re-Verification Request...'
               : reverifySent
               ? (t.reverifyPendingBtn || 'Re-Review Requested — Waiting for Doctor')
               : (t.requestReverifyBtn || 'Request Doctor Re-Review')}
           </Text>
-        </TouchableOpacity>
+        </FluidPressable>
       )}
 
       <View style={styles.navButtonsRow}>
-        <TouchableOpacity
-          style={[styles.outlineBtn, { flex: 1, marginRight: 6 }]}
+        <FluidPressable
+          haptic
+          containerStyle={{ flex: 1, marginRight: 6 }}
+          style={styles.outlineBtn}
           onPress={() => goToTab('History')}
-          activeOpacity={0.85}
         >
-          <Ionicons name="time-outline" size={18} color={Colors.primaryTeal} />
-          <Text style={styles.outlineText}>{t.myReports || 'Past Reports'}</Text>
-        </TouchableOpacity>
+          <Ionicons name="time-outline" size={18} color={Colors.primaryDark} />
+          <Text style={styles.outlineText} numberOfLines={1}>{t.myReports || 'Past Reports'}</Text>
+        </FluidPressable>
 
-        <TouchableOpacity
-          style={[styles.homeBtn, { flex: 1, marginLeft: 6 }]}
+        <FluidPressable
+          haptic
+          containerStyle={{ flex: 1, marginLeft: 6 }}
+          style={styles.homeBtn}
           onPress={() => goToTab('Home')}
-          activeOpacity={0.85}
         >
-          <Ionicons name="home-outline" size={18} color={Colors.white} />
-          <Text style={styles.homeBtnText}>{t.home || 'Return Home'}</Text>
-        </TouchableOpacity>
+          <Ionicons name="home-outline" size={18} color={Colors.accentMint} />
+          <Text style={styles.homeBtnText} numberOfLines={1}>{t.home || 'Return Home'}</Text>
+        </FluidPressable>
       </View>
 
       {/* Medical Disclaimer */}
       <View style={styles.disclaimer}>
-        <Ionicons name="shield-checkmark-outline" size={20} color={Colors.textSecondary} />
+        <Ionicons name="shield-checkmark-outline" size={20} color={Colors.primaryTeal} />
         <Text style={styles.disclaimerText}>
           {t.disclaimer || 'Screening aid only — not a standalone medical diagnosis. Always consult a licensed physician for clinical diagnosis and treatment.'}
         </Text>
       </View>
 
       {/* Physician Re-Verification Notes Modal */}
-      <Modal
+      <FluidModal
         visible={reverifyModalOpen}
-        transparent
-        animationType="slide"
-        onRequestClose={() => {
+        onClose={() => {
           if (!requestingReverify) setReverifyModalOpen(false);
         }}
+        avoidKeyboard
       >
-        <KeyboardAvoidingView
-          style={styles.reverifyBackdrop}
-          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-        >
-          <View style={styles.reverifyCard}>
-            <View style={styles.reverifyHeader}>
-              <Text style={styles.reverifyTitle}>Request Physician Re-Verification</Text>
-              <TouchableOpacity
-                onPress={() => !requestingReverify && setReverifyModalOpen(false)}
-                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+        <FluidModalHeader
+          title="Request Physician Re-Verification"
+          subtitle={reportId ? `Report ${reportId}` : 'Attach notes or extra wound angles'}
+          icon="refresh-circle"
+          onClose={() => {
+            if (!requestingReverify) setReverifyModalOpen(false);
+          }}
+          closeDisabled={requestingReverify}
+        />
+        <ScrollView contentContainerStyle={styles.reverifyBody} keyboardShouldPersistTaps="handled">
+          <Text style={styles.reverifySub}>
+            Share any changes in pain, redness, swelling, drainage, or questions for your attending physician:
+          </Text>
+          <TextInput
+            style={styles.reverifyInput}
+            value={reverifyNotes}
+            onChangeText={setReverifyNotes}
+            multiline
+            textAlignVertical="top"
+            placeholder="e.g., Redness around the heel increased since yesterday, mild warmth..."
+            placeholderTextColor={Colors.textMuted}
+            maxLength={600}
+          />
+          <View style={{ marginBottom: 14 }}>
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+              <Text style={{ fontSize: 12, fontWeight: '800', color: Colors.textSecondary }}>
+                Additional Wound Photos ({reverifyPhotos.length}/4)
+              </Text>
+              <FluidPressable
+                haptic
+                onPress={handleAddReverifyPhoto}
+                disabled={requestingReverify || reverifyPhotos.length >= 4}
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 5,
+                  paddingHorizontal: 12,
+                  paddingVertical: 7,
+                  borderRadius: FluidRadii.pill,
+                  backgroundColor: '#EDF7F6',
+                  borderWidth: 1,
+                  borderColor: 'rgba(18, 70, 78, 0.18)',
+                }}
               >
-                <Ionicons name="close" size={22} color={Colors.textSecondary} />
-              </TouchableOpacity>
+                <Ionicons name="camera-outline" size={14} color={Colors.primaryDark} />
+                <Text style={{ fontSize: 11.5, fontWeight: '800', color: Colors.primaryDark }}>Add Photo</Text>
+              </FluidPressable>
             </View>
-            <Text style={styles.reverifySub}>
-              Share any changes in pain, redness, swelling, drainage, or questions for your attending physician:
-            </Text>
-            <TextInput
-              style={styles.reverifyInput}
-              value={reverifyNotes}
-              onChangeText={setReverifyNotes}
-              multiline
-              textAlignVertical="top"
-              placeholder="e.g., Redness around the heel increased since yesterday, mild warmth..."
-              placeholderTextColor={Colors.textMuted}
-              maxLength={600}
-            />
-            <View style={{ marginBottom: 14 }}>
-              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                <Text style={{ fontSize: 12, fontWeight: '800', color: Colors.textSecondary }}>
-                  Additional Wound Photos ({reverifyPhotos.length}/4)
-                </Text>
-                <TouchableOpacity
-                  onPress={handleAddReverifyPhoto}
-                  disabled={requestingReverify || reverifyPhotos.length >= 4}
-                  style={{ flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, backgroundColor: Colors.primaryLight }}
-                >
-                  <Ionicons name="camera-outline" size={14} color={Colors.primaryDark} />
-                  <Text style={{ fontSize: 11.5, fontWeight: '800', color: Colors.primaryDark }}>Add Photo</Text>
-                </TouchableOpacity>
-              </View>
-              {reverifyPhotos.length > 0 && (
-                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
-                  {reverifyPhotos.map((uri, idx) => (
-                    <View key={idx} style={{ position: 'relative' }}>
-                      <Image source={{ uri }} style={{ width: 64, height: 64, borderRadius: 10, backgroundColor: '#E2E8F0' }} />
-                      <TouchableOpacity
-                        onPress={() => setReverifyPhotos((prev) => prev.filter((_, i) => i !== idx))}
-                        style={{ position: 'absolute', top: -5, right: -5, width: 20, height: 20, borderRadius: 10, backgroundColor: '#DC2626', alignItems: 'center', justifyContent: 'center' }}
-                      >
-                        <Ionicons name="close" size={12} color="#FFFFFF" />
-                      </TouchableOpacity>
-                    </View>
-                  ))}
-                </ScrollView>
-              )}
-            </View>
-            <View style={styles.reverifyActions}>
-              <TouchableOpacity
-                style={[styles.outlineBtn, { flex: 1, height: 46 }]}
-                disabled={requestingReverify}
-                onPress={() => setReverifyModalOpen(false)}
-              >
-                <Text style={styles.outlineText}>{t.cancel || 'Cancel'}</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.homeBtn, { flex: 1.3, height: 46 }]}
-                disabled={requestingReverify}
-                onPress={submitReverificationRequest}
-              >
-                <Ionicons name="send-outline" size={16} color={Colors.white} />
-                <Text style={styles.homeBtnText}>
-                  {requestingReverify ? 'Sending...' : 'Send to Doctor'}
-                </Text>
-              </TouchableOpacity>
-            </View>
+            {reverifyPhotos.length > 0 && (
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingTop: 6, paddingRight: 6 }}>
+                {reverifyPhotos.map((uri, idx) => (
+                  <View key={idx} style={{ position: 'relative' }}>
+                    <Image source={{ uri }} style={{ width: 64, height: 64, borderRadius: 12, backgroundColor: '#E2E8F0' }} />
+                    <TouchableOpacity
+                      onPress={() => setReverifyPhotos((prev) => prev.filter((_, i) => i !== idx))}
+                      hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                      style={{ position: 'absolute', top: -5, right: -5, width: 22, height: 22, borderRadius: 11, backgroundColor: '#DC2626', alignItems: 'center', justifyContent: 'center' }}
+                    >
+                      <Ionicons name="close" size={12} color="#FFFFFF" />
+                    </TouchableOpacity>
+                  </View>
+                ))}
+              </ScrollView>
+            )}
           </View>
-        </KeyboardAvoidingView>
-      </Modal>
-    </ScrollView>
+          <View style={styles.reverifyActions}>
+            <FluidPressable
+              haptic
+              containerStyle={{ flex: 1 }}
+              style={[styles.outlineBtn, { height: 48 }]}
+              disabled={requestingReverify}
+              onPress={() => setReverifyModalOpen(false)}
+            >
+              <Text style={styles.outlineText}>{t.cancel || 'Cancel'}</Text>
+            </FluidPressable>
+            <FluidPressable
+              haptic
+              containerStyle={{ flex: 1.3 }}
+              style={[styles.homeBtn, { height: 48 }]}
+              disabled={requestingReverify}
+              onPress={submitReverificationRequest}
+            >
+              <Ionicons name="send-outline" size={16} color={Colors.accentMint} />
+              <Text style={styles.homeBtnText}>
+                {requestingReverify ? 'Sending...' : 'Send to Doctor'}
+              </Text>
+            </FluidPressable>
+          </View>
+        </ScrollView>
+      </FluidModal>
+      </ScrollView>
+    </AmbientCanvas>
   );
 };
 
@@ -1143,26 +1406,27 @@ const Row = ({ label, value }: { label: string; value: string }) => (
 );
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: Colors.background },
+  container: { flex: 1, backgroundColor: 'transparent' },
   content: { padding: 16, paddingBottom: 36 },
   headerRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+    gap: 8,
     marginBottom: 10,
   },
-  headerTitleGroup: { flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 },
+  headerTitleGroup: { flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1, minWidth: 0 },
   backHeaderBtn: {
-    width: 34,
-    height: 34,
-    borderRadius: 10,
-    backgroundColor: Colors.white,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: 'rgba(255, 255, 255, 0.90)',
     borderWidth: 1,
-    borderColor: Colors.border,
+    borderColor: 'rgba(18, 70, 78, 0.14)',
     alignItems: 'center',
     justifyContent: 'center',
   },
-  header: { fontSize: 22, fontWeight: '900', color: Colors.textPrimary, flexShrink: 1 },
+  header: { ...FluidTypography.screenTitle, color: Colors.primaryDark, flexShrink: 1 },
   completeBadge: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1174,19 +1438,20 @@ const styles = StyleSheet.create({
   },
   completeText: { fontSize: 11, fontWeight: '800', color: Colors.success },
   reportHeader: {
-    backgroundColor: Colors.white,
-    borderWidth: 1,
-    borderColor: Colors.border,
-    borderRadius: 14,
+    backgroundColor: FluidColors.cardSurface,
+    borderWidth: 1.25,
+    borderColor: 'rgba(255, 255, 255, 0.94)',
+    borderRadius: 20,
     padding: 14,
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
     marginBottom: 8,
+    ...FluidShadows.card,
   },
   reportLabel: { fontSize: 11, fontWeight: '900', color: Colors.textMuted, letterSpacing: 0.8 },
-  reportNumber: { fontSize: 17, fontWeight: '900', color: Colors.primaryTeal, marginTop: 2 },
-  dateLabel: { fontSize: 12, fontWeight: '600', color: Colors.textSecondary },
+  reportNumber: { fontSize: 17, fontWeight: '900', color: Colors.primaryTeal, marginTop: 2, fontVariant: ['tabular-nums'] },
+  dateLabel: { fontSize: 12, fontWeight: '600', color: Colors.textSecondary, fontVariant: ['tabular-nums'] },
   offline: {
     backgroundColor: '#FFF6E1',
     padding: 12,
@@ -1234,31 +1499,36 @@ const styles = StyleSheet.create({
     gap: 7,
   },
   intactEpitheliumText: {
+    flex: 1,
+    flexShrink: 1,
     fontSize: 13,
     fontWeight: '800',
     color: '#15803D',
   },
   intactSubtext: {
-    fontSize: 11,
+    fontSize: 11.5,
     color: '#166534',
     marginTop: 4,
-    lineHeight: 15,
+    lineHeight: 16,
   },
   card: {
-    backgroundColor: Colors.white,
-    borderWidth: 1,
-    borderColor: Colors.border,
-    borderRadius: 16,
-    padding: 14,
+    backgroundColor: FluidColors.cardSurfaceStrong,
+    borderWidth: 1.25,
+    borderColor: 'rgba(255, 255, 255, 0.94)',
+    borderRadius: 22,
+    padding: 16,
     marginTop: 10,
+    ...FluidShadows.card,
   },
   cardHeaderRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 8,
     marginBottom: 10,
   },
-  sectionTitle: { fontSize: 15, fontWeight: '800', color: Colors.textPrimary, marginBottom: 8 },
+  sectionTitle: { fontSize: 15, fontWeight: '800', color: Colors.primaryDark, marginBottom: 8, flexShrink: 1, ...FluidTypography.base },
   subText: { fontSize: 11, color: Colors.textSecondary, marginBottom: 12 },
   arucoBadge: {
     flexDirection: 'row',
@@ -1291,38 +1561,40 @@ const styles = StyleSheet.create({
     marginBottom: 14,
   },
   barSegment: { height: '100%' },
-  tissueGrid: { flexDirection: 'row', justifyContent: 'space-between' },
-  tissueItem: { flexDirection: 'row', alignItems: 'flex-start', flex: 1 },
-  tissueDot: { width: 10, height: 10, borderRadius: 5, marginTop: 4, marginRight: 6 },
-  tissueTitle: { fontSize: 11, fontWeight: '700', color: Colors.textPrimary },
-  tissuePercent: { fontSize: 16, fontWeight: '900', color: Colors.textPrimary, marginTop: 1 },
-  tissueDesc: { fontSize: 11, color: Colors.textMuted, marginTop: 1 },
+  tissueGrid: { flexDirection: 'row', justifyContent: 'space-between', gap: 8 },
+  tissueItem: { flexDirection: 'row', alignItems: 'flex-start', flex: 1, minWidth: 0 },
+  tissueDot: { width: 10, height: 10, borderRadius: 5, marginTop: 4, marginRight: 6, flexShrink: 0 },
+  tissueTitle: { fontSize: 11, fontWeight: '700', color: Colors.primaryDark, ...FluidTypography.base },
+  tissuePercent: { fontSize: 16, fontWeight: '800', color: Colors.primaryDark, marginTop: 1, ...FluidTypography.tabularNums },
+  tissueDesc: { fontSize: 10.5, color: Colors.textMuted, marginTop: 1, lineHeight: 14 },
   dataRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
+    alignItems: 'flex-start',
+    gap: 12,
     paddingVertical: 8,
     borderBottomWidth: 1,
-    borderBottomColor: '#EEF3F5',
+    borderBottomColor: 'rgba(18, 70, 78, 0.08)',
   },
   dataLabel: { fontSize: 12, color: Colors.textSecondary, flex: 1 },
-  dataValue: { fontSize: 12, color: Colors.textPrimary, fontWeight: '800', textAlign: 'right', flex: 1.2 },
-  sinbadGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 4 },
+  dataValue: { fontSize: 12, color: Colors.primaryDark, fontWeight: '800', textAlign: 'right', flex: 1.2, ...FluidTypography.tabularNums },
+  sinbadGrid: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', rowGap: 8, marginTop: 4 },
   sinbadItem: {
-    width: '48%',
-    backgroundColor: '#F8FAFC',
-    borderRadius: 10,
+    width: '48.5%',
+    backgroundColor: '#F8FCFB',
+    borderRadius: 14,
     padding: 10,
     borderWidth: 1,
-    borderColor: '#E2E8F0',
+    borderColor: 'rgba(18, 70, 78, 0.10)',
   },
-  sinbadTop: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
-  sinbadName: { fontSize: 11, fontWeight: '800', color: Colors.textPrimary, flex: 1 },
-  sinbadBadge: { paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6 },
+  sinbadTop: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 4 },
+  sinbadName: { fontSize: 11, fontWeight: '800', color: Colors.primaryDark, flex: 1, minWidth: 0, ...FluidTypography.base },
+  sinbadBadge: { paddingHorizontal: 6, paddingVertical: 2, borderRadius: 999, flexShrink: 0 },
   sinbadBadgeActive: { backgroundColor: '#FEE2E2' },
-  sinbadBadgeZero: { backgroundColor: '#E2E8F0' },
-  sinbadBadgeText: { fontSize: 11.5, fontWeight: '900' },
+  sinbadBadgeZero: { backgroundColor: '#E6EFF0' },
+  sinbadBadgeText: { fontSize: 10.5, fontWeight: '800', ...FluidTypography.tabularNums },
   sinbadActiveText: { color: '#DC2626' },
-  sinbadZeroText: { color: '#64748B' },
+  sinbadZeroText: { color: '#475569' },
   sinbadDesc: { fontSize: 11.5, color: Colors.textSecondary, marginTop: 4 },
   findingRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 6, marginBottom: 6 },
   findingText: { fontSize: 12, color: Colors.textPrimary, lineHeight: 18, flex: 1 },
@@ -1331,55 +1603,62 @@ const styles = StyleSheet.create({
   deadlinePill: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
-    backgroundColor: '#E0F2FE',
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 8,
+    gap: 5,
+    maxWidth: '100%',
+    backgroundColor: '#EDF7F6',
+    borderWidth: 1,
+    borderColor: 'rgba(18, 70, 78, 0.16)',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 14,
     alignSelf: 'flex-start',
     marginVertical: 8,
   },
-  deadlineText: { fontSize: 11, fontWeight: '800', color: Colors.primaryTeal },
-  protocolBody: { fontSize: 12, color: Colors.textSecondary, lineHeight: 18, marginTop: 4 },
+  deadlineText: { fontSize: 11.5, fontWeight: '800', color: Colors.primaryDark, flexShrink: 1 },
+  protocolBody: { fontSize: 12.5, color: Colors.textSecondary, lineHeight: 18, marginTop: 4 },
   pdfButton: {
-    height: 52,
-    borderRadius: 14,
+    minHeight: 52,
+    paddingVertical: 13,
+    paddingHorizontal: 20,
+    borderRadius: FluidRadii.buttonLg,
     backgroundColor: Colors.primaryTeal,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
     marginTop: 16,
-    shadowColor: Colors.primaryTeal,
-    shadowOffset: { width: 0, height: 3 },
-    shadowOpacity: 0.25,
-    shadowRadius: 5,
-    elevation: 3,
+    ...FluidShadows.buttonPrimary,
   },
-  pdfText: { color: Colors.white, fontWeight: '900', fontSize: 15 },
+  pdfText: { color: Colors.white, fontWeight: '800', fontSize: 14.5, flexShrink: 1, textAlign: 'center', ...FluidTypography.base },
   navButtonsRow: { flexDirection: 'row', marginTop: 10 },
   outlineBtn: {
-    height: 48,
-    borderRadius: 12,
-    borderWidth: 1.5,
-    borderColor: Colors.primaryTeal,
+    minHeight: 48,
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    borderRadius: FluidRadii.buttonMd,
+    borderWidth: 1.25,
+    borderColor: 'rgba(18, 70, 78, 0.24)',
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 6,
-    backgroundColor: Colors.white,
+    backgroundColor: FluidColors.buttonSurface,
+    elevation: 0,
   },
-  outlineText: { color: Colors.primaryTeal, fontWeight: '800', fontSize: 13 },
+  outlineText: { color: Colors.primaryDark, fontWeight: '800', fontSize: 13, flexShrink: 1, textAlign: 'center', ...FluidTypography.base },
   homeBtn: {
-    height: 48,
-    borderRadius: 12,
-    backgroundColor: '#0F766E',
+    minHeight: 48,
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    borderRadius: FluidRadii.buttonMd,
+    backgroundColor: Colors.primaryTeal,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 6,
+    ...FluidShadows.buttonPrimary,
   },
-  homeBtnText: { color: Colors.white, fontWeight: '800', fontSize: 13 },
+  homeBtnText: { color: Colors.white, fontWeight: '800', fontSize: 13, flexShrink: 1, textAlign: 'center', ...FluidTypography.base },
   disclaimer: {
     flexDirection: 'row',
     backgroundColor: Colors.surfaceVariant,
@@ -1435,11 +1714,11 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: FluidRadii.pill,
     borderWidth: 1,
-    borderColor: Colors.primaryTeal,
+    borderColor: 'rgba(18, 70, 78, 0.24)',
     backgroundColor: Colors.white,
   },
   maskToggleBtnActive: {
@@ -1481,17 +1760,17 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    paddingHorizontal: 8,
+    paddingHorizontal: 9,
     paddingVertical: 4,
-    borderRadius: 8,
-    backgroundColor: '#F0F9FF',
+    borderRadius: FluidRadii.pill,
+    backgroundColor: '#EDF7F6',
     borderWidth: 1,
-    borderColor: '#BAE6FD',
+    borderColor: 'rgba(18, 70, 78, 0.16)',
   },
   metrologyBadgeText: {
-    fontSize: 11.5,
+    fontSize: 11,
     fontWeight: '800',
-    color: '#0369A1',
+    color: Colors.primaryDark,
   },
   metricGrid: {
     flexDirection: 'row',
@@ -1500,25 +1779,31 @@ const styles = StyleSheet.create({
   },
   metricBox: {
     flex: 1,
-    backgroundColor: '#F8FAFC',
-    borderRadius: 12,
+    minWidth: 0,
+    backgroundColor: '#F8FCFB',
+    borderRadius: 14,
     borderWidth: 1,
-    borderColor: '#E2E8F0',
+    borderColor: 'rgba(18, 70, 78, 0.10)',
     paddingVertical: 12,
+    paddingHorizontal: 6,
     alignItems: 'center',
     justifyContent: 'center',
   },
   metricVal: {
-    fontSize: 16,
-    fontWeight: '900',
+    fontSize: 15.5,
+    fontWeight: '800',
     color: Colors.primaryTeal,
+    textAlign: 'center',
+    ...FluidTypography.tabularNums,
   },
   metricLabel: {
-    fontSize: 11.5,
+    fontSize: 10.5,
     fontWeight: '700',
     color: Colors.textSecondary,
-    marginTop: 2,
+    marginTop: 3,
+    textAlign: 'center',
     textTransform: 'uppercase',
+    ...FluidTypography.base,
   },
   healingRow: {
     flexDirection: 'row',
@@ -1527,25 +1812,31 @@ const styles = StyleSheet.create({
   },
   healingStatBox: {
     flex: 1,
-    backgroundColor: '#F8FAFC',
+    minWidth: 0,
+    backgroundColor: '#F8FCFB',
     borderRadius: 14,
     borderWidth: 1,
-    borderColor: '#E2E8F0',
-    padding: 12,
+    borderColor: 'rgba(18, 70, 78, 0.10)',
+    paddingVertical: 12,
+    paddingHorizontal: 8,
     alignItems: 'center',
     justifyContent: 'center',
   },
   healingStatVal: {
-    fontSize: 17,
-    fontWeight: '900',
+    fontSize: 16,
+    fontWeight: '800',
     color: Colors.primaryTeal,
+    textAlign: 'center',
+    ...FluidTypography.tabularNums,
   },
   healingStatLabel: {
-    fontSize: 11.5,
+    fontSize: 10.5,
     fontWeight: '700',
     color: Colors.textSecondary,
-    marginTop: 2,
+    marginTop: 3,
+    textAlign: 'center',
     textTransform: 'uppercase',
+    ...FluidTypography.base,
   },
   tissueBarContainer: {
     height: 12,
@@ -1580,60 +1871,66 @@ const styles = StyleSheet.create({
     color: Colors.textSecondary,
   },
   doctorCard: {
-    borderRadius: 18,
+    borderRadius: 22,
     padding: 16,
-    marginBottom: 14,
-    borderWidth: 1,
-    borderColor: '#CCFBF1',
-    shadowColor: '#0F172A',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.05,
-    shadowRadius: 10,
-    elevation: 3,
+    marginTop: 10,
+    marginBottom: 4,
+    borderWidth: 1.25,
+    borderColor: 'rgba(18, 70, 78, 0.14)',
+    ...FluidShadows.card,
   },
   doctorCardHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 8,
     marginBottom: 8,
   },
   doctorBadge: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    backgroundColor: '#F0FDFA',
+    flexShrink: 1,
+    maxWidth: '100%',
+    backgroundColor: '#EDF7F6',
     paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 8,
+    paddingVertical: 5,
+    borderRadius: 999,
     borderWidth: 1,
-    borderColor: '#CCFBF1',
+    borderColor: 'rgba(18, 70, 78, 0.16)',
   },
   doctorBadgeText: {
     fontSize: 12,
     fontWeight: '800',
-    color: '#0F766E',
+    color: Colors.primaryDark,
+    flexShrink: 1,
+    ...FluidTypography.base,
   },
   doctorStatusPill: {
-    backgroundColor: '#0D9488',
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 6,
+    backgroundColor: Colors.primaryTeal,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 999,
+    flexShrink: 0,
   },
   doctorStatusText: {
-    fontSize: 11,
+    fontSize: 10.5,
     fontWeight: '800',
     color: '#FFFFFF',
     textTransform: 'uppercase',
-    letterSpacing: 0.5,
+    letterSpacing: 0.4,
+    ...FluidTypography.base,
   },
   doctorCardTitle: {
-    fontSize: 14,
-    fontWeight: '900',
-    color: Colors.textPrimary,
+    fontSize: 14.5,
+    fontWeight: '800',
+    color: Colors.primaryDark,
     marginBottom: 4,
+    ...FluidTypography.base,
   },
   doctorCardNotes: {
-    fontSize: 12,
+    fontSize: 12.5,
     color: Colors.textSecondary,
     lineHeight: 18,
     marginBottom: 10,
@@ -1641,16 +1938,18 @@ const styles = StyleSheet.create({
   doctorSection: {
     marginTop: 8,
     borderTopWidth: 1,
-    borderTopColor: '#F1F5F9',
+    borderTopColor: 'rgba(18, 70, 78, 0.08)',
     paddingTop: 8,
   },
   doctorSectionLabel: {
-    fontSize: 11.5,
+    fontSize: 11,
     fontWeight: '800',
-    color: '#0F766E',
+    color: Colors.primaryTeal,
     textTransform: 'uppercase',
     letterSpacing: 0.4,
     marginBottom: 6,
+    flexShrink: 1,
+    ...FluidTypography.base,
   },
   medsChipsRow: {
     flexDirection: 'row',
@@ -1661,17 +1960,19 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
+    maxWidth: '100%',
     backgroundColor: '#FFFFFF',
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 8,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 10,
     borderWidth: 1,
-    borderColor: '#E2E8F0',
+    borderColor: 'rgba(18, 70, 78, 0.12)',
   },
   medChipText: {
-    fontSize: 11,
+    fontSize: 11.5,
     fontWeight: '700',
-    color: Colors.textPrimary,
+    color: Colors.primaryDark,
+    flexShrink: 1,
   },
   precRow: {
     flexDirection: 'row',
@@ -1680,7 +1981,7 @@ const styles = StyleSheet.create({
     marginBottom: 4,
   },
   precText: {
-    fontSize: 11,
+    fontSize: 11.5,
     color: Colors.textSecondary,
     flex: 1,
     lineHeight: 16,
@@ -1688,60 +1989,61 @@ const styles = StyleSheet.create({
   doctorFollowUpBox: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
-    backgroundColor: '#F8FAFC',
+    gap: 8,
+    backgroundColor: '#F8FCFB',
     paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 10,
+    paddingVertical: 9,
+    borderRadius: 12,
     marginTop: 10,
     borderWidth: 1,
-    borderColor: '#E2E8F0',
+    borderColor: 'rgba(18, 70, 78, 0.12)',
   },
   doctorFollowUpText: {
-    fontSize: 11.5,
-    color: Colors.textPrimary,
+    flex: 1,
+    fontSize: 12,
+    color: Colors.primaryDark,
+    ...FluidTypography.tabularNums,
   },
 
   /* Triage Pending Card */
   triagePendingCard: {
-    borderRadius: 18,
+    borderRadius: 22,
     padding: 16,
-    marginBottom: 14,
+    marginTop: 10,
+    marginBottom: 4,
     borderWidth: 1,
-    borderColor: '#E2E8F0',
-    shadowColor: '#0F172A',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.04,
-    shadowRadius: 10,
-    elevation: 2,
+    borderColor: 'rgba(18, 70, 78, 0.12)',
+    ...FluidShadows.card,
   },
   triagePendingHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 8,
     marginBottom: 8,
   },
   triagePendingBadge: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    backgroundColor: '#F0F9FF',
-    paddingHorizontal: 8,
+    backgroundColor: '#EDF7F6',
+    paddingHorizontal: 9,
     paddingVertical: 4,
-    borderRadius: 6,
+    borderRadius: FluidRadii.pill,
     borderWidth: 1,
-    borderColor: '#BAE6FD',
+    borderColor: 'rgba(18, 70, 78, 0.16)',
   },
   pulseDotBlue: {
     width: 6,
     height: 6,
     borderRadius: 3,
-    backgroundColor: '#0284C7',
+    backgroundColor: Colors.primaryTeal,
   },
   triagePendingBadgeText: {
     fontSize: 11,
     fontWeight: '800',
-    color: '#0369A1',
+    color: Colors.primaryDark,
     letterSpacing: 0.3,
   },
   triagePendingReportId: {
@@ -1788,9 +2090,9 @@ const styles = StyleSheet.create({
     backgroundColor: '#10B981',
   },
   timelineIconCurrent: {
-    backgroundColor: '#E0F2FE',
+    backgroundColor: '#EDF7F6',
     borderWidth: 1.5,
-    borderColor: '#0284C7',
+    borderColor: Colors.primaryTeal,
   },
   timelineIconWaiting: {
     backgroundColor: '#F1F5F9',
@@ -1810,41 +2112,24 @@ const styles = StyleSheet.create({
     marginBottom: 14,
   },
   timelineConnectorActive: {
-    backgroundColor: '#BAE6FD',
+    backgroundColor: 'rgba(18, 70, 78, 0.30)',
   },
   bookApptBtn: {
-    height: 50,
-    borderRadius: 14,
-    backgroundColor: '#0284C7',
+    minHeight: 50,
+    paddingVertical: 13,
+    paddingHorizontal: 20,
+    borderRadius: FluidRadii.buttonLg,
+    backgroundColor: Colors.primaryDark,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
     marginTop: 10,
+    ...FluidShadows.buttonPrimary,
   },
-  reverifyBackdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(15, 23, 42, 0.55)',
-    justifyContent: 'center',
+  reverifyBody: {
+    backgroundColor: '#FFFFFF',
     padding: 20,
-  },
-  reverifyCard: {
-    backgroundColor: Colors.white,
-    borderRadius: 18,
-    padding: 18,
-  },
-  reverifyHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 8,
-  },
-  reverifyTitle: {
-    fontSize: 16,
-    fontWeight: '900',
-    color: Colors.textPrimary,
-    flex: 1,
-    paddingRight: 8,
   },
   reverifySub: {
     fontSize: 12.5,
@@ -1855,12 +2140,12 @@ const styles = StyleSheet.create({
   reverifyInput: {
     minHeight: 96,
     borderWidth: 1,
-    borderColor: Colors.border,
-    borderRadius: 12,
-    backgroundColor: '#F8FAFC',
+    borderColor: 'rgba(18, 70, 78, 0.14)',
+    borderRadius: 14,
+    backgroundColor: '#F8FCFB',
     padding: 12,
     fontSize: 13.5,
-    color: Colors.textPrimary,
+    color: Colors.primaryDark,
     marginBottom: 14,
   },
   reverifyActions: {

@@ -1,0 +1,84 @@
+# ==============================================================================
+# Heal6 Public Cloud Production Overlay
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+# ==============================================================================
+
+services:
+  heal6-caddy:
+    image: caddy:2-alpine
+    container_name: heal6-caddy
+    restart: unless-stopped
+    networks:
+      - heal6-network
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DOCTOR_DOMAIN: ${DOCTOR_DOMAIN:?Set DOCTOR_DOMAIN for production TLS}
+      PATIENT_DOMAIN: ${PATIENT_DOMAIN:?Set PATIENT_DOMAIN for production TLS}
+      API_DOMAIN: ${API_DOMAIN:-api.localhost}
+      ACME_EMAIL: ${ACME_EMAIL:?Set ACME_EMAIL for Let's Encrypt alerts}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      heal6-backend:
+        condition: service_healthy
+      heal6-doctor-web:
+        condition: service_healthy
+      heal6-patient-app:
+        condition: service_healthy
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 256M
+
+  heal6-redis:
+    command:
+      [
+        "redis-server",
+        "--requirepass", "${REDIS_PASSWORD:?Set strong REDIS_PASSWORD in production .env}",
+        "--appendonly", "yes",
+        "--save", "60", "1",
+        "--maxmemory", "192mb",
+        "--maxmemory-policy", "allkeys-lru"
+      ]
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"${REDIS_PASSWORD:?Set strong REDIS_PASSWORD}\" redis-cli ping | grep -q PONG"]
+
+  heal6-backend:
+    environment:
+      - ENVIRONMENT=production
+      - LOG_FORMAT=json
+      - ENABLE_API_DOCS=false
+      - ENABLE_RESEARCH_SIMULATION_ENDPOINTS=false
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?Set strong REDIS_PASSWORD}@heal6-redis:6379/0
+      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:?Set PUBLIC_BASE_URL (e.g. https://doctor.your-domain.com)}
+      - CORS_ORIGINS=${CORS_ORIGINS:?Set CORS_ORIGINS in production .env}
+
+  heal6-pg-backup:
+    profiles: []
+    restart: unless-stopped
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        while true; do
+          /bin/sh /usr/local/bin/backup_postgres.sh || echo "[WARN] pg backup iteration failed" >&2
+          sleep "${BACKUP_INTERVAL_SECONDS:-86400}"
+        done
+
+volumes:
+  caddy_data:
+    name: heal6_caddy_data
+  caddy_config:
+    name: heal6_caddy_config

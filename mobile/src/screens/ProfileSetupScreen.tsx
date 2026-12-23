@@ -1,9 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { ActivityIndicator, Alert, KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { ActivityIndicator, Alert, KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Colors } from '../constants/colors';
+import { AmbientCanvas, FluidPressable } from '../components/fluid';
+import { FluidColors, FluidRadii, FluidShadows, MIN_TOUCH_TARGET } from '../theme/fluidTokens';
 import { Heal6Logo } from '../components/common/Heal6Logo';
 import { AuthService } from '../api/authService';
 import { AppStorage } from '../services/appStorage';
@@ -153,8 +155,10 @@ export const ProfileSetupScreen = ({ navigation }: Props) => {
   };
 
   return (
-    <KeyboardAvoidingView style={styles.container} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
+    <AmbientCanvas>
+      <KeyboardAvoidingView style={styles.container} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
     <ScrollView
+      showsVerticalScrollIndicator={false}
       style={styles.container}
       contentContainerStyle={[
         styles.content,
@@ -166,180 +170,187 @@ export const ProfileSetupScreen = ({ navigation }: Props) => {
       keyboardShouldPersistTaps="handled"
     >
       <View style={styles.topHeaderRow}>
-        <Heal6Logo />
-        <TouchableOpacity style={styles.switchAcctBtn} onPress={handleSwitchAccount} disabled={saving} activeOpacity={0.8}>
+        <Heal6Logo compact />
+        <FluidPressable haptic style={styles.switchAcctBtn} onPress={handleSwitchAccount} disabled={saving}>
           <Ionicons name="log-out-outline" size={16} color={Colors.primaryDark} />
-          <Text style={styles.switchAcctText}>Sign Out</Text>
-        </TouchableOpacity>
+          <Text style={styles.switchAcctText} numberOfLines={1}>Sign Out</Text>
+        </FluidPressable>
       </View>
-      <Text style={styles.title}>{t.setupProfileTitle || 'Set up your details'}</Text>
-      <Text style={styles.subtitle}>
-        {t.setupProfileSubtitle || 'These details are attached to future screening reports and can be modified later in Settings.'}
-      </Text>
 
-      <Field label={`${t.name} *`} value={profile.name} onChange={(v: string) => update('name', v)} />
-      <Field
-        label={`${t.age} *`}
-        value={profile.age}
-        onChange={(v: string) => update('age', v)}
-        keyboardType="numeric"
-      />
-      <Text style={styles.label}>{t.gender}</Text>
-      <View style={styles.chips}>
-        {GENDER_OPTIONS.map((g) => {
-          const isSelected = profile.gender === g;
-          return (
-            <TouchableOpacity
-              key={g}
-              onPress={() => update('gender', isSelected ? '' : g)}
-              style={[styles.chip, isSelected && styles.chipActive]}
-              activeOpacity={0.75}
-            >
-              <Text style={[styles.chipText, isSelected && styles.chipTextActive]}>{g}</Text>
-            </TouchableOpacity>
-          );
-        })}
-      </View>
-      <IsoDatePickerField
-        label={t.dob}
-        value={profile.dateOfBirth}
-        onChange={(v: string) => {
-          update('dateOfBirth', v);
-          const exactAge = computeExactAgeFromIso(v);
-          if (exactAge !== null) {
-            update('age', String(exactAge));
-          }
-        }}
-      />
+      <View style={styles.formCard}>
+        <Text style={styles.title}>{t.setupProfileTitle || 'Set up your details'}</Text>
+        <Text style={styles.subtitle}>
+          {t.setupProfileSubtitle || 'These details are attached to future screening reports and can be modified later in Settings.'}
+        </Text>
 
-      <View style={styles.row}>
+        <Field label={`${t.name} *`} value={profile.name} onChange={(v: string) => update('name', v)} />
         <Field
-          label={t.height}
-          value={profile.heightCm}
-          onChange={(v: string) => update('heightCm', v)}
+          label={`${t.age} *`}
+          value={profile.age}
+          onChange={(v: string) => update('age', v)}
           keyboardType="numeric"
-          style={{ flex: 1, marginRight: 6 }}
         />
-        <Field
-          label={t.weight}
-          value={profile.weightKg}
-          onChange={(v: string) => update('weightKg', v)}
-          keyboardType="numeric"
-          style={{ flex: 1, marginLeft: 6 }}
+        <Text style={styles.label}>{t.gender}</Text>
+        <View style={styles.chips}>
+          {GENDER_OPTIONS.map((g) => {
+            const isSelected = profile.gender === g;
+            return (
+              <FluidPressable
+                key={g}
+                haptic
+                onPress={() => update('gender', isSelected ? '' : g)}
+                style={[styles.chip, isSelected && styles.chipActive]}
+              >
+                <Text style={[styles.chipText, isSelected && styles.chipTextActive]}>{g}</Text>
+              </FluidPressable>
+            );
+          })}
+        </View>
+        <IsoDatePickerField
+          label={t.dob}
+          value={profile.dateOfBirth}
+          onChange={(v: string) => {
+            update('dateOfBirth', v);
+            const exactAge = computeExactAgeFromIso(v);
+            if (exactAge !== null) {
+              update('age', String(exactAge));
+            }
+          }}
         />
-      </View>
 
-      {/* Blood Group Chips */}
-      <Text style={styles.label}>{t.bloodGroup}</Text>
-      <View style={styles.chips}>
-        {BLOOD_GROUPS.map((bg) => {
-          const isSelected = profile.bloodGroup === bg;
-          return (
-            <TouchableOpacity
-              key={bg}
-              onPress={() => update('bloodGroup', isSelected ? '' : bg)}
-              style={[styles.chip, isSelected && styles.chipActive]}
-              activeOpacity={0.75}
+        <View style={styles.row}>
+          <Field
+            label={t.height}
+            value={profile.heightCm}
+            onChange={(v: string) => update('heightCm', v)}
+            keyboardType="numeric"
+            style={{ flex: 1, marginRight: 6 }}
+          />
+          <Field
+            label={t.weight}
+            value={profile.weightKg}
+            onChange={(v: string) => update('weightKg', v)}
+            keyboardType="numeric"
+            style={{ flex: 1, marginLeft: 6 }}
+          />
+        </View>
+
+        {/* Blood Group Chips */}
+        <Text style={styles.label}>{t.bloodGroup}</Text>
+        <View style={styles.chips}>
+          {BLOOD_GROUPS.map((bg) => {
+            const isSelected = profile.bloodGroup === bg;
+            return (
+              <FluidPressable
+                key={bg}
+                haptic
+                onPress={() => update('bloodGroup', isSelected ? '' : bg)}
+                style={[styles.chip, isSelected && styles.chipActive]}
+              >
+                <Text style={[styles.chipText, isSelected && styles.chipTextActive]}>{bg}</Text>
+              </FluidPressable>
+            );
+          })}
+        </View>
+
+        <Text style={styles.label}>{t.diabetesType}</Text>
+        <View style={styles.chips}>
+          {[
+            ['type1', 'Type 1'],
+            ['type2', 'Type 2'],
+            ['gestational', 'Gestational'],
+            ['other', 'Other'],
+            ['not_sure', 'Not sure'],
+          ].map(([v, l]) => (
+            <FluidPressable
+              key={v}
+              haptic
+              onPress={() => update('diabetesType', v)}
+              style={[styles.chip, profile.diabetesType === v && styles.chipActive]}
             >
-              <Text style={[styles.chipText, isSelected && styles.chipTextActive]}>{bg}</Text>
-            </TouchableOpacity>
-          );
-        })}
-      </View>
+              <Text style={[styles.chipText, profile.diabetesType === v && styles.chipTextActive]}>
+                {l}
+              </Text>
+            </FluidPressable>
+          ))}
+        </View>
 
-      <Text style={styles.label}>{t.diabetesType}</Text>
-      <View style={styles.chips}>
-        {[
-          ['type1', 'Type 1'],
-          ['type2', 'Type 2'],
-          ['gestational', 'Gestational'],
-          ['other', 'Other'],
-          ['not_sure', 'Not sure'],
-        ].map(([v, l]) => (
-          <TouchableOpacity
-            key={v}
-            onPress={() => update('diabetesType', v)}
-            style={[styles.chip, profile.diabetesType === v && styles.chipActive]}
-            activeOpacity={0.75}
+        <Field
+          label={t.diabetesDuration}
+          value={profile.diabetesDurationYears}
+          onChange={(v: string) => update('diabetesDurationYears', v)}
+          keyboardType="numeric"
+        />
+
+        <Field
+          label={t.latestHba1cLabel || 'Latest HbA1c (%)'}
+          value={profile.hba1c || ''}
+          onChange={(v: string) => update('hba1c', v)}
+          placeholder="e.g. 7.4%"
+        />
+
+        <Text style={styles.label}>{t.previousUlcer}</Text>
+        <View style={styles.chips}>
+          <FluidPressable
+            haptic
+            onPress={() => update('previousUlcer', true)}
+            style={[styles.chip, profile.previousUlcer && styles.chipActive]}
           >
-            <Text style={[styles.chipText, profile.diabetesType === v && styles.chipTextActive]}>
-              {l}
-            </Text>
-          </TouchableOpacity>
-        ))}
-      </View>
+            <Text style={[styles.chipText, profile.previousUlcer && styles.chipTextActive]}>Yes</Text>
+          </FluidPressable>
+          <FluidPressable
+            haptic
+            onPress={() => update('previousUlcer', false)}
+            style={[styles.chip, !profile.previousUlcer && styles.chipActive]}
+          >
+            <Text style={[styles.chipText, !profile.previousUlcer && styles.chipTextActive]}>No</Text>
+          </FluidPressable>
+        </View>
 
-      <Field
-        label={t.diabetesDuration}
-        value={profile.diabetesDurationYears}
-        onChange={(v: string) => update('diabetesDurationYears', v)}
-        keyboardType="numeric"
-      />
+        <Field
+          label={t.symptomsField}
+          value={profile.symptoms}
+          onChange={(v: string) => update('symptoms', v)}
+          multiline
+          placeholder="Anything the clinic should know about your symptoms"
+        />
+        <Field
+          label={t.allergies}
+          value={profile.allergies}
+          onChange={(v: string) => update('allergies', v)}
+          placeholder="None / list"
+        />
+        <Field
+          label={t.phone}
+          value={profile.phone}
+          onChange={(v: string) => update('phone', v)}
+          keyboardType="phone-pad"
+        />
+        <Field
+          label={t.emergencyContact}
+          value={profile.emergencyContact}
+          onChange={(v: string) => update('emergencyContact', v)}
+        />
 
-      <Field
-        label={t.latestHba1cLabel || 'Latest HbA1c (%)'}
-        value={profile.hba1c || ''}
-        onChange={(v: string) => update('hba1c', v)}
-        placeholder="e.g. 7.4%"
-      />
-
-      <Text style={styles.label}>{t.previousUlcer}</Text>
-      <View style={styles.chips}>
-        <TouchableOpacity
-          onPress={() => update('previousUlcer', true)}
-          style={[styles.chip, profile.previousUlcer && styles.chipActive]}
-          activeOpacity={0.75}
+        <FluidPressable
+          haptic
+          style={[styles.save, saving && { opacity: 0.7 }]}
+          onPress={save}
+          disabled={saving}
         >
-          <Text style={[styles.chipText, profile.previousUlcer && styles.chipTextActive]}>Yes</Text>
-        </TouchableOpacity>
-        <TouchableOpacity
-          onPress={() => update('previousUlcer', false)}
-          style={[styles.chip, !profile.previousUlcer && styles.chipActive]}
-          activeOpacity={0.75}
-        >
-          <Text style={[styles.chipText, !profile.previousUlcer && styles.chipTextActive]}>No</Text>
-        </TouchableOpacity>
+          {saving ? (
+            <ActivityIndicator color={Colors.white} />
+          ) : (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              <Ionicons name="checkmark-circle" size={18} color={Colors.accentMint} />
+              <Text style={styles.saveText}>{t.continue || 'Save Profile & Continue'}</Text>
+            </View>
+          )}
+        </FluidPressable>
       </View>
-
-      <Field
-        label={t.symptomsField}
-        value={profile.symptoms}
-        onChange={(v: string) => update('symptoms', v)}
-        multiline
-        placeholder="Anything the clinic should know about your symptoms"
-      />
-      <Field
-        label={t.allergies}
-        value={profile.allergies}
-        onChange={(v: string) => update('allergies', v)}
-        placeholder="None / list"
-      />
-      <Field
-        label={t.phone}
-        value={profile.phone}
-        onChange={(v: string) => update('phone', v)}
-        keyboardType="phone-pad"
-      />
-      <Field
-        label={t.emergencyContact}
-        value={profile.emergencyContact}
-        onChange={(v: string) => update('emergencyContact', v)}
-      />
-
-      <TouchableOpacity
-        style={[styles.save, saving && { opacity: 0.7 }]}
-        onPress={save}
-        disabled={saving}
-        activeOpacity={0.85}
-      >
-        {saving ? (
-          <ActivityIndicator color={Colors.white} />
-        ) : (
-          <Text style={styles.saveText}>{t.continue || 'Save Profile & Continue'}</Text>
-        )}
-      </TouchableOpacity>
     </ScrollView>
-    </KeyboardAvoidingView>
+      </KeyboardAvoidingView>
+    </AmbientCanvas>
   );
 };
 
@@ -360,61 +371,73 @@ const Field = ({ label, value, onChange, placeholder, keyboardType, multiline, s
 );
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: Colors.background },
-  content: { padding: 22, paddingBottom: 40 },
-  topHeaderRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  container: { flex: 1, backgroundColor: 'transparent' },
+  content: { padding: 18, paddingBottom: 40 },
+  topHeaderRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 16 },
+  formCard: {
+    backgroundColor: FluidColors.cardSurfaceStrong,
+    borderRadius: 24,
+    borderWidth: 1.25,
+    borderColor: 'rgba(255, 255, 255, 0.94)',
+    padding: 20,
+    ...FluidShadows.card,
+  },
   switchAcctBtn: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 11,
-    paddingVertical: 7,
-    borderRadius: 10,
-    backgroundColor: Colors.white,
+    gap: 6,
+    flexShrink: 0,
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    borderRadius: 20,
+    backgroundColor: FluidColors.buttonSurface,
     borderWidth: 1,
-    borderColor: Colors.border,
+    borderColor: 'rgba(18, 70, 78, 0.16)',
+    minHeight: 40,
   },
-  switchAcctText: { fontSize: 12, fontWeight: '700', color: Colors.primaryDark },
-  title: { color: Colors.textPrimary, fontSize: 26, fontWeight: '800', marginTop: 22 },
-  subtitle: { color: Colors.textSecondary, lineHeight: 20, fontSize: 13, marginBottom: 18 },
-  label: { fontSize: 12, fontWeight: '800', color: Colors.textSecondary, marginBottom: 6, marginTop: 12 },
+  switchAcctText: { fontSize: 12.5, fontWeight: '800', color: Colors.primaryDark },
+  title: { color: Colors.primaryDark, fontSize: 24, fontWeight: '800', letterSpacing: -0.4 },
+  subtitle: { color: Colors.textSecondary, lineHeight: 20, fontSize: 13, marginTop: 4, marginBottom: 14 },
+  label: { fontSize: 11.5, fontWeight: '800', color: Colors.textSecondary, marginBottom: 6, marginTop: 12, letterSpacing: 0.2 },
   input: {
-    minHeight: 48,
+    minHeight: Math.max(48, MIN_TOUCH_TARGET),
     borderWidth: 1,
-    borderColor: Colors.border,
-    backgroundColor: Colors.white,
-    borderRadius: 11,
-    paddingHorizontal: 13,
-    color: Colors.textPrimary,
+    borderColor: 'rgba(18, 70, 78, 0.14)',
+    backgroundColor: 'rgba(255, 255, 255, 0.94)',
+    borderRadius: 14,
+    paddingHorizontal: 14,
+    color: Colors.primaryDark,
+    fontSize: 14,
   },
-  multiline: { height: 84, paddingTop: 12 },
-  row: { flexDirection: 'row' },
+  multiline: { minHeight: 84, paddingTop: 12, paddingBottom: 12 },
+  row: { flexDirection: 'row', alignItems: 'flex-end' },
   chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   chip: {
     borderWidth: 1,
-    borderColor: Colors.border,
-    backgroundColor: Colors.white,
+    borderColor: 'rgba(18, 70, 78, 0.14)',
+    backgroundColor: FluidColors.buttonSurface,
     paddingVertical: 10,
-    paddingHorizontal: 12,
-    borderRadius: 10,
+    paddingHorizontal: 14,
+    borderRadius: 20,
+    maxWidth: '100%',
+    minHeight: 40,
+    justifyContent: 'center',
   },
-  chipActive: { backgroundColor: Colors.primaryLight, borderColor: Colors.primaryTeal },
-  chipText: { color: Colors.textSecondary, fontSize: 12, fontWeight: '600' },
+  chipActive: { backgroundColor: '#EDF7F6', borderColor: Colors.primaryTeal, borderWidth: 1.5 },
+  chipText: { color: Colors.textSecondary, fontSize: 12.5, fontWeight: '700', flexShrink: 1 },
   chipTextActive: { color: Colors.primaryDark, fontWeight: '800' },
   save: {
     marginTop: 24,
-    height: 52,
-    borderRadius: 13,
+    minHeight: 52,
+    paddingVertical: 14,
+    paddingHorizontal: 20,
+    borderRadius: FluidRadii.buttonLg,
     backgroundColor: Colors.primaryTeal,
     alignItems: 'center',
     justifyContent: 'center',
-    shadowColor: Colors.primaryTeal,
-    shadowOffset: { width: 0, height: 3 },
-    shadowOpacity: 0.25,
-    shadowRadius: 5,
-    elevation: 3,
+    ...FluidShadows.buttonPrimary,
   },
-  saveText: { color: Colors.white, fontWeight: '800' },
+  saveText: { color: Colors.white, fontWeight: '800', fontSize: 15 },
 });
 
 export default ProfileSetupScreen;

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState } from 'react'
 import {
   X,
   Printer,
@@ -12,10 +12,12 @@ import {
   Calendar,
   Pill,
   MapPin,
-  Clock
+  Clock,
+  ShieldAlert
 } from 'lucide-react'
 import Heal6Logo from './Heal6Logo'
 import { fetchOfficialPdfLink } from '../services/api'
+import { FluidModal, FluidTabs } from './fluid'
 
 function formatName(name) {
   if (!name) return 'Patient'
@@ -55,6 +57,33 @@ function formatTriageLabel(str, score) {
     .join(' ')
 }
 
+function formatFollowUpDate(raw) {
+  if (!raw) return ''
+  const str = String(raw).trim()
+  const isoMatch = str.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+  if (isoMatch) {
+    const [, y, m, d] = isoMatch
+    const parsed = new Date(Number(y), Number(m) - 1, Number(d))
+    if (!Number.isNaN(parsed.getTime())) {
+      return parsed.toLocaleDateString('en-US', {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric'
+      })
+    }
+  }
+  return str
+}
+
+function formatHba1cDisplay(raw) {
+  if (!raw) return 'Not Recorded'
+  const str = String(raw).trim()
+  if (!str || str.toLowerCase() === 'not recorded' || str.toLowerCase() === 'n/a') {
+    return 'Not Recorded'
+  }
+  return str
+}
+
 export default function ReportModal({
   isOpen,
   onClose,
@@ -70,23 +99,14 @@ export default function ReportModal({
   const [downloadingPdf, setDownloadingPdf] = useState(false)
   const [pdfError, setPdfError] = useState('')
 
-  useEffect(() => {
-    if (!isOpen) return
-    const onKeyDown = (e) => {
-      if (e.key === 'Escape') onClose?.()
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [isOpen, onClose])
-
-  if (!isOpen || !patient) return null
+  const safePatient = patient || {}
 
   const handlePrint = () => {
     window.print()
   }
 
   const handleDownloadOfficialPdf = async () => {
-    if (!patient?.reportNumber) {
+    if (!safePatient.reportNumber) {
       handlePrint()
       return
     }
@@ -98,7 +118,7 @@ export default function ReportModal({
       try { popup.opener = null } catch { }
     }
     try {
-      const pdfUrl = await fetchOfficialPdfLink(patient.reportNumber)
+      const pdfUrl = await fetchOfficialPdfLink(safePatient.reportNumber)
       if (!pdfUrl) throw new Error('Official PDF link was empty.')
       if (popup && !popup.closed) {
         popup.location.replace(pdfUrl)
@@ -108,7 +128,7 @@ export default function ReportModal({
         link.href = pdfUrl
         link.target = '_blank'
         link.rel = 'noopener noreferrer'
-        link.download = `Heal6_Report_${patient.reportNumber}.pdf`
+        link.download = `Heal6_Report_${safePatient.reportNumber}.pdf`
         document.body.appendChild(link)
         link.click()
         document.body.removeChild(link)
@@ -121,29 +141,30 @@ export default function ReportModal({
     }
   }
 
-  const actualScore = patient.calculatedSinbad ?? sinbadScore ?? 0
-  const actualArea = Number(patient.woundAreaCm2 ?? woundArea ?? 0)
-  const actualInfection = Number(patient.infectionRiskPercent ?? infectionRisk ?? 0)
-  const actualSite = patient.siteScore ?? 0
-  const actualIschemia = patient.ischemiaScore ?? 0
-  const actualNeuropathy = patient.neuropathyScore ?? 0
+  const actualScore = safePatient.calculatedSinbad ?? sinbadScore ?? 0
+  const actualArea = Number(safePatient.woundAreaCm2 ?? woundArea ?? 0)
+  const actualInfection = Number(safePatient.infectionRiskPercent ?? infectionRisk ?? 0)
+  const actualSite = safePatient.siteScore ?? 0
+  const actualIschemia = safePatient.ischemiaScore ?? 0
+  const actualNeuropathy = safePatient.neuropathyScore ?? 0
   const actualBacterial =
-    patient.bacterialScore !== undefined && patient.bacterialScore !== null
-      ? Number(patient.bacterialScore)
+    safePatient.bacterialScore !== undefined && safePatient.bacterialScore !== null
+      ? Number(safePatient.bacterialScore)
       : (actualInfection >= 60 ? 1 : 0)
   const actualAreaScore =
-    patient.areaScore !== undefined && patient.areaScore !== null
-      ? Number(patient.areaScore)
+    safePatient.areaScore !== undefined && safePatient.areaScore !== null
+      ? Number(safePatient.areaScore)
       : (actualArea >= 1.0 ? 1 : 0)
-  const actualDepth = patient.depthScore ?? 0
-  const actualReportUuid = patient.reportNumber || `REP-${patient.id || 'CLINICAL'}`
-  const displayName = formatName(patient.name)
-  const displayLocation = formatLocation(patient.locationLabel)
-  const displayTriage = formatTriageLabel(patient.triageLevel || triageLabel, actualScore)
-  const displayHealing = patient.healingEstimateWeeks || healingTime || (actualScore >= 4 ? '12–16 Weeks' : actualScore >= 2 ? '6–10 Weeks' : '2–4 Weeks')
+  const actualDepth = safePatient.depthScore ?? 0
+  const actualReportUuid = safePatient.reportNumber || `REP-${safePatient.id || 'CLINICAL'}`
+  const displayName = formatName(safePatient.name)
+  const displayLocation = formatLocation(safePatient.locationLabel)
+  const displayTriage = formatTriageLabel(safePatient.triageLevel || triageLabel, actualScore)
+  const displayHealing = safePatient.healingEstimateWeeks || healingTime || (actualScore >= 4 ? '12–16 Weeks' : actualScore >= 2 ? '6–10 Weeks' : '2–4 Weeks')
+  const hba1cDisplay = formatHba1cDisplay(safePatient.hba1c)
 
   // Exact tissue percentages using nullish coalescing (never turn 0% into 45%!)
-  const tb = patient.tissueBreakdown || {}
+  const tb = safePatient.tissueBreakdown || {}
   const granPct = Number(tb.granulation ?? 0)
   const sloughPct = Number(tb.slough ?? 0)
   const necrPct = Number(tb.necrotic ?? 0)
@@ -154,14 +175,20 @@ export default function ReportModal({
   const isHighInfection = actualBacterial === 1
 
   const severityBadgeClass = isCritical
-    ? 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-800'
+    ? 'bg-rose-50 text-rose-700 border-rose-200/90'
     : isModerate || isHighInfection
-    ? 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800'
-    : 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800'
+    ? 'bg-amber-50 text-amber-800 border-amber-200/90'
+    : 'bg-emerald-50 text-emerald-700 border-emerald-200/90'
+
+  const severityDotClass = isCritical
+    ? 'bg-rose-500'
+    : isModerate || isHighInfection
+    ? 'bg-amber-500'
+    : 'bg-emerald-500'
 
   const hasTccContraindication = actualIschemia === 1 || isHighInfection || actualDepth === 1
   const clinicalPlanText =
-    patient.doctorVerificationNotes ||
+    safePatient.doctorVerificationNotes ||
     (isCritical
       ? `Urgent multidisciplinary diabetic foot care recommended. Initiate ${
           hasTccContraindication
@@ -172,17 +199,17 @@ export default function ReportModal({
       ? 'Prompt outpatient wound clinic management advised. Prescribe targeted antimicrobial therapy if clinical infection is confirmed, moist wound-bed dressings, pressure-relieving footwear/offloading, and close glycemic optimization with 7-day reassessment.'
       : 'Routine preventative podiatric care and moist wound maintenance. Continue custom pressure-offloading footwear, daily foot self-inspection, and scheduled outpatient follow-up to confirm complete epithelialization.')
 
-  const isPhysicianVerified = Boolean(patient.verifiedByDoctor)
+  const isPhysicianVerified = Boolean(safePatient.verifiedByDoctor)
   const prescriptionsList =
-    Array.isArray(patient.prescriptions) && patient.prescriptions.length > 0
-      ? patient.prescriptions
+    Array.isArray(safePatient.prescriptions) && safePatient.prescriptions.length > 0
+      ? safePatient.prescriptions
       : isPhysicianVerified
       ? ['No specific medications attached — follow physician written instructions above.']
       : ['Pending attending physician sign-off — no medications or prescriptions issued yet.']
 
   const patientPrecautions =
-    Array.isArray(patient.precautions) && patient.precautions.length > 0
-      ? patient.precautions
+    Array.isArray(safePatient.precautions) && safePatient.precautions.length > 0
+      ? safePatient.precautions
       : [
           'Never walk barefoot — even indoors or for short trips to the bathroom.',
           'Keep your dressing clean, dry, and intact; do not soak your foot in water.',
@@ -190,11 +217,12 @@ export default function ReportModal({
           'Keep your blood sugar well controlled to help the skin heal faster.'
         ]
 
-  const followUpDisplay =
-    patient.followUpDate ||
+  const rawFollowUp =
+    safePatient.followUpDate ||
     (isCritical ? 'Within 48–72 hours (Urgent Clinic Review)' : isModerate || isHighInfection ? 'In 7 days' : 'In 14 days')
+  const followUpDisplay = formatFollowUpDate(rawFollowUp)
 
-  const rawDateSrc = patient.timestamp || patient.generatedAt || patient.dateAssessed
+  const rawDateSrc = safePatient.timestamp || safePatient.generatedAt || safePatient.dateAssessed
   const parsedDate = rawDateSrc ? new Date(rawDateSrc) : new Date()
   const assessmentDate = (Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate).toLocaleDateString('en-US', {
     month: 'short',
@@ -202,289 +230,321 @@ export default function ReportModal({
     year: 'numeric'
   })
 
+  const sinbadCriteria = [
+    {
+      label: 'Ulcer Site',
+      finding: displayLocation,
+      points: actualSite === 1 ? 1 : 0
+    },
+    {
+      label: 'Vascular / Ischemia',
+      finding: actualIschemia === 1 ? 'Reduced Pedal Pulses' : 'Pulses Intact',
+      points: actualIschemia === 1 ? 1 : 0
+    },
+    {
+      label: 'Peripheral Neuropathy',
+      finding: actualNeuropathy === 1 ? 'Loss of Protective Sensation' : 'Sensation Intact',
+      points: actualNeuropathy === 1 ? 1 : 0
+    },
+    {
+      label: 'Ulcer / Infection Signal',
+      finding: actualBacterial === 1 ? 'Clinically / Visually Positive' : `${actualInfection.toFixed(0)}% Visual Signal`,
+      points: actualBacterial === 1 ? 1 : 0
+    },
+    {
+      label: 'Wound Surface Area',
+      finding: `${actualArea.toFixed(2)} cm²${safePatient.arucoDetected === false ? ' · Uncalibrated' : ''}`,
+      points: actualAreaScore === 1 ? 1 : 0
+    },
+    {
+      label: 'Tissue Depth',
+      finding: actualDepth === 1 ? 'Muscle / Tendon / Bone' : 'Superficial Dermis',
+      points: actualDepth === 1 ? 1 : 0
+    }
+  ]
+
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="Clinical Assessment Report"
-      onClick={onClose}
-      className="fixed inset-0 z-50 bg-slate-900/65 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto animate-fadeIn print:static print:inset-auto print:bg-white print:p-0 print:block print:overflow-visible"
+    <FluidModal
+      isOpen={Boolean(isOpen && patient)}
+      onClose={onClose}
+      maxWidthClass="max-w-3xl"
+      ariaLabel="Clinical Assessment Report"
+      backdropClassName="print:static print:inset-auto print:bg-white print:p-0 print:block print:overflow-visible"
+      panelClassName="rounded-[28px] max-h-[92vh] flex flex-col my-6 bg-white/95 backdrop-blur-2xl border border-white/85 shadow-[0_36px_90px_-20px_rgba(12,38,48,0.34),0_6px_20px_-6px_rgba(12,38,48,0.12),inset_0_1.5px_0_rgba(255,255,255,0.96)] text-slate-900 print:max-h-none print:my-0 print:rounded-none print:border-0 print:shadow-none print:overflow-visible print:max-w-none print:bg-white print:backdrop-blur-none print:!transform-none"
     >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="bg-white dark:bg-[#0e1511] rounded-3xl max-w-3xl w-full border border-[#12464e]/15 dark:border-[#223229] shadow-2xl overflow-hidden flex flex-col my-6 max-h-[92vh] print:max-h-none print:my-0 print:rounded-none print:border-0 print:shadow-none print:overflow-visible print:max-w-none"
-      >
-        {/* Modal Toolbar with Doctor / Patient POV Switcher */}
-        <div className="bg-[#12464e] dark:bg-[#0b130f] text-white px-5 sm:px-6 py-3.5 flex flex-wrap items-center justify-between gap-3 border-b border-white/10 shrink-0 print:hidden">
-          <div className="flex items-center gap-2.5">
-            <FileText className="w-4.5 h-4.5 text-[#aceba7]" />
-            <span className="font-bold text-sm tracking-tight">Clinical Assessment Report</span>
+      {/* Luminous Light-Glass Header (hidden in print) */}
+      <div className="bg-gradient-to-b from-[#edf7f6]/95 via-[#f4faf9]/90 to-white/95 backdrop-blur-xl px-6 py-4 border-b border-[#12464e]/[0.09] shrink-0 print:hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-[#16555f] to-[#0f3d44] text-[#aceba7] shadow-[0_8px_20px_-8px_rgba(15,61,68,0.55),inset_0_1px_0_rgba(255,255,255,0.22)] flex items-center justify-center shrink-0">
+              <FileText className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-[15.5px] font-extrabold text-[#0f3d44] tracking-[-0.015em] leading-snug">
+                Clinical Assessment Report
+              </h3>
+              <p className="text-[12px] text-slate-500 font-medium mt-0.5 fluid-metric">
+                <span className="font-mono text-[11px]">{actualReportUuid}</span> · {assessmentDate}
+              </p>
+            </div>
           </div>
 
-          {/* POV Toggle Pill */}
-          <div className="flex items-center bg-black/25 p-1 rounded-xl border border-white/10">
+          <div className="flex items-center gap-3 ml-auto">
+            <FluidTabs
+              layoutId="report-pov-tabs"
+              tone="teal"
+              size="sm"
+              activeId={viewPov}
+              onChange={setViewPov}
+              ariaLabel="Report audience view"
+              tabs={[
+                { id: 'doctor', label: 'Doctor Summary', icon: Stethoscope },
+                { id: 'patient', label: 'Patient Care Guide', icon: HeartHandshake }
+              ]}
+            />
             <button
-              onClick={() => setViewPov('doctor')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                viewPov === 'doctor'
-                  ? 'bg-[#aceba7] text-[#0f3d44] shadow-xs'
-                  : 'text-white/75 hover:text-white'
-              }`}
-            >
-              <Stethoscope className="w-3.5 h-3.5" />
-              <span>Doctor Summary</span>
-            </button>
-            <button
-              onClick={() => setViewPov('patient')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                viewPov === 'patient'
-                  ? 'bg-[#aceba7] text-[#0f3d44] shadow-xs'
-                  : 'text-white/75 hover:text-white'
-              }`}
-            >
-              <HeartHandshake className="w-3.5 h-3.5" />
-              <span>Patient Care Guide</span>
-            </button>
-          </div>
-
-          <div className="flex items-center gap-1.5">
-            <button
-              onClick={handlePrint}
-              className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
-            >
-              <Printer className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Print</span>
-            </button>
-            <button
+              type="button"
               onClick={onClose}
-              className="p-1.5 rounded-lg hover:bg-white/15 text-white/70 hover:text-white transition-colors cursor-pointer"
+              className="w-9 h-9 rounded-full bg-[#12464e]/[0.06] hover:bg-[#12464e]/[0.12] text-[#0f3d44]/75 hover:text-[#0f3d44] flex items-center justify-center transition-colors shrink-0 fluid-pressable cursor-pointer"
               aria-label="Close report"
             >
-              <X className="w-5 h-5" />
+              <X className="w-4.5 h-4.5" />
             </button>
           </div>
         </div>
+      </div>
 
-        {/* Scrollable Printable Document Body */}
-        <div
-          id="printable-report"
-          className="flex-1 overflow-y-auto print:overflow-visible p-6 sm:p-8 space-y-5 text-slate-800 dark:text-slate-200 text-xs bg-white dark:bg-[#0e1511]"
-        >
-          {/* Hospital Letterhead */}
-          <div className="flex flex-wrap items-start justify-between gap-4 border-b pb-5 border-slate-200 dark:border-[#223229]">
+      {/* Scrollable Printable Document Body */}
+      <div
+        id="printable-report"
+        className="flex-1 overflow-y-auto print:overflow-visible p-6 sm:p-8 space-y-5 text-slate-800 text-xs bg-white"
+      >
+        {/* Hospital Letterhead */}
+        <div className="flex flex-wrap items-start justify-between gap-4 border-b pb-5 border-[#12464e]/10">
+          <div>
+            <Heal6Logo size="normal" />
+            <p className="text-[10.5px] font-bold uppercase tracking-[0.14em] text-[#12464e]/70 mt-2">
+              {viewPov === 'doctor'
+                ? 'Diabetic Foot & Wound Care Clinical Record'
+                : 'Your Personal Foot Care & Recovery Summary'}
+            </p>
+          </div>
+
+          <div className="text-right space-y-1">
+            <div className="text-[13px] font-extrabold text-[#0f3d44]">
+              Podiatry &amp; Endocrinology Wound Clinic
+            </div>
+            <div className="text-[11.5px] text-slate-500 font-medium">
+              Heal6 Clinical Care Network
+            </div>
+            <div className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600 bg-[#f6fbfa] px-2.5 py-0.5 rounded-full border border-[#12464e]/10 fluid-metric">
+              <span className="font-mono">{actualReportUuid}</span>
+              <span className="text-slate-300">·</span>
+              <span>{assessmentDate}</span>
+            </div>
+          </div>
+        </div>
+
+        {/* Clinical Screening & Decision-Support Disclaimer Banner */}
+        <div className="px-4 py-3 rounded-2xl bg-amber-50/75 border border-amber-200/80 text-[11.5px] text-amber-950 leading-relaxed flex items-start gap-3">
+          <div className="w-7 h-7 rounded-full bg-amber-100 border border-amber-200 text-amber-700 flex items-center justify-center shrink-0 mt-0.5">
+            <AlertTriangle className="w-3.5 h-3.5" />
+          </div>
+          <div>
+            <strong className="font-extrabold uppercase tracking-[0.04em] text-amber-900 text-[11px] block">
+              {isPhysicianVerified
+                ? 'Clinical Screening & Decision-Support Record — Reviewed by Physician'
+                : 'Preliminary AI Screening Aid — Pending Physician Sign-Off (Not a Standalone Medical Diagnosis)'}
+            </strong>
+            <p className="mt-0.5 text-amber-900/85">
+              {viewPov === 'doctor'
+                ? 'Automated image segmentation, visual infection signals, and uncalibrated planimetry are clinical decision-support aids only. Confirm infection status, depth (probe-to-bone), pedal pulses, allergies, and renal function prior to ordering therapy.'
+                : 'This summary includes automated screening measurements and does not replace an in-person medical exam. Do not start or change medications without direct orders from your licensed physician.'}
+            </p>
+          </div>
+        </div>
+
+        {/* Patient Identification Strip */}
+        <div className="bg-[#f6fbfa] p-4 rounded-2xl border border-[#12464e]/10 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-x-5 gap-y-3 flex-1 min-w-0">
+            <div className="min-w-0">
+              <span className="text-[10.5px] uppercase tracking-[0.08em] font-bold text-slate-500 block">Patient</span>
+              <p className="font-extrabold text-[14px] text-[#0f3d44] mt-0.5 truncate">{displayName}</p>
+            </div>
+            <div className="min-w-0">
+              <span className="text-[10.5px] uppercase tracking-[0.08em] font-bold text-slate-500 block">MRN</span>
+              <p className="font-mono font-bold text-[12px] text-slate-800 mt-0.5 truncate">{safePatient.id || 'N/A'}</p>
+            </div>
             <div>
-              <Heal6Logo size="normal" />
-              <p className="text-[10.5px] font-semibold uppercase tracking-[0.14em] text-[#12464e]/70 dark:text-[#aceba7]/70 mt-2">
-                {viewPov === 'doctor'
-                  ? 'Diabetic Foot & Wound Care Clinical Record'
-                  : 'Your Personal Foot Care & Recovery Summary'}
+              <span className="text-[10.5px] uppercase tracking-[0.08em] font-bold text-slate-500 block">Age / Sex</span>
+              <p className="font-semibold text-[12.5px] text-slate-800 mt-0.5 fluid-metric">
+                {safePatient.age ? `${safePatient.age}y` : 'Adult'} · {safePatient.gender || 'N/A'}
               </p>
             </div>
-
-            <div className="text-right space-y-0.5">
-              <div className="text-xs font-bold text-slate-800 dark:text-white">
-                Podiatry &amp; Endocrinology Wound Clinic
-              </div>
-              <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                Heal6 Clinical Care Network
-              </div>
-              <div className="text-[10.5px] font-mono text-slate-500 dark:text-slate-400 pt-1">
-                {actualReportUuid} • {assessmentDate}
-              </div>
+            <div>
+              <span className="text-[10.5px] uppercase tracking-[0.08em] font-bold text-slate-500 block">Glycemic Profile</span>
+              <p className={`font-bold text-[12.5px] mt-0.5 fluid-metric ${hba1cDisplay === 'Not Recorded' ? 'text-amber-700' : 'text-[#0f3d44]'}`}>
+                HbA1c {hba1cDisplay}
+              </p>
             </div>
           </div>
 
-          {/* Clinical Screening & Decision-Support Disclaimer Banner */}
-          <div className="p-3.5 rounded-2xl bg-amber-50/90 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 text-[11px] text-amber-950 dark:text-amber-200 leading-relaxed flex items-start gap-2.5">
-            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-            <div>
-              <strong className="font-extrabold uppercase tracking-wider text-amber-900 dark:text-amber-300">
-                {isPhysicianVerified
-                  ? 'Clinical Screening & Decision-Support Record — Reviewed by Physician'
-                  : 'Preliminary AI Screening Aid — Pending Physician Sign-Off (Not a Standalone Medical Diagnosis)'}
-              </strong>
-              <p className="mt-0.5">
-                {viewPov === 'doctor'
-                  ? 'Automated image segmentation, visual infection signals, and uncalibrated planimetry are clinical decision-support aids only. Confirm infection status, depth (probe-to-bone), pedal pulses, allergies, and renal function prior to ordering therapy.'
-                  : 'This summary includes automated screening measurements and does not replace an in-person medical exam. Do not start or change medications without direct orders from your licensed physician.'}
-              </p>
-            </div>
+          <div className="shrink-0 sm:pl-4 sm:border-l sm:border-[#12464e]/10 flex flex-col sm:items-end justify-center gap-1">
+            <span className="text-[10.5px] uppercase tracking-[0.08em] font-bold text-slate-500">Status</span>
+            <span className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11.5px] font-bold border whitespace-nowrap ${severityBadgeClass}`}>
+              <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${severityDotClass}`} />
+              {displayTriage}
+            </span>
           </div>
+        </div>
 
-          {/* Patient Identification Strip */}
-          <div className="bg-[#f6faf7] dark:bg-[#131d17] p-4 rounded-2xl border border-[#12464e]/12 dark:border-[#223229] grid grid-cols-2 sm:grid-cols-5 gap-3.5 items-center">
-            <div>
-              <span className="text-[11px] uppercase tracking-wider font-bold text-slate-500">Patient</span>
-              <p className="font-extrabold text-sm text-slate-900 dark:text-white mt-0.5">{displayName}</p>
-            </div>
-            <div>
-              <span className="text-[11px] uppercase tracking-wider font-bold text-slate-500">MRN</span>
-              <p className="font-mono font-bold text-slate-800 dark:text-slate-200 mt-0.5">{patient.id || 'N/A'}</p>
-            </div>
-            <div>
-              <span className="text-[11px] uppercase tracking-wider font-bold text-slate-500">Age / Sex</span>
-              <p className="font-semibold text-slate-800 dark:text-slate-200 mt-0.5">
-                {patient.age ? `${patient.age}y` : 'Adult'} • {patient.gender || 'N/A'}
-              </p>
-            </div>
-            <div>
-              <span className="text-[11px] uppercase tracking-wider font-bold text-slate-500">Glycemic Profile</span>
-              <p className="font-bold text-amber-700 dark:text-amber-400 mt-0.5">
-                HbA1c {patient.hba1c || 'Not Recorded'}
-              </p>
-            </div>
-            <div className="sm:text-right">
-              <span className="text-[11px] uppercase tracking-wider font-bold text-slate-500 block mb-1">Status</span>
-              <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${severityBadgeClass}`}>
-                {displayTriage}
-              </span>
-            </div>
-          </div>
+        {viewPov === 'doctor' ? (
+          /* ==================== DOCTOR POV: CLINICAL RECORD ==================== */
+          <>
+            {/* 1. SINBAD Clinical Scoring Matrix */}
+            <div className="border border-[#12464e]/12 rounded-2xl overflow-hidden bg-white shadow-[0_6px_18px_-12px_rgba(15,42,54,0.10)]">
+              <div className="bg-gradient-to-r from-[#f3f9f8] to-[#f8fcfb] px-4.5 py-3 font-extrabold text-[13px] text-[#0f3d44] flex justify-between items-center border-b border-[#12464e]/10">
+                <span>SINBAD Clinical Classification (IWGDF Standard)</span>
+                <span className="rounded-full bg-[#12464e] text-white px-3 py-1 text-xs font-extrabold fluid-metric shadow-[0_4px_12px_-6px_rgba(18,70,78,0.5)]">
+                  Total: {actualScore} / 6
+                </span>
+              </div>
 
-          {viewPov === 'doctor' ? (
-            /* ==================== DOCTOR POV: CLINICAL RECORD ==================== */
-            <>
-              {/* 1. SINBAD Clinical Scoring Matrix */}
-              <div className="border border-slate-200 dark:border-[#223229] rounded-2xl overflow-hidden">
-                <div className="bg-[#f4f8f6] dark:bg-[#15221b] px-4 py-2.5 font-bold text-[#12464e] dark:text-[#aceba7] flex justify-between items-center border-b border-slate-200/80 dark:border-[#223229]">
-                  <span>SINBAD Clinical Classification (IWGDF Standard)</span>
-                  <span className="text-xs font-mono font-extrabold px-2.5 py-0.5 rounded-lg bg-white dark:bg-[#0e1511] border border-[#12464e]/15 dark:border-[#223229]">
-                    Total: {actualScore} / 6
-                  </span>
-                </div>
-
-                <div className="p-4 grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2.5 bg-white dark:bg-[#0e1511]">
-                  {[
-                    {
-                      label: 'Ulcer Site',
-                      value: actualSite === 1 ? `1 pt (${displayLocation})` : `0 pt (${displayLocation})`,
-                      positive: actualSite === 1
-                    },
-                    {
-                      label: 'Vascular / Ischemia',
-                      value: actualIschemia === 1 ? '1 pt (Reduced Pedal Pulses)' : '0 pt (Pulses Intact)',
-                      positive: actualIschemia === 1
-                    },
-                    {
-                      label: 'Peripheral Neuropathy',
-                      value: actualNeuropathy === 1 ? '1 pt (Loss of Protective Sensation)' : '0 pt (Sensation Intact)',
-                      positive: actualNeuropathy === 1
-                    },
-                    {
-                      label: 'Ulcer / Infection Signal',
-                      value: `${actualBacterial === 1 ? '1 pt' : '0 pt'} (${actualBacterial === 1 ? 'Clinically / Visually Positive' : `${actualInfection.toFixed(0)}% Visual Signal`})`,
-                      positive: actualBacterial === 1
-                    },
-                    {
-                      label: 'Wound Surface Area',
-                      value: `${actualAreaScore === 1 ? '1 pt' : '0 pt'} (${actualArea.toFixed(2)} cm²${patient.arucoDetected === false ? ' · Uncalibrated' : ''})`,
-                      positive: actualAreaScore === 1
-                    },
-                    {
-                      label: 'Tissue Depth',
-                      value: actualDepth === 1 ? '1 pt (Muscle / Tendon / Bone)' : '0 pt (Superficial Dermis)',
-                      positive: actualDepth === 1
-                    }
-                  ].map((row) => (
+              <div className="p-4 grid grid-cols-1 sm:grid-cols-2 gap-2.5 bg-white">
+                {sinbadCriteria.map((item) => {
+                  const positive = item.points === 1
+                  return (
                     <div
-                      key={row.label}
-                      className="flex items-center justify-between border-b pb-2 border-slate-100 dark:border-[#1c2a22]"
+                      key={item.label}
+                      className={`rounded-xl border px-3.5 py-2.5 flex items-start justify-between gap-3 ${
+                        positive
+                          ? 'bg-rose-50/55 border-rose-200/80'
+                          : 'bg-[#f8fbfa] border-[#12464e]/[0.08]'
+                      }`}
                     >
-                      <span className="text-slate-600 dark:text-slate-400 font-medium">{row.label}</span>
+                      <div className="min-w-0">
+                        <div className="text-[11px] font-bold text-slate-500 leading-tight">{item.label}</div>
+                        <div className={`text-[12.5px] font-bold mt-0.5 leading-snug ${positive ? 'text-rose-800' : 'text-[#0f3d44]'}`}>
+                          {item.finding}
+                        </div>
+                      </div>
                       <span
-                        className={`font-bold ${
-                          row.positive
-                            ? 'text-rose-600 dark:text-rose-400'
-                            : 'text-slate-800 dark:text-slate-200'
+                        className={`shrink-0 whitespace-nowrap fluid-metric px-2.5 py-0.5 rounded-full text-[11px] font-extrabold border mt-0.5 ${
+                          positive
+                            ? 'bg-rose-100/90 text-rose-700 border-rose-200'
+                            : 'bg-white text-slate-600 border-slate-200'
                         }`}
                       >
-                        {row.value}
+                        {positive ? '+1 pt' : '0 pt'}
                       </span>
                     </div>
-                  ))}
-                </div>
+                  )
+                })}
               </div>
+            </div>
 
-              {/* 2. Wound Bed & Tissue Assessment (Clinician-facing, zero ML jargon) */}
-              <div className="bg-slate-50/90 dark:bg-[#131d17] border border-slate-200 dark:border-[#223229] rounded-2xl p-4 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-bold text-[#12464e] dark:text-[#aceba7] flex items-center gap-1.5">
+            {/* 2. Wound Bed & Tissue Assessment */}
+            <div className="bg-[#f8fbfa] border border-[#12464e]/10 rounded-2xl p-4 space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <span className="font-extrabold text-[13px] text-[#0f3d44] flex items-center gap-2">
+                  <span className="w-7 h-7 rounded-xl bg-[#e7f3f2] text-[#12464e] flex items-center justify-center shrink-0">
                     <MapPin className="w-3.5 h-3.5" />
-                    Wound Bed Composition &amp; Planimetry
                   </span>
-                  <div className="flex items-center gap-3 text-[11px] font-mono text-slate-600 dark:text-slate-300">
-                    <span>
-                      Area: <strong className="text-slate-900 dark:text-white">{actualArea.toFixed(2)} cm²</strong>
-                    </span>
-                    <span>•</span>
-                    <span>
-                      Est. Healing: <strong className="text-[#12464e] dark:text-[#aceba7]">{displayHealing}</strong>
-                    </span>
-                  </div>
-                </div>
-
-                {/* Clean 100%-normalized Tissue Bar */}
-                <div className="w-full h-2.5 rounded-full bg-slate-200 dark:bg-slate-800 flex overflow-hidden">
-                  <div style={{ width: `${granPct}%` }} className="bg-emerald-500 h-full" />
-                  <div style={{ width: `${sloughPct}%` }} className="bg-amber-400 h-full" />
-                  <div style={{ width: `${necrPct}%` }} className="bg-rose-600 h-full" />
-                </div>
-
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-semibold">
-                  <span className="inline-flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400">
-                    <span className="w-2 h-2 rounded-full bg-emerald-500" />
-                    Granulation: {fmtPct(granPct)}%
+                  Wound Bed Composition &amp; Planimetry
+                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white border border-[#12464e]/12 text-[11.5px] font-sans fluid-metric text-slate-600">
+                    <span>Area:</span>
+                    <strong className="text-[#0f3d44] font-extrabold">{actualArea.toFixed(2)} cm²</strong>
                   </span>
-                  <span className="inline-flex items-center gap-1.5 text-amber-700 dark:text-amber-400">
-                    <span className="w-2 h-2 rounded-full bg-amber-400" />
-                    Fibrinous Slough: {fmtPct(sloughPct)}%
-                  </span>
-                  <span className="inline-flex items-center gap-1.5 text-rose-700 dark:text-rose-400">
-                    <span className="w-2 h-2 rounded-full bg-rose-600" />
-                    Necrotic / Eschar: {fmtPct(necrPct)}%
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white border border-[#12464e]/12 text-[11.5px] font-sans fluid-metric text-slate-600">
+                    <span>Est. Healing:</span>
+                    <strong className="text-[#0f3d44] font-extrabold">{displayHealing}</strong>
                   </span>
                 </div>
               </div>
 
-              {/* 3. Attending Physician Management Plan & Orders */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="bg-[#12464e]/[0.04] dark:bg-[#14231c] border border-[#12464e]/15 dark:border-[#24382d] rounded-2xl p-4 space-y-2">
-                  <h4 className="font-bold text-[#12464e] dark:text-[#aceba7] flex items-center gap-1.5">
-                    <Stethoscope className="w-3.5 h-3.5" />
+              {/* Clean 100%-normalized Tissue Bar */}
+              <div className="w-full h-3 rounded-full bg-slate-200/80 flex overflow-hidden shadow-[inset_0_1px_2px_rgba(15,42,54,0.08)]">
+                <div style={{ width: `${granPct}%` }} className="bg-emerald-500 h-full" />
+                <div style={{ width: `${sloughPct}%` }} className="bg-amber-400 h-full" />
+                <div style={{ width: `${necrPct}%` }} className="bg-rose-500 h-full" />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <div className="rounded-xl bg-white border border-emerald-200/70 px-3 py-2 flex items-center justify-between">
+                  <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-emerald-800">
+                    <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 shrink-0" />
+                    Granulation
+                  </span>
+                  <span className="font-sans fluid-metric text-[13px] font-extrabold text-emerald-700">{fmtPct(granPct)}%</span>
+                </div>
+                <div className="rounded-xl bg-white border border-amber-200/75 px-3 py-2 flex items-center justify-between">
+                  <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-amber-800">
+                    <span className="w-2.5 h-2.5 rounded-full bg-amber-400 shrink-0" />
+                    Fibrinous Slough
+                  </span>
+                  <span className="font-sans fluid-metric text-[13px] font-extrabold text-amber-700">{fmtPct(sloughPct)}%</span>
+                </div>
+                <div className="rounded-xl bg-white border border-rose-200/75 px-3 py-2 flex items-center justify-between">
+                  <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-rose-800">
+                    <span className="w-2.5 h-2.5 rounded-full bg-rose-500 shrink-0" />
+                    Necrotic / Eschar
+                  </span>
+                  <span className="font-sans fluid-metric text-[13px] font-extrabold text-rose-700">{fmtPct(necrPct)}%</span>
+                </div>
+              </div>
+            </div>
+
+            {/* 3. Attending Physician Management Plan & Orders */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="bg-gradient-to-br from-[#f2f9f8] to-white border border-[#12464e]/14 rounded-2xl p-4.5 space-y-2.5 flex flex-col justify-between">
+                <div className="space-y-2">
+                  <h4 className="font-extrabold text-[13px] text-[#0f3d44] flex items-center gap-2">
+                    <span className="w-7 h-7 rounded-xl bg-[#12464e]/10 text-[#12464e] flex items-center justify-center shrink-0">
+                      <Stethoscope className="w-3.5 h-3.5" />
+                    </span>
                     Clinical Impression &amp; Action Plan
                   </h4>
-                  <p className="text-slate-700 dark:text-slate-300 leading-relaxed">{clinicalPlanText}</p>
-                  <div className="pt-2 border-t border-[#12464e]/10 dark:border-white/10 flex items-center gap-1.5 text-[11px] font-semibold text-[#12464e] dark:text-[#aceba7]">
-                    <Calendar className="w-3.5 h-3.5" />
-                    <span>Follow-Up: {followUpDisplay}</span>
-                  </div>
+                  <p className="text-[12.5px] text-slate-700 leading-relaxed">{clinicalPlanText}</p>
                 </div>
-
-                <div className="bg-white dark:bg-[#131d17] border border-slate-200 dark:border-[#223229] rounded-2xl p-4 space-y-2">
-                  <h4 className="font-bold text-slate-800 dark:text-white flex items-center gap-1.5">
-                    <Pill className="w-3.5 h-3.5 text-[#12464e] dark:text-[#aceba7]" />
-                    Prescribed Medications &amp; Offloading
-                  </h4>
-                  <ul className="space-y-1.5 text-slate-700 dark:text-slate-300">
-                    {prescriptionsList.map((item, idx) => (
-                      <li key={idx} className="flex items-start gap-2 leading-snug">
-                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-[#aceba7] shrink-0 mt-0.5" />
-                        <span>{item}</span>
-                      </li>
-                    ))}
-                  </ul>
+                <div className="pt-2.5 border-t border-[#12464e]/10 flex items-center gap-2 text-[11.5px] font-bold text-[#0f3d44]">
+                  <Calendar className="w-3.5 h-3.5 text-[#12464e]" />
+                  <span>Follow-Up: {followUpDisplay}</span>
                 </div>
               </div>
-            </>
-          ) : (
-            /* ==================== PATIENT POV: TAKE-HOME CARE GUIDE ==================== */
-            <>
-              {/* 1. Empathetic Plain-Language Summary */}
-              <div className="bg-gradient-to-br from-[#f2f9f5] to-white dark:from-[#13221a] dark:to-[#0e1511] border border-[#12464e]/15 dark:border-[#24382d] rounded-2xl p-5 space-y-2">
-                <h3 className="text-base font-extrabold text-[#12464e] dark:text-white">
+
+              <div className="bg-white border border-[#12464e]/12 rounded-2xl p-4.5 space-y-2.5 shadow-[0_6px_18px_-12px_rgba(15,42,54,0.08)]">
+                <h4 className="font-extrabold text-[13px] text-[#0f3d44] flex items-center gap-2">
+                  <span className="w-7 h-7 rounded-xl bg-[#edf6f5] text-[#12464e] flex items-center justify-center shrink-0">
+                    <Pill className="w-3.5 h-3.5" />
+                  </span>
+                  Prescribed Medications &amp; Offloading
+                </h4>
+                <ul className="space-y-2 text-[12.5px] text-slate-700">
+                  {prescriptionsList.map((item, idx) => (
+                    <li key={idx} className="flex items-start gap-2.5 leading-snug">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                      <span>{item}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+          </>
+        ) : (
+          /* ==================== PATIENT POV: TAKE-HOME CARE GUIDE ==================== */
+          <>
+            {/* 1. Empathetic Plain-Language Summary */}
+            <div className="bg-gradient-to-br from-[#eef8f5] via-[#f6fbfa] to-white border border-[#12464e]/14 rounded-2xl p-5 flex items-start gap-4">
+              <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-[#16555f] to-[#0f3d44] text-[#aceba7] shadow-[0_8px_18px_-8px_rgba(15,61,68,0.45)] flex items-center justify-center shrink-0">
+                <HeartHandshake className="w-5.5 h-5.5" />
+              </div>
+              <div className="space-y-1.5 min-w-0">
+                <h3 className="text-[16px] font-extrabold text-[#0f3d44] tracking-[-0.015em]">
                   Hello {displayName}, here is your foot checkup summary
                 </h3>
-                <p className="text-xs sm:text-[13px] text-slate-700 dark:text-slate-300 leading-relaxed">
+                <p className="text-[13px] text-slate-700 leading-relaxed">
                   {isCritical
                     ? 'Your foot ulcer needs prompt specialist care to protect your foot and prevent complications. Please follow every step below closely and attend your urgent follow-up visit.'
                     : isModerate || isHighInfection
@@ -492,166 +552,189 @@ export default function ReportModal({
                     : 'Your foot checkup looks stable today. Continuing daily foot checks, protective footwear, and steady blood sugar control will help keep your skin healthy.'}
                 </p>
               </div>
+            </div>
 
-              {/* 2. What Your Doctor Found Today (3 Plain Cards) */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-                <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#131d17] border border-slate-200/90 dark:border-[#223229] space-y-1">
-                  <span className="text-[10.5px] font-bold uppercase tracking-wider text-slate-400">
+            {/* 2. What Your Doctor Found Today (3 Upgraded Summary Cards) */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+              <div className="p-4 rounded-2xl bg-[#f8fbfa] border border-[#12464e]/10 space-y-2">
+                <div className="flex items-center gap-2">
+                  <div className="w-8 h-8 rounded-full bg-[#e6f3f2] text-[#12464e] flex items-center justify-center shrink-0">
+                    <MapPin className="w-4 h-4" />
+                  </div>
+                  <span className="text-[10.5px] font-extrabold uppercase tracking-[0.08em] text-slate-500">
                     Where &amp; How Big
                   </span>
-                  <p className="text-sm font-extrabold text-[#12464e] dark:text-white">{displayLocation}</p>
-                  <p className="text-[11.5px] text-slate-600 dark:text-slate-400">
-                    Measured wound area is <strong>{actualArea.toFixed(2)} cm²</strong>.
-                  </p>
                 </div>
+                <p className="text-[14.5px] font-extrabold text-[#0f3d44]">{displayLocation}</p>
+                <p className="text-[12px] text-slate-600 leading-snug">
+                  Measured wound area is <strong className="font-sans fluid-metric text-[#0f3d44]">{actualArea.toFixed(2)} cm²</strong>.
+                </p>
+              </div>
 
-                <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#131d17] border border-slate-200/90 dark:border-[#223229] space-y-1">
-                  <span className="text-[10.5px] font-bold uppercase tracking-wider text-slate-400">
+              <div className={`p-4 rounded-2xl border space-y-2 ${isHighInfection ? 'bg-rose-50/50 border-rose-200/80' : 'bg-emerald-50/50 border-emerald-200/80'}`}>
+                <div className="flex items-center gap-2">
+                  <div className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${isHighInfection ? 'bg-rose-100 text-rose-600' : 'bg-emerald-100 text-emerald-700'}`}>
+                    {isHighInfection ? <ShieldAlert className="w-4 h-4" /> : <ShieldCheck className="w-4 h-4" />}
+                  </div>
+                  <span className="text-[10.5px] font-extrabold uppercase tracking-[0.08em] text-slate-500">
                     Infection Check
                   </span>
-                  <p
-                    className={`text-sm font-extrabold ${
-                      isHighInfection ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-700 dark:text-emerald-400'
-                    }`}
-                  >
-                    {isHighInfection ? 'Needs Treatment' : 'Low Signs Today'}
-                  </p>
-                  <p className="text-[11.5px] text-slate-600 dark:text-slate-400">
-                    {isHighInfection
-                      ? 'Possible infection detected — take prescribed dressings/medicines on schedule.'
-                      : 'No strong signs of active infection right now; keep the wound clean and covered.'}
-                  </p>
                 </div>
+                <p className={`text-[14.5px] font-extrabold ${isHighInfection ? 'text-rose-700' : 'text-emerald-700'}`}>
+                  {isHighInfection ? 'Needs Treatment' : 'Low Signs Today'}
+                </p>
+                <p className="text-[12px] text-slate-600 leading-snug">
+                  {isHighInfection
+                    ? 'Possible infection detected — take prescribed dressings/medicines on schedule.'
+                    : 'No strong signs of active infection right now; keep the wound clean and covered.'}
+                </p>
+              </div>
 
-                <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#131d17] border border-slate-200/90 dark:border-[#223229] space-y-1">
-                  <span className="text-[10.5px] font-bold uppercase tracking-wider text-slate-400">
+              <div className="p-4 rounded-2xl bg-[#f8fbfa] border border-[#12464e]/10 space-y-2">
+                <div className="flex items-center gap-2">
+                  <div className="w-8 h-8 rounded-full bg-[#e6f3f2] text-[#12464e] flex items-center justify-center shrink-0">
+                    <Calendar className="w-4 h-4" />
+                  </div>
+                  <span className="text-[10.5px] font-extrabold uppercase tracking-[0.08em] text-slate-500">
                     Expected Recovery
                   </span>
-                  <p className="text-sm font-extrabold text-[#12464e] dark:text-[#aceba7]">{displayHealing}</p>
-                  <p className="text-[11.5px] text-slate-600 dark:text-slate-400">
-                    Next clinic checkup: <strong>{followUpDisplay}</strong>.
-                  </p>
                 </div>
+                <p className="text-[14.5px] font-extrabold text-[#0f3d44] fluid-metric">{displayHealing}</p>
+                <p className="text-[12px] text-slate-600 leading-snug">
+                  Next clinic checkup: <strong className="text-[#0f3d44]">{followUpDisplay}</strong>.
+                </p>
               </div>
+            </div>
 
-              {/* 3. Your Daily Care Checklist & Prescribed Supplies */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="p-4 rounded-2xl bg-white dark:bg-[#131d17] border border-slate-200 dark:border-[#223229] space-y-2.5">
-                  <h4 className="font-bold text-[#12464e] dark:text-[#aceba7] flex items-center gap-1.5">
+            {/* 3. Your Daily Care Checklist & Prescribed Supplies */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="p-4.5 rounded-2xl bg-white border border-[#12464e]/12 space-y-3 shadow-[0_6px_18px_-12px_rgba(15,42,54,0.08)]">
+                <h4 className="font-extrabold text-[13px] text-[#0f3d44] flex items-center gap-2">
+                  <span className="w-7 h-7 rounded-xl bg-[#edf6f5] text-[#12464e] flex items-center justify-center shrink-0">
                     <CheckCircle2 className="w-4 h-4" />
-                    Your Daily Home Care Steps
-                  </h4>
-                  <ul className="space-y-2 text-slate-700 dark:text-slate-300">
-                    {patientPrecautions.map((step, i) => (
-                      <li key={i} className="flex items-start gap-2.5 leading-snug">
-                        <span className="w-5 h-5 rounded-full bg-[#12464e]/10 dark:bg-[#aceba7]/15 text-[#12464e] dark:text-[#aceba7] font-bold text-[10.5px] flex items-center justify-center shrink-0">
-                          {i + 1}
-                        </span>
-                        <span>{step}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-
-                <div className="p-4 rounded-2xl bg-white dark:bg-[#131d17] border border-slate-200 dark:border-[#223229] space-y-2.5">
-                  <h4 className="font-bold text-[#12464e] dark:text-[#aceba7] flex items-center gap-1.5">
-                    <Pill className="w-4 h-4" />
-                    Your Prescribed Dressings &amp; Medicines
-                  </h4>
-                  <ul className="space-y-2 text-slate-700 dark:text-slate-300">
-                    {prescriptionsList.map((med, i) => (
-                      <li key={i} className="flex items-start gap-2 leading-snug">
-                        <span className="w-1.5 h-1.5 rounded-full bg-[#12464e] dark:bg-[#aceba7] mt-1.5 shrink-0" />
-                        <span>{med}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              </div>
-
-              {/* 4. Urgent Warning Signs Box */}
-              <div className="p-4 rounded-2xl bg-rose-50/90 dark:bg-rose-950/35 border border-rose-200 dark:border-rose-900/70 space-y-2">
-                <h4 className="font-extrabold text-rose-700 dark:text-rose-300 flex items-center gap-1.5">
-                  <AlertTriangle className="w-4 h-4" />
-                  Contact Your Doctor or Visit Urgent Care Immediately If You Notice:
+                  </span>
+                  Your Daily Home Care Steps
                 </h4>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11.5px] text-rose-900/90 dark:text-rose-200/90">
-                  <span>• Fever, chills, or feeling suddenly unwell</span>
-                  <span>• Redness, warmth, or swelling spreading up the foot</span>
-                  <span>• New foul-smelling or pus-like drainage</span>
-                  <span>• Sudden worsening pain or dark/black skin changes</span>
-                </div>
+                <ul className="space-y-2.5 text-[12.5px] text-slate-700">
+                  {patientPrecautions.map((step, i) => (
+                    <li key={i} className="flex items-start gap-2.5 leading-snug">
+                      <span className="w-5 h-5 rounded-full bg-[#12464e]/10 text-[#0f3d44] font-extrabold text-[11px] flex items-center justify-center shrink-0 fluid-metric mt-0.5">
+                        {i + 1}
+                      </span>
+                      <span>{step}</span>
+                    </li>
+                  ))}
+                </ul>
               </div>
-            </>
-          )}
 
-          {/* Physician Sign-Off Footer */}
-          <div className="pt-4 border-t border-slate-200 dark:border-[#223229] flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-[#12464e]/8 dark:bg-[#182921] border border-[#12464e]/15 dark:border-[#283e32] flex items-center justify-center">
-                <ShieldCheck className="w-5 h-5 text-[#12464e] dark:text-[#aceba7]" />
-              </div>
-              <div>
-                <p className="font-bold text-slate-900 dark:text-white">
-                  {patient.physicianName || loggedInDoctor?.name || 'Attending Physician'}
-                </p>
-                <p className="text-[10.5px] text-slate-500 dark:text-slate-400">
-                  {loggedInDoctor?.department || 'Endocrinology & Diabetic Foot Specialist'}
-                </p>
+              <div className="p-4.5 rounded-2xl bg-white border border-[#12464e]/12 space-y-3 shadow-[0_6px_18px_-12px_rgba(15,42,54,0.08)]">
+                <h4 className="font-extrabold text-[13px] text-[#0f3d44] flex items-center gap-2">
+                  <span className="w-7 h-7 rounded-xl bg-[#edf6f5] text-[#12464e] flex items-center justify-center shrink-0">
+                    <Pill className="w-4 h-4" />
+                  </span>
+                  Your Prescribed Dressings &amp; Medicines
+                </h4>
+                <ul className="space-y-2.5 text-[12.5px] text-slate-700">
+                  {prescriptionsList.map((med, i) => (
+                    <li key={i} className="flex items-start gap-2.5 leading-snug">
+                      <span className="w-2 h-2 rounded-full bg-[#12464e] mt-1.5 shrink-0" />
+                      <span>{med}</span>
+                    </li>
+                  ))}
+                </ul>
               </div>
             </div>
 
-            <div className="text-right">
-              <span className="inline-flex items-center gap-1 text-[10.5px] font-bold text-emerald-700 dark:text-[#aceba7]">
-                <Clock className="w-3 h-3" />
-                {patient.verifiedByDoctor ? 'Physician Signed & Verified' : 'Clinical Draft — Pending Sign-Off'}
-              </span>
-              <p className="text-[10px] font-mono text-slate-400 mt-0.5">Ref: {actualReportUuid}</p>
+            {/* 4. Urgent Warning Signs Box */}
+            <div className="p-4.5 rounded-2xl bg-rose-50/80 border border-rose-200/90 space-y-2.5">
+              <h4 className="font-extrabold text-[13px] text-rose-700 flex items-center gap-2">
+                <span className="w-7 h-7 rounded-full bg-rose-100 border border-rose-200 text-rose-600 flex items-center justify-center shrink-0">
+                  <AlertTriangle className="w-4 h-4" />
+                </span>
+                Contact Your Doctor or Visit Urgent Care Immediately If You Notice:
+              </h4>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[12px] text-rose-900/90 font-medium pl-1">
+                <span>• Fever, chills, or feeling suddenly unwell</span>
+                <span>• Redness, warmth, or swelling spreading up the foot</span>
+                <span>• New foul-smelling or pus-like drainage</span>
+                <span>• Sudden worsening pain or dark/black skin changes</span>
+              </div>
+            </div>
+          </>
+        )}
+
+        {/* Physician Sign-Off Footer */}
+        <div className="pt-4 border-t border-[#12464e]/10 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-2xl bg-[#edf6f5] border border-[#12464e]/12 flex items-center justify-center">
+              <ShieldCheck className="w-5 h-5 text-[#12464e]" />
+            </div>
+            <div>
+              <p className="font-extrabold text-[13px] text-[#0f3d44]">
+                {safePatient.physicianName || loggedInDoctor?.name || 'Attending Physician'}
+              </p>
+              <p className="text-[11px] font-medium text-slate-500">
+                {loggedInDoctor?.department || 'Endocrinology & Diabetic Foot Specialist'}
+              </p>
             </div>
           </div>
-        </div>
 
-        {/* Modal Footer */}
-        <div className="bg-slate-50 dark:bg-[#131d17] px-6 py-3.5 border-t border-slate-200 dark:border-[#223229] flex flex-wrap items-center justify-between gap-2.5 shrink-0 print:hidden">
-          <div className="text-[11px] text-slate-500 dark:text-slate-400">
-            {pdfError ? (
-              <span className="text-rose-600 dark:text-rose-400 font-semibold">{pdfError}</span>
-            ) : (
-              <span className="hidden sm:inline">
-                {viewPov === 'doctor'
-                  ? 'Formatted for EHR archival & specialist handoff'
-                  : 'Plain-language handout ready to print for patient & family'}
-              </span>
-            )}
-          </div>
-          <div className="flex items-center gap-2 ml-auto">
-            <button
-              onClick={onClose}
-              className="px-4 py-2 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white rounded-xl hover:bg-slate-200/60 dark:hover:bg-white/5 transition-colors cursor-pointer"
-            >
-              Close
-            </button>
-            {patient.reportNumber && (
-              <button
-                type="button"
-                disabled={downloadingPdf}
-                onClick={handleDownloadOfficialPdf}
-                className="px-4 py-2 text-xs font-bold text-[#12464e] dark:text-[#aceba7] bg-[#aceba7]/25 hover:bg-[#aceba7]/40 border border-[#12464e]/20 dark:border-[#aceba7]/30 rounded-xl shadow-xs transition-colors flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
-              >
-                <Download className="w-4 h-4" />
-                <span>{downloadingPdf ? 'Fetching PDF...' : 'Download Official PDF'}</span>
-              </button>
-            )}
-            <button
-              onClick={handlePrint}
-              className="px-5 py-2 text-xs font-bold text-white bg-[#12464e] hover:bg-[#175862] rounded-xl shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer"
-            >
-              <Printer className="w-4 h-4 text-[#aceba7]" />
-              <span>{viewPov === 'doctor' ? 'Print Summary' : 'Print Patient Handout'}</span>
-            </button>
+          <div className="text-right space-y-0.5">
+            <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
+              isPhysicianVerified
+                ? 'bg-emerald-50 text-emerald-800 border-emerald-200/80'
+                : 'bg-amber-50 text-amber-800 border-amber-200/80'
+            }`}>
+              <Clock className="w-3 h-3" />
+              {isPhysicianVerified ? 'Physician Signed & Verified' : 'Clinical Draft — Pending Sign-Off'}
+            </span>
+            <p className="text-[10.5px] font-mono text-slate-400 pr-1">Ref: {actualReportUuid}</p>
           </div>
         </div>
       </div>
-    </div>
+
+      {/* Unified Frosted Footer (hidden in print) */}
+      <div className="bg-[#f6faf9]/92 backdrop-blur-md px-6 py-3.5 border-t border-[#12464e]/[0.09] flex flex-wrap items-center justify-between gap-3 shrink-0 print:hidden">
+        <div className="text-[11.5px] text-slate-500 font-medium">
+          {pdfError ? (
+            <span className="text-rose-600 font-semibold">{pdfError}</span>
+          ) : (
+            <span className="hidden sm:inline">
+              {viewPov === 'doctor'
+                ? 'Formatted for EHR archival & specialist handoff'
+                : 'Plain-language handout ready to print for patient & family'}
+            </span>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center gap-2.5 ml-auto">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-2 rounded-full text-xs font-semibold text-slate-600 hover:text-[#0f3d44] hover:bg-[#12464e]/[0.06] transition-colors fluid-pressable cursor-pointer"
+          >
+            Close
+          </button>
+          {safePatient.reportNumber && (
+            <button
+              type="button"
+              disabled={downloadingPdf}
+              onClick={handleDownloadOfficialPdf}
+              className="px-4 py-2 rounded-full text-xs font-bold text-[#0f3d44] bg-[#e9f6ef] hover:bg-[#dcf0e5] border border-[#12464e]/15 shadow-[0_2px_8px_-3px_rgba(15,42,54,0.10)] transition-all fluid-pressable inline-flex items-center gap-1.5 disabled:opacity-45 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>{downloadingPdf ? 'Fetching PDF...' : 'Download Official PDF'}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handlePrint}
+            className="px-5 py-2.5 rounded-full text-xs font-bold text-white bg-gradient-to-b from-[#16555f] to-[#0f3d44] hover:from-[#1a626d] hover:to-[#12464e] shadow-[0_10px_24px_-10px_rgba(15,61,68,0.58),inset_0_1px_0_rgba(255,255,255,0.22)] transition-all fluid-pressable inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <Printer className="w-3.5 h-3.5 text-[#aceba7]" />
+            <span>{viewPov === 'doctor' ? 'Print Summary' : 'Print Patient Handout'}</span>
+          </button>
+        </div>
+      </div>
+    </FluidModal>
   )
 }

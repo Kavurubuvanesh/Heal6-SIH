@@ -31,6 +31,61 @@ def is_email_configured() -> bool:
     return bool(settings.SMTP_HOST and settings.SMTP_USER and settings.SMTP_PASS)
 
 
+def is_sms_configured() -> bool:
+    has_twilio = bool(settings.TWILIO_ACCOUNT_SID and settings.TWILIO_AUTH_TOKEN and settings.TWILIO_FROM_NUMBER)
+    has_webhook = bool(settings.SMS_WEBHOOK_URL)
+    return has_twilio or has_webhook
+
+
+def send_sms_alert_sync(recipient_phone: str, message_text: str) -> bool:
+    """
+    Sends an urgent SMS notification via Twilio HTTPS REST API or an authenticated
+    SMS gateway webhook (`SMS_WEBHOOK_URL`). Never logs secrets or raw PHI payloads.
+    """
+    to_phone = (recipient_phone or "").strip()
+    body = (message_text or "").strip()[:480]
+    if not to_phone or not body or not is_sms_configured():
+        return False
+
+    if settings.TWILIO_ACCOUNT_SID and settings.TWILIO_AUTH_TOKEN and settings.TWILIO_FROM_NUMBER:
+        url = f"https://api.twilio.com/2010-04-01/Accounts/{settings.TWILIO_ACCOUNT_SID}/Messages.json"
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                resp = client.post(
+                    url,
+                    auth=(settings.TWILIO_ACCOUNT_SID, settings.TWILIO_AUTH_TOKEN),
+                    data={
+                        "To": to_phone,
+                        "From": settings.TWILIO_FROM_NUMBER,
+                        "Body": body,
+                    },
+                )
+                if resp.status_code in (200, 201, 202):
+                    return True
+                logger.warning("Twilio SMS delivery failed (%s)", resp.status_code)
+        except Exception as exc:
+            logger.warning("Twilio SMS request error: %s", exc)
+
+    if settings.SMS_WEBHOOK_URL:
+        headers = {"Content-Type": "application/json"}
+        if settings.SMS_WEBHOOK_TOKEN:
+            headers["Authorization"] = f"Bearer {settings.SMS_WEBHOOK_TOKEN}"
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                resp = client.post(
+                    settings.SMS_WEBHOOK_URL,
+                    headers=headers,
+                    json={"to": to_phone, "message": body, "source": "heal6"},
+                )
+                if resp.status_code in (200, 201, 202, 204):
+                    return True
+                logger.warning("SMS webhook delivery failed (%s)", resp.status_code)
+        except Exception as exc:
+            logger.warning("SMS webhook request error: %s", exc)
+
+    return False
+
+
 def send_transactional_email(recipient_email: str, subject: str, body_text: str) -> bool:
     """
     Sends a plain-text transactional email via Resend HTTPS API (preferred on cloud hosts
@@ -40,9 +95,12 @@ def send_transactional_email(recipient_email: str, subject: str, body_text: str)
     if not to_addr or "@" not in to_addr:
         return False
 
-    sender = (settings.SMTP_FROM or settings.SMTP_USER or "noreply@heal6.health").strip()
+    sender = (settings.SMTP_FROM or settings.SMTP_USER or "").strip()
 
     if settings.RESEND_API_KEY:
+        if not sender:
+            logger.error("Resend email delivery skipped: SMTP_FROM (or SMTP_USER) must be set to a verified sender domain address.")
+            return False
         try:
             with httpx.Client(timeout=12.0) as client:
                 resp = client.post(
@@ -67,6 +125,7 @@ def send_transactional_email(recipient_email: str, subject: str, body_text: str)
     if not (settings.SMTP_HOST and settings.SMTP_USER and settings.SMTP_PASS):
         return False
 
+    sender = sender or "noreply@heal6.health"
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = sender
@@ -106,6 +165,16 @@ def register_push_token_sync(user_id: int, expo_push_token: str, platform: str =
         """,
         (user_id, tok, safe_platform, now_iso),
     )
+    # Keep at most 10 active push tokens per user to prevent unbounded growth
+    try:
+        user_tokens = fetchall(
+            "SELECT id FROM device_push_tokens WHERE user_id = ? ORDER BY updated_at DESC, id DESC",
+            (user_id,),
+        )
+        for stale in user_tokens[10:]:
+            execute("DELETE FROM device_push_tokens WHERE id = ?", (stale["id"],))
+    except Exception:
+        pass
     return True
 
 
@@ -162,33 +231,48 @@ def send_expo_push_to_user_sync(
     if settings.EXPO_PUSH_ACCESS_TOKEN:
         headers["Authorization"] = f"Bearer {settings.EXPO_PUSH_ACCESS_TOKEN}"
 
+    # Expo Push API caps each batch request at 100 notifications
+    total_sent = 0
     try:
         with httpx.Client(timeout=10.0) as client:
-            resp = client.post(_EXPO_PUSH_ENDPOINT, json=messages, headers=headers)
-            if resp.status_code == 200:
-                try:
-                    body_json = resp.json()
-                    tickets = body_json.get("data") if isinstance(body_json, dict) else None
-                except Exception:
-                    tickets = None
-                if isinstance(tickets, list) and len(tickets) == len(tokens):
-                    ok_count = 0
-                    for tok, ticket in zip(tokens, tickets):
-                        if isinstance(ticket, dict) and ticket.get("status") == "error":
-                            err_code = ((ticket.get("details") or {}).get("error") or "")
-                            if err_code == "DeviceNotRegistered":
-                                try:
-                                    unregister_push_token_sync(user_id, tok)
-                                except Exception:
-                                    pass
-                        else:
-                            ok_count += 1
-                    return ok_count
-                return len(tokens)
-            logger.warning("Expo push API returned %s: %s", resp.status_code, resp.text[:200])
+            for idx in range(0, len(messages), 100):
+                chunk_msgs = messages[idx:idx + 100]
+                chunk_tokens = tokens[idx:idx + 100]
+                resp = client.post(_EXPO_PUSH_ENDPOINT, json=chunk_msgs, headers=headers)
+                if resp.status_code == 200:
+                    try:
+                        body_json = resp.json()
+                        tickets = body_json.get("data") if isinstance(body_json, dict) else None
+                    except Exception:
+                        tickets = None
+                    if isinstance(tickets, list) and len(tickets) == len(chunk_tokens):
+                        for tok, ticket in zip(chunk_tokens, tickets):
+                            if isinstance(ticket, dict) and ticket.get("status") == "error":
+                                err_code = ((ticket.get("details") or {}).get("error") or "")
+                                if err_code == "DeviceNotRegistered":
+                                    try:
+                                        unregister_push_token_sync(user_id, tok)
+                                    except Exception:
+                                        pass
+                            else:
+                                total_sent += 1
+                    else:
+                        total_sent += len(chunk_tokens)
+                else:
+                    logger.warning("Expo push API returned %s: %s", resp.status_code, resp.text[:200])
     except Exception as exc:
         logger.warning("Expo push delivery skipped/failed: %s", exc)
-    return 0
+    return total_sent
+
+
+def mask_patient_ref(patient_id: str) -> str:
+    """Returns a non-identifying trailing reference suffix safe for plaintext email/SMS alerts."""
+    alnum = "".join(ch for ch in str(patient_id or "") if ch.isalnum())
+    if not alnum:
+        return "N/A"
+    if len(alnum) <= 4:
+        return "****"
+    return f"...{alnum[-4:].upper()}"
 
 
 def notify_clinic_critical_alert_sync(
@@ -198,20 +282,30 @@ def notify_clinic_critical_alert_sync(
     patient_id: str = "",
 ) -> int:
     """
-    Out-of-band transactional email alerts for on-call clinicians when configured via
-    CLINIC_ALERT_EMAILS (critical SINBAD >= 4, urgent re-verification, STAT referrals, priority visits).
+    Out-of-band transactional email & optional SMS alerts for on-call clinicians when
+    configured via CLINIC_ALERT_EMAILS / CLINIC_ALERT_PHONES.
+    Always masks patient identifiers so raw PHI never traverses plaintext SMTP/SMS relays.
     """
     recipients = getattr(settings, "CLINIC_ALERT_EMAILS", None) or []
-    if not recipients or not is_email_configured():
-        return 0
+    phones = getattr(settings, "CLINIC_ALERT_PHONES", None) or []
+    masked_ref = mask_patient_ref(patient_id)
     sent = 0
-    full_body = f"{body}\n\nEvent: {event_type or 'CLINICAL_ALERT'}\nPatient ID: {patient_id or 'N/A'}\nSign in to the Heal6 Doctor Portal to review and triage."
-    for addr in recipients:
-        try:
-            if send_transactional_email(addr, f"[Heal6 Clinical Alert] {subject}", full_body):
-                sent += 1
-        except Exception as exc:
-            logger.warning("Clinic alert email failed for %s: %s", addr, exc)
+    full_body = f"{body}\n\nEvent: {event_type or 'CLINICAL_ALERT'}\nCase Ref: {masked_ref}\nSign in to the Heal6 Doctor Portal to review and triage."
+    if recipients and is_email_configured():
+        for addr in recipients:
+            try:
+                if send_transactional_email(addr, f"[Heal6 Clinical Alert] {subject}", full_body):
+                    sent += 1
+            except Exception as exc:
+                logger.warning("Clinic alert email failed for %s: %s", addr, exc)
+    if phones and is_sms_configured():
+        sms_text = f"[Heal6 Alert] {subject} (Case Ref: {masked_ref}). Review in Doctor Portal."
+        for phone_num in phones:
+            try:
+                if send_sms_alert_sync(phone_num, sms_text):
+                    sent += 1
+            except Exception as exc:
+                logger.warning("Clinic alert SMS failed: %s", exc)
     return sent
 
 
@@ -222,9 +316,10 @@ def notify_patient_clinical_update_sync(
     data: Optional[Dict[str, Any]] = None,
     user_id: Optional[int] = None,
     send_email: bool = True,
+    send_sms: bool = False,
 ) -> Dict[str, Any]:
     """
-    Best-effort patient notification across Mobile Push + Email (when configured).
+    Best-effort patient notification across Mobile Push, Email, and optional SMS (when configured).
     Never raises into primary clinical API handlers.
     """
     from app.db.patient_db import resolve_mobile_user_id
@@ -232,6 +327,7 @@ def notify_patient_clinical_update_sync(
     resolved_uid = user_id if user_id is not None else resolve_mobile_user_id(patient_identifier)
     pushed = 0
     emailed = False
+    sms_sent = False
 
     if resolved_uid is not None:
         pushed = send_expo_push_to_user_sync(resolved_uid, title=title, body=body, data=data)
@@ -246,5 +342,12 @@ def notify_patient_clinical_update_sync(
                     )
             except Exception as exc:
                 logger.warning("Email notification lookup failed for user %s: %s", resolved_uid, exc)
+        if send_sms and is_sms_configured():
+            try:
+                p_row = fetchone("SELECT phone FROM profiles WHERE user_id = ? LIMIT 1", (resolved_uid,))
+                if p_row and p_row["phone"]:
+                    sms_sent = send_sms_alert_sync(str(p_row["phone"]), f"Heal6: {title}. {body}")
+            except Exception as exc:
+                logger.warning("SMS notification lookup failed for user %s: %s", resolved_uid, exc)
 
-    return {"userId": resolved_uid, "pushSent": pushed, "emailSent": emailed}
+    return {"userId": resolved_uid, "pushSent": pushed, "emailSent": emailed, "smsSent": sms_sent}

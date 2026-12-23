@@ -53,7 +53,7 @@ export async function clearCachedClinicalPdfs(): Promise<void> {
     const cacheDir = new Directory(Paths.cache);
     const entries = cacheDir.list();
     for (const entry of entries) {
-      if (entry instanceof File && entry.name.startsWith('Heal6_') && entry.name.endsWith('.pdf')) {
+      if (entry instanceof File && entry.name.startsWith('Heal6_') && (entry.name.endsWith('.pdf') || entry.name.endsWith('.json'))) {
         try {
           entry.delete();
         } catch {

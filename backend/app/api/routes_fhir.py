@@ -19,7 +19,7 @@ from app.core.security import (
     is_token_jti_revoked_sync,
     resolve_doctor_from_token,
 )
-from app.db.patient_db import fetchall, record_audit_event
+from app.db.patient_db import fetchall, fetchone, record_audit_event
 from app.crud.crud_patient import get_patient_by_id
 from app.crud.crud_assessment import get_assessment_by_id, get_patient_latest_assessment
 from app.fhir.serializer import (
@@ -43,7 +43,7 @@ async def _require_authenticated_fhir_caller(authorization: Optional[str]) -> Di
         )
     doctor = await run_in_threadpool(resolve_doctor_from_token, token)
     if doctor:
-        return {"actor_role": "doctor", "actor_id": doctor["email"], "actor_name": doctor["name"]}
+        return {"actor_role": "doctor", "actor_id": doctor["email"], "actor_name": doctor["name"], "doctor": doctor}
     payload = decode_access_token(token)
     if not payload or payload.get("typ") == "media":
         raise HTTPException(
@@ -58,6 +58,24 @@ async def _require_authenticated_fhir_caller(authorization: Optional[str]) -> Di
             headers={"WWW-Authenticate": "Bearer"},
         )
     role = str(payload.get("role") or "patient")
+    if role not in ("doctor", "web_patient"):
+        sub = payload.get("sub")
+        try:
+            uid = int(sub)
+        except (TypeError, ValueError):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid patient credentials.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        from app.core.patient_auth import _patient_session_valid_sync
+        valid = await run_in_threadpool(_patient_session_valid_sync, uid, payload)
+        if not valid:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Account session has been revoked or deleted. Please sign in again.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
     actor_id = str(payload.get("patient_id") or payload.get("sub") or "")
     return {"actor_role": role, "actor_id": actor_id, "actor_name": str(payload.get("name") or "")}
 
@@ -92,27 +110,104 @@ def _fetch_patient_referrals_sync(patient_id: str) -> List[Dict[str, Any]]:
     return out
 
 
-async def _resolve_assessment_and_patient(identifier: str, db: AsyncSession):
+async def _authorize_and_resolve_fhir_target(
+    identifier: str,
+    authorization: Optional[str],
+    db: AsyncSession,
+):
     """
-    Helper to resolve (patient, assessment) either by assessment_id or patient_id.
+    Authenticates caller first, resolves target, and authorizes BEFORE revealing
+    whether an unowned identifier exists (prevents 404-vs-403 MRN/assessment oracle).
     """
+    caller = await _require_authenticated_fhir_caller(authorization)
+    is_doctor = caller.get("actor_role") == "doctor"
+
     assessment = await get_assessment_by_id(db, identifier)
     if assessment and assessment.patient:
-        return assessment.patient, assessment
+        actor = await authorize_doctor_or_patient_access(
+            patient_id=str(assessment.patient.id),
+            authorization=authorization,
+        )
+        if actor.get("actor_role") == "doctor" and actor.get("doctor"):
+            doc_c = str(actor["doctor"].get("clinic_id") or "default-clinic").strip()
+            pat_c = str(getattr(assessment.patient, "clinic_id", None) or "default-clinic").strip()
+            if doc_c != pat_c:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Clinical record not found in your clinic.")
+        return actor, assessment.patient, assessment
 
     patient = await get_patient_by_id(db, identifier)
     if patient:
-        assessment = await get_patient_latest_assessment(db, identifier)
-        if assessment:
-            return patient, assessment
+        actor = await authorize_doctor_or_patient_access(
+            patient_id=str(patient.id),
+            authorization=authorization,
+        )
+        if actor.get("actor_role") == "doctor" and actor.get("doctor"):
+            doc_c = str(actor["doctor"].get("clinic_id") or "default-clinic").strip()
+            pat_c = str(getattr(patient, "clinic_id", None) or "default-clinic").strip()
+            if doc_c != pat_c:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Clinical record not found in your clinic.")
+        latest = await get_patient_latest_assessment(db, str(patient.id))
+        if latest:
+            return actor, patient, latest
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Patient '{identifier}' found, but no wound assessments have been recorded yet."
+            detail=f"Patient '{identifier}' found, but no wound assessments have been recorded yet.",
         )
+
+    rep_row = await run_in_threadpool(
+        fetchone,
+        "SELECT assessment_id, patient_identifier FROM mobile_reports WHERE UPPER(report_number) = UPPER(?) LIMIT 1",
+        (identifier,),
+    )
+    if rep_row:
+        rep_asmt_id = str(rep_row["assessment_id"] or "").strip()
+        rep_pid = str(rep_row["patient_identifier"] or "").strip()
+        if rep_asmt_id:
+            rep_asmt = await get_assessment_by_id(db, rep_asmt_id)
+            if rep_asmt and rep_asmt.patient:
+                actor = await authorize_doctor_or_patient_access(
+                    patient_id=str(rep_asmt.patient.id),
+                    authorization=authorization,
+                )
+                if actor.get("actor_role") == "doctor" and actor.get("doctor"):
+                    doc_c = str(actor["doctor"].get("clinic_id") or "default-clinic").strip()
+                    pat_c = str(getattr(rep_asmt.patient, "clinic_id", None) or "default-clinic").strip()
+                    if doc_c != pat_c:
+                        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Clinical record not found in your clinic.")
+                return actor, rep_asmt.patient, rep_asmt
+        if rep_pid:
+            rep_patient = await get_patient_by_id(db, rep_pid)
+            if rep_patient:
+                actor = await authorize_doctor_or_patient_access(
+                    patient_id=str(rep_patient.id),
+                    authorization=authorization,
+                )
+                if actor.get("actor_role") == "doctor" and actor.get("doctor"):
+                    doc_c = str(actor["doctor"].get("clinic_id") or "default-clinic").strip()
+                    pat_c = str(getattr(rep_patient, "clinic_id", None) or "default-clinic").strip()
+                    if doc_c != pat_c:
+                        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Clinical record not found in your clinic.")
+                rep_latest = await get_patient_latest_assessment(db, str(rep_patient.id))
+                if rep_latest:
+                    return actor, rep_patient, rep_latest
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Patient '{rep_pid}' found, but no wound assessments have been recorded yet.",
+                )
+
+    if not is_doctor:
+        # For non-doctor callers, return uniform 403 for any nonexistent or unowned identifier
+        # (after verifying ownership via authorize_doctor_or_patient_access, which raises 403 if unowned).
+        try:
+            await authorize_doctor_or_patient_access(patient_id=identifier, authorization=authorization)
+        except HTTPException as auth_exc:
+            if auth_exc.status_code == status.HTTP_403_FORBIDDEN:
+                raise
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.") from auth_exc
 
     raise HTTPException(
         status_code=status.HTTP_404_NOT_FOUND,
-        detail=f"No clinical record found for assessment or patient identifier '{identifier}'."
+        detail=f"No clinical record found for assessment or patient identifier '{identifier}'.",
     )
 
 
@@ -143,6 +238,27 @@ async def get_fhir_patient(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Patient '{patient_id}' not found in registry."
         )
+    if actor.get("actor_role") == "doctor" and actor.get("doctor"):
+        doc_c = str(actor["doctor"].get("clinic_id") or "default-clinic").strip()
+        pat_c = str(getattr(patient, "clinic_id", None) or "default-clinic").strip()
+        if doc_c != pat_c:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Patient '{patient_id}' not found in your clinic registry."
+            )
+
+    raw_dm_type = str(getattr(patient, "diabetes_type", "") or "").strip()
+    patient_extensions = []
+    if raw_dm_type and raw_dm_type.lower() not in ("not recorded", "n/a", "unknown", "none"):
+        patient_extensions.append({
+            "url": f"{SYSTEM_HEAL6}/diabetes-type",
+            "valueString": raw_dm_type
+        })
+    if patient.hba1c and str(patient.hba1c).strip().lower() not in ("", "not recorded", "n/a", "unknown", "none"):
+        patient_extensions.append({
+            "url": f"{SYSTEM_HEAL6}/hba1c",
+            "valueString": str(patient.hba1c).strip()
+        })
 
     full_name, family_name, given_names = _clean_name_parts(patient.name)
     fhir_patient = {
@@ -165,20 +281,7 @@ async def get_fhir_patient(
             }
         ],
         "gender": (patient.gender or "unknown").lower() if (patient.gender or "").lower() in ("male", "female", "other", "unknown") else "unknown",
-        "extension": [
-            {
-                "url": f"{SYSTEM_HEAL6}/diabetes-type",
-                "valueString": patient.diabetes_type or "Type 2 DM"
-            },
-            *(
-                [{
-                    "url": f"{SYSTEM_HEAL6}/hba1c",
-                    "valueString": str(patient.hba1c).strip()
-                }]
-                if patient.hba1c and str(patient.hba1c).strip().lower() not in ("", "not recorded", "n/a", "unknown", "none")
-                else []
-            )
-        ]
+        **({"extension": patient_extensions} if patient_extensions else {})
     }
     a_role, a_id, a_name = _actor_identity(actor)
     await run_in_threadpool(
@@ -186,6 +289,7 @@ async def get_fhir_patient(
         a_role, a_id, a_name,
         "FHIR_PATIENT_VIEWED", "patient", str(patient.id), {},
         _client_ip(request),
+        str(getattr(patient, "clinic_id", None) or "default-clinic"),
     )
     return JSONResponse(
         content=fhir_patient,
@@ -204,9 +308,7 @@ async def get_fhir_diagnostic_report(
     Returns a standalone HL7 FHIR R4 DiagnosticReport resource (LOINC 39135-9: Wound assessment)
     with contained Observations/author and relative Patient reference (zero dangling urn:uuid pointers).
     """
-    await _require_authenticated_fhir_caller(authorization)
-    patient, assessment = await _resolve_assessment_and_patient(identifier, db)
-    actor = await authorize_doctor_or_patient_access(patient_id=str(patient.id), authorization=authorization)
+    actor, patient, assessment = await _authorize_and_resolve_fhir_target(identifier, authorization, db)
     report = build_standalone_diagnostic_report(patient, assessment)
     a_role, a_id, a_name = _actor_identity(actor)
     await run_in_threadpool(
@@ -215,6 +317,7 @@ async def get_fhir_diagnostic_report(
         "FHIR_DIAGNOSTIC_REPORT_VIEWED", "patient", str(patient.id),
         {"assessmentId": str(assessment.id)},
         _client_ip(request),
+        str(getattr(patient, "clinic_id", None) or "default-clinic"),
     )
     return JSONResponse(
         content=report,
@@ -233,9 +336,7 @@ async def get_fhir_bundle(
     Returns a complete, authoritative HL7 FHIR R4 Document Bundle (accessible to clinicians
     or the owning authenticated patient).
     """
-    await _require_authenticated_fhir_caller(authorization)
-    patient, assessment = await _resolve_assessment_and_patient(identifier, db)
-    actor = await authorize_doctor_or_patient_access(patient_id=str(patient.id), authorization=authorization)
+    actor, patient, assessment = await _authorize_and_resolve_fhir_target(identifier, authorization, db)
     referrals = await run_in_threadpool(_fetch_patient_referrals_sync, str(patient.id))
     bundle = build_fhir_bundle(patient, assessment, referrals=referrals)
     a_role, a_id, a_name = _actor_identity(actor)
@@ -245,6 +346,7 @@ async def get_fhir_bundle(
         "FHIR_BUNDLE_VIEWED", "patient", str(patient.id),
         {"assessmentId": str(assessment.id)},
         _client_ip(request),
+        str(getattr(patient, "clinic_id", None) or "default-clinic"),
     )
     return JSONResponse(
         content=bundle,
@@ -262,9 +364,7 @@ async def download_fhir_bundle(
     """
     Streams the FHIR R4 Document Bundle as a downloadable `application/fhir+json` file.
     """
-    await _require_authenticated_fhir_caller(authorization)
-    patient, assessment = await _resolve_assessment_and_patient(identifier, db)
-    actor = await authorize_doctor_or_patient_access(patient_id=str(patient.id), authorization=authorization)
+    actor, patient, assessment = await _authorize_and_resolve_fhir_target(identifier, authorization, db)
     referrals = await run_in_threadpool(_fetch_patient_referrals_sync, str(patient.id))
     bundle = build_fhir_bundle(patient, assessment, referrals=referrals)
     a_role, a_id, a_name = _actor_identity(actor)
@@ -274,6 +374,7 @@ async def download_fhir_bundle(
         "FHIR_BUNDLE_DOWNLOADED", "patient", str(patient.id),
         {"assessmentId": str(assessment.id)},
         _client_ip(request),
+        str(getattr(patient, "clinic_id", None) or "default-clinic"),
     )
     payload = json.dumps(bundle, indent=2)
 

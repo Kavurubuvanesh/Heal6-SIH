@@ -64,6 +64,7 @@ async def simulate_outbound_call(request: CallSimulationRequest, background_task
         if analysis["urgency"] in ["HIGH", "CRITICAL"]:
             alert_payload = {
                 "type": "VOICE_TELEMETRY_ALERT",
+                "simulation_mode": True,
                 "patient_id": request.patient_id,
                 "patient_name": request.patient_name,
                 "urgency": analysis["urgency"],
@@ -127,7 +128,8 @@ async def analyze_speech(request: DirectSpeechAnalysisRequest):
 @router.get("/logs")
 async def get_call_logs():
     """Returns recent voice telemetry calls and transcript histories"""
-    recent = clinical_voice_agent.call_history[:20]
+    history = clinical_voice_agent.get_call_history(limit=20)
+    recent = history[:20]
     logs = [
         {
             "id": c.get("call_id"),
@@ -141,7 +143,7 @@ async def get_call_logs():
         for c in recent
     ]
     return {
-        "total_calls": len(clinical_voice_agent.call_history),
+        "total_calls": len(history),
         "calls": recent,
         "logs": logs
     }

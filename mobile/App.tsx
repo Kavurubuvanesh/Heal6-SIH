@@ -1,11 +1,17 @@
 import React, { useEffect, useRef } from 'react';
 import { Alert, LogBox } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
-import { CommonActions, NavigationContainer, createNavigationContainerRef } from '@react-navigation/native';
+import {
+  CommonActions,
+  DefaultTheme,
+  NavigationContainer,
+  createNavigationContainerRef,
+} from '@react-navigation/native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { AppProvider, useApp } from './src/context/AppContext';
 import { AppNavigator } from './src/navigation/AppNavigator';
 import { RootStackParamList, ROUTES } from './src/navigation/routes';
+import { Colors } from './src/constants/colors';
 import { registerUnauthorizedHandler } from './src/api/client';
 import {
   registerDeviceForPushNotificationsAsync,
@@ -15,6 +21,18 @@ import {
 LogBox.ignoreLogs([
   'source.uri should not be an empty string',
 ]);
+
+const HEAL6_NAV_THEME = {
+  ...DefaultTheme,
+  colors: {
+    ...DefaultTheme.colors,
+    background: Colors.background,
+    card: Colors.background,
+    primary: Colors.primaryTeal,
+    text: Colors.primaryDark,
+    border: Colors.border,
+  },
+};
 
 export const navigationRef = createNavigationContainerRef<RootStackParamList>();
 
@@ -49,6 +67,7 @@ function SessionExpiryBridge() {
 function PushNotificationBridge() {
   const { profile } = useApp();
   const registeredEmailRef = useRef<string | null>(null);
+  const handledTapKeysRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     const email = profile?.email ? String(profile.email).trim().toLowerCase() : '';
@@ -62,12 +81,23 @@ function PushNotificationBridge() {
   }, [profile?.email]);
 
   useEffect(() => {
+    let pendingTimer: ReturnType<typeof setTimeout> | null = null;
+
     const handleTapRoute = (data: Record<string, any>) => {
       if (!data || !profile?.email) return;
+      const tapKey = `${data.type || ''}:${data.reportNumber || ''}:${data.appointmentId || ''}:${data.notificationId || ''}:${data.referralCode || ''}`;
+      if (tapKey !== '::::' && handledTapKeysRef.current.has(tapKey)) return;
+      if (tapKey !== '::::') handledTapKeysRef.current.add(tapKey);
+
       const dispatchRoute = () => {
         if (!navigationRef.isReady()) return false;
         const kind = String(data.type || '').toLowerCase();
-        if (kind === 'appointment_updated' || kind === 'appointment_booked') {
+        if (kind === 'vascular_referral') {
+          navigationRef.navigate(ROUTES.APPOINTMENT, {
+            isPriority: true,
+            patientIdentifier: data.patientId,
+          });
+        } else if (kind.startsWith('appointment')) {
           navigationRef.navigate(ROUTES.APPOINTMENT);
         } else if (data.reportNumber) {
           navigationRef.navigate(ROUTES.MAIN_APP, { screen: ROUTES.HISTORY });
@@ -77,13 +107,22 @@ function PushNotificationBridge() {
         return true;
       };
       if (!dispatchRoute()) {
-        setTimeout(() => {
+        if (pendingTimer) clearTimeout(pendingTimer);
+        pendingTimer = setTimeout(() => {
+          pendingTimer = null;
           dispatchRoute();
         }, 450);
       }
     };
 
-    return subscribeToPushNotificationTaps(handleTapRoute);
+    const unsubscribe = subscribeToPushNotificationTaps(handleTapRoute);
+    return () => {
+      if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        pendingTimer = null;
+      }
+      unsubscribe();
+    };
   }, [profile?.email]);
 
   return null;
@@ -93,7 +132,7 @@ export default function App() {
   return (
     <SafeAreaProvider>
       <AppProvider>
-        <NavigationContainer ref={navigationRef}>
+        <NavigationContainer ref={navigationRef} theme={HEAL6_NAV_THEME}>
           <StatusBar style="dark" />
           <SessionExpiryBridge />
           <PushNotificationBridge />

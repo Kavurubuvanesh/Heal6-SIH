@@ -31,7 +31,6 @@ def compute_volumetric_depth_metrology(
     h, w, _ = rgb_img.shape
 
     px_per_cm = max(float(pixels_per_cm), 10.0)
-    mm_per_px = 10.0 / px_per_cm
 
     # Normalize segmentation mask; if None is passed, synthesize a fallback only when needed
     if mask is None:
@@ -45,13 +44,31 @@ def compute_volumetric_depth_metrology(
     if mask_np.shape[:2] != (h, w):
         mask_np = cv2.resize(mask_np, (w, h), interpolation=cv2.INTER_NEAREST)
 
-    binary_mask = (mask_np > 127).astype(np.uint8)
+    # Downsample photometric shading, EDT & Riemann integration to <=512px for ~10x faster CPU execution
+    # while scaling pixels_per_cm identically to conserve metric area & volume.
+    MAX_METROLOGY_DIM = 512
+    max_dim = max(h, w)
+    if max_dim > MAX_METROLOGY_DIM:
+        scale = MAX_METROLOGY_DIM / float(max_dim)
+        proc_w = max(32, int(round(w * scale)))
+        proc_h = max(32, int(round(h * scale)))
+        proc_rgb = cv2.resize(rgb_img, (proc_w, proc_h), interpolation=cv2.INTER_AREA)
+        proc_mask = cv2.resize(mask_np, (proc_w, proc_h), interpolation=cv2.INTER_NEAREST)
+        proc_px_per_cm = px_per_cm * (proc_w / float(w))
+    else:
+        proc_w, proc_h = w, h
+        proc_rgb = rgb_img
+        proc_mask = mask_np
+        proc_px_per_cm = px_per_cm
+
+    mm_per_px = 10.0 / proc_px_per_cm
+    binary_mask = (proc_mask > 127).astype(np.uint8)
     wound_pixels = int(np.sum(binary_mask))
 
     # If intact skin (no wound pixels), return flat 0.0mm topography
-    if wound_pixels < 25:
+    if wound_pixels < 10 or (mask is not None and int(np.sum(mask_np > 127)) < 25):
         flat_mesh = _generate_heightmap_mesh(
-            depth_map=np.zeros((h, w), dtype=np.float32),
+            depth_map=np.zeros((proc_h, proc_w), dtype=np.float32),
             max_depth_mm=0.0,
             grid_size=44,
             width_mm=36.0,
@@ -62,6 +79,8 @@ def compute_volumetric_depth_metrology(
             "max_depth_mm": 0.0,
             "mean_depth_mm": 0.0,
             "wound_volume_cm3": 0.0,
+            "major_axis_cm": 0.0,
+            "minor_axis_cm": 0.0,
             "calibration_px_per_cm": round(px_per_cm, 1),
             "depth_classification": "Intact Epithelium",
             "depth_is_heuristic": True,
@@ -72,8 +91,23 @@ def compute_volumetric_depth_metrology(
             "depth_map_base64": ""
         }
 
+    # Compute orthogonal major & minor wound caliper dimensions from segmented binary mask
+    major_axis_cm = 0.0
+    minor_axis_cm = 0.0
+    try:
+        ys_m, xs_m = np.where(binary_mask > 0)
+        if len(xs_m) >= 5:
+            pts = np.column_stack((xs_m, ys_m)).astype(np.float32)
+            (_, _), (rw, rh), _ = cv2.minAreaRect(pts)
+            major_px = max(float(rw), float(rh), 1.0)
+            minor_px = max(min(float(rw), float(rh)), 1.0)
+            major_axis_cm = round(major_px / proc_px_per_cm, 2)
+            minor_axis_cm = round(minor_px / proc_px_per_cm, 2)
+    except Exception:
+        pass
+
     # Convert RGB to grayscale and compute photometric shading gradients
-    gray = cv2.cvtColor(rgb_img, cv2.COLOR_RGB2GRAY)
+    gray = cv2.cvtColor(proc_rgb, cv2.COLOR_RGB2GRAY)
     blurred = cv2.GaussianBlur(gray, (15, 15), 0)
 
     # Periwound reference baseline plane (mean intensity around ulcer margin)
@@ -114,13 +148,14 @@ def compute_volumetric_depth_metrology(
         necrotic_ratio = float(tissue_breakdown["necrotic"]) / 100.0
 
     bed_shadow_p90 = float(np.percentile(norm_lum_depression[binary_mask > 0], 90))
-    equiv_radius_cm = float(np.sqrt((wound_pixels / (px_per_cm ** 2)) / np.pi))
+    equiv_radius_cm = float(np.sqrt((wound_pixels / (proc_px_per_cm ** 2)) / np.pi))
 
     if is_deep:
         base_max_depth_mm = 5.8 + (necrotic_ratio * 2.2) + (bed_shadow_p90 * 1.4)
     else:
-        # Image-driven 2D shading heuristic can cross 4.0mm on deep shadowed/necrotic craters even pre-override
-        base_max_depth_mm = 1.6 + (bed_shadow_p90 * 2.1) + (necrotic_ratio * 1.5) + min(equiv_radius_cm * 0.6, 1.0)
+        # Honest shallow baseline (~0.6mm) so bright superficial ulcers don't over-report depth,
+        # while deep shadowed/necrotic craters still trigger visual alert >= 4.0mm.
+        base_max_depth_mm = 0.6 + (bed_shadow_p90 * 2.6) + (necrotic_ratio * 2.2) + min(equiv_radius_cm * 0.45, 0.9)
 
     depth_map_mm = fused_depression * base_max_depth_mm
 
@@ -128,7 +163,7 @@ def compute_volumetric_depth_metrology(
     mean_depth_mm = float(np.sum(depth_map_mm) / wound_pixels)
 
     # Numerical Riemann integration for Volume (cm³)
-    pixel_area_cm2 = (1.0 / px_per_cm) ** 2
+    pixel_area_cm2 = (1.0 / proc_px_per_cm) ** 2
     depth_map_cm = depth_map_mm / 10.0
     wound_volume_cm3 = float(np.sum(depth_map_cm) * pixel_area_cm2)
 
@@ -169,6 +204,8 @@ def compute_volumetric_depth_metrology(
         "max_depth_mm": round(max_depth_mm, 2),
         "mean_depth_mm": round(mean_depth_mm, 2),
         "wound_volume_cm3": round(wound_volume_cm3, 3),
+        "major_axis_cm": major_axis_cm,
+        "minor_axis_cm": minor_axis_cm,
         "calibration_px_per_cm": round(px_per_cm, 1),
         "depth_classification": depth_classification,
         "depth_is_heuristic": True,

@@ -49,6 +49,15 @@ function ortWasmAssetsPlugin() {
           fs.copyFileSync(path.join(ORT_DIST_DIR, file), path.join(outDir, file))
         }
       }
+      // Deduplicate: Vite may emit a hashed copy inside dist/assets/ while wasmPaths loads from /ort-wasm/
+      const distAssetsDir = path.resolve(process.cwd(), 'dist/assets')
+      if (fs.existsSync(distAssetsDir)) {
+        for (const assetFile of fs.readdirSync(distAssetsDir)) {
+          if (/^ort-wasm-simd-threaded.*\.wasm$/i.test(assetFile)) {
+            fs.rmSync(path.join(distAssetsDir, assetFile), { force: true })
+          }
+        }
+      }
     },
   }
 }

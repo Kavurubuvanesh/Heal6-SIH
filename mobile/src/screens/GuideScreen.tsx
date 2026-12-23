@@ -3,6 +3,8 @@ import { ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Colors } from '../constants/colors';
+import { AmbientCanvas } from '../components/fluid';
+import { FLUID_TAB_BAR_CLEARANCE, FluidColors, FluidShadows, FluidTypography } from '../theme/fluidTokens';
 import { useApp } from '../context/AppContext';
 import { getDictionary } from '../constants/i18n';
 
@@ -58,13 +60,13 @@ export const GuideScreen = () => {
       id: 'camera',
       icon: 'camera' as const,
       iconColor: Colors.primaryTeal,
-      bg: '#CCFBF1',
+      bg: '#EDF7F6',
       step: t.step4Badge || 'Step 4',
       title: t.step4Title || 'How to Take a Clear Screening Photo',
       instructions: [
         t.step4Point1 || 'Sit comfortably and rest your foot on a clean, flat surface in a brightly lit room.',
         t.step4Point2 || 'Hold the phone 20–30 cm away, keeping the camera lens parallel to the sole of your foot.',
-        t.step4Point3 || 'Place the 25mm Heal6 reference marker flat next to your foot if available, without covering any skin.',
+        'Rest your foot against a clean, plain background with even room lighting and no dark shadows.',
         t.step4Point4 || 'Hold the camera steady and tap Capture once the foot is sharply in focus.',
       ],
     },
@@ -85,16 +87,18 @@ export const GuideScreen = () => {
   ];
 
   return (
-    <ScrollView
-      style={styles.container}
-      contentContainerStyle={[
-        styles.content,
-        {
-          paddingTop: Math.max(insets.top + 6, 18),
-          paddingBottom: 110 + insets.bottom,
-        },
-      ]}
-    >
+    <AmbientCanvas>
+      <ScrollView
+        showsVerticalScrollIndicator={false}
+        style={[styles.container, { backgroundColor: 'transparent' }]}
+        contentContainerStyle={[
+          styles.content,
+          {
+            paddingTop: Math.max(insets.top + 8, 18),
+            paddingBottom: FLUID_TAB_BAR_CLEARANCE + insets.bottom,
+          },
+        ]}
+      >
       <View style={styles.headerArea}>
         <Text style={styles.title}>{t.guideTitle || 'Foot Care & Prevention Guide'}</Text>
         <Text style={styles.lead}>{t.disclaimer}</Text>
@@ -110,7 +114,7 @@ export const GuideScreen = () => {
       <View style={styles.patientContainer}>
         <View style={styles.patientBanner}>
           <View style={styles.patientBannerIcon}>
-            <Ionicons name="heart" size={24} color={Colors.white} />
+            <Ionicons name="heart" size={24} color={Colors.primaryTeal} />
           </View>
           <View style={{ flex: 1 }}>
             <Text style={styles.patientBannerTitle}>{t.dailyHabitsTitle || 'Daily Habits for Healthy Feet'}</Text>
@@ -143,7 +147,8 @@ export const GuideScreen = () => {
           </View>
         ))}
       </View>
-    </ScrollView>
+      </ScrollView>
+    </AmbientCanvas>
   );
 };
 
@@ -157,19 +162,23 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    backgroundColor: '#F0FDFA',
+    maxWidth: '100%',
+    backgroundColor: '#EDF7F6',
     borderWidth: 1,
-    borderColor: '#CCFBF1',
-    borderRadius: 10,
-    paddingHorizontal: 12,
+    borderColor: 'rgba(18, 70, 78, 0.16)',
+    borderRadius: 16,
+    paddingHorizontal: 14,
     paddingVertical: 8,
     marginTop: 12,
     marginBottom: 8,
+    alignSelf: 'flex-start',
   },
   patientOnlyHeaderBadgeText: {
     fontSize: 12,
-    fontWeight: '700',
-    color: '#0F766E',
+    fontWeight: '800',
+    color: Colors.primaryDark,
+    flexShrink: 1,
+    ...FluidTypography.base,
   },
   patientContainer: {
     marginTop: 6,
@@ -178,36 +187,43 @@ const styles = StyleSheet.create({
   patientBanner: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: Colors.primaryTeal,
-    borderRadius: 16,
-    padding: 15,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 24,
+    padding: 18,
     gap: 12,
+    borderWidth: 1.25,
+    borderColor: 'rgba(18, 70, 78, 0.12)',
+    ...FluidShadows.card,
   },
   patientBannerIcon: {
-    width: 44,
-    height: 44,
-    borderRadius: 12,
-    backgroundColor: 'rgba(255,255,255,0.2)',
+    width: 46,
+    height: 46,
+    borderRadius: 16,
+    backgroundColor: '#EDF7F6',
+    borderWidth: 1,
+    borderColor: 'rgba(18, 70, 78, 0.14)',
     alignItems: 'center',
     justifyContent: 'center',
   },
   patientBannerTitle: {
-    fontSize: 15,
-    fontWeight: '900',
-    color: Colors.white,
+    fontSize: 15.5,
+    fontWeight: '800',
+    color: '#0F3D44',
+    letterSpacing: -0.2,
   },
   patientBannerSub: {
     fontSize: 13,
-    color: 'rgba(255,255,255,0.95)',
+    color: '#475569',
     lineHeight: 19,
     marginTop: 2,
   },
   tipCard: {
-    backgroundColor: Colors.white,
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: Colors.border,
-    padding: 15,
+    backgroundColor: FluidColors.cardSurface,
+    borderRadius: 24,
+    borderWidth: 1.25,
+    borderColor: 'rgba(255, 255, 255, 0.94)',
+    padding: 18,
+    ...FluidShadows.card,
   },
   tipCardHeader: {
     flexDirection: 'row',
@@ -245,7 +261,7 @@ const styles = StyleSheet.create({
     width: 6,
     height: 6,
     borderRadius: 3,
-    marginTop: 6,
+    marginTop: 8,
   },
   tipBulletText: {
     flex: 1,

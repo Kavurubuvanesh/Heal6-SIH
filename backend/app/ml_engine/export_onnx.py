@@ -19,6 +19,7 @@ import numpy as np
 import onnx
 import onnxruntime as ort
 from onnxruntime.quantization import quantize_dynamic, QuantType
+from onnxruntime.quantization.shape_inference import quant_pre_process
 
 backend_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if backend_dir not in sys.path:
@@ -28,24 +29,32 @@ from app.ml_engine.inference import load_model as load_convnext_model
 from app.ml_engine.segmentation_inference import AttentionUNet
 
 
-def _quantize_onnx_int8(fp32_path: str) -> None:
-    """Applies dynamic UINT8 weight quantization in-place to shrink model size by ~75%."""
+def _quantize_onnx_int8(fp32_path: str, input_shape: tuple = (1, 3, 224, 224)) -> None:
+    """Applies shape preprocessing + dynamic UINT8 weight quantization and verifies ORT execution."""
+    pre_path = fp32_path + ".pre.tmp"
     quant_temp_path = fp32_path + ".int8.tmp"
     try:
         fp32_mb = os.path.getsize(fp32_path) / (1024 * 1024)
+        quant_pre_process(fp32_path, pre_path)
         quantize_dynamic(
-            model_input=fp32_path,
+            model_input=pre_path,
             model_output=quant_temp_path,
             weight_type=QuantType.QUInt8
         )
+        # Verify the quantized ONNX model actually executes in ONNX Runtime before replacing FP32
+        sess = ort.InferenceSession(quant_temp_path, providers=["CPUExecutionProvider"])
+        in_name = sess.get_inputs()[0].name
+        sess.run(None, {in_name: np.zeros(input_shape, dtype=np.float32)})
         shutil.move(quant_temp_path, fp32_path)
         int8_mb = os.path.getsize(fp32_path) / (1024 * 1024)
         reduction = (1.0 - (int8_mb / max(fp32_mb, 1e-5))) * 100.0
         print(f"⚡ [INT8 QUANTIZATION] {os.path.basename(fp32_path)}: {fp32_mb:.2f} MB -> {int8_mb:.2f} MB (-{reduction:.1f}%)")
     except Exception as q_err:
         print(f"⚠️ [QUANTIZATION NOTE] Keeping FP32 model ({q_err})")
-        if os.path.exists(quant_temp_path):
-            os.remove(quant_temp_path)
+    finally:
+        for tmp_p in (pre_path, quant_temp_path):
+            if os.path.exists(tmp_p):
+                os.remove(tmp_p)
 
 
 def export_convnext_to_onnx(output_path: str):
@@ -123,7 +132,6 @@ def deploy_to_client_apps(exported_files: list):
     repo_root = os.path.dirname(backend_dir)
     target_dirs = [
         os.path.join(repo_root, "heal6-patient-app", "public", "models"),
-        os.path.join(repo_root, "doctor_web_frontend", "public", "models"),
     ]
     for target_dir in target_dirs:
         os.makedirs(target_dir, exist_ok=True)

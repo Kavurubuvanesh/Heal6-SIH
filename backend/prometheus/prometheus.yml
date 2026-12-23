@@ -1,0 +1,20 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+scrape_configs:
+  - job_name: "heal6-backend"
+    metrics_path: /metrics
+    scheme: http
+    # Set METRICS_SCRAPE_TOKEN in authorization.credentials if METRICS_SCRAPE_TOKEN is enabled on backend
+    # authorization:
+    #   type: Bearer
+    #   credentials: "${METRICS_SCRAPE_TOKEN}"
+    static_configs:
+      - targets: ["heal6-backend:8000"]
+        labels:
+          service: "heal6-api"
+          env: "production"

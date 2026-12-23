@@ -12,7 +12,12 @@ from PIL import Image
 import numpy as np
 
 from app.core.config import settings
-from app.core.security import get_current_doctor, extract_bearer_token, resolve_doctor_from_token
+from app.core.security import (
+    get_current_doctor,
+    extract_bearer_token,
+    resolve_doctor_from_token,
+    require_research_simulations_enabled,
+)
 from app.core.telemetry import clinical_telemetry
 from app.ml_engine.inference import predict_wound
 from app.ml_engine.segmentation_inference import predict_wound_mask
@@ -75,15 +80,19 @@ def _run_benchmark_sync(iterations: int = 5):
     sample_pil = Image.fromarray(sample_rgb)
 
     benchmark_results = []
-    for _ in range(iterations):
+    for i in range(iterations):
         with _ML_PIPELINE_LOCK:
             t_c0 = time.perf_counter()
             predict_wound(sample_pil)
             convnext_t = time.perf_counter() - t_c0
 
+        with _ML_PIPELINE_LOCK:
             t_u0 = time.perf_counter()
             seg = predict_wound_mask(sample_pil)
             unet_t = time.perf_counter() - t_u0
+
+        if i + 1 < iterations:
+            time.sleep(0.01)
 
         t_d0 = time.perf_counter()
         compute_volumetric_depth_metrology(sample_pil, mask=seg.get("raw_mask_np"), pixels_per_cm=42.0)
@@ -99,14 +108,16 @@ def _run_benchmark_sync(iterations: int = 5):
         clinical_telemetry.record_tensor_latency("unet_tissue_segmentation", unet_t)
         clinical_telemetry.record_tensor_latency("photometric_depth", depth_t)
         clinical_telemetry.record_tensor_latency("database_query", db_t)
-        clinical_telemetry.record_request("/api/v1/sinbad/analyze-wound", "POST", total_t, 200)
 
         benchmark_results.append(round(total_t * 1000.0, 1))
     return benchmark_results
 
 
 @router.post("/api/v1/telemetry/benchmark")
-async def run_live_benchmark(doctor: Dict[str, Any] = Depends(get_current_doctor)):
+async def run_live_benchmark(
+    doctor: Dict[str, Any] = Depends(get_current_doctor),
+    _sim_guard: None = Depends(require_research_simulations_enabled),
+):
     """
     Executes a genuine hardware forward-pass benchmark across ConvNeXt, UNet++,
     3D depth metrology, and SQLite WAL in a worker thread to avoid blocking the event loop.

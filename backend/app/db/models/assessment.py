@@ -10,8 +10,8 @@ class WoundAssessment(Base):
     __tablename__ = "wound_assessments"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    patient_id: Mapped[str] = mapped_column(String(32), ForeignKey("patients.id", ondelete="CASCADE"), index=True)
-    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
+    patient_id: Mapped[str] = mapped_column(String(64), ForeignKey("patients.id", ondelete="CASCADE"), index=True)
+    timestamp: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, default=lambda: datetime.now(timezone.utc), index=True)
     location_label: Mapped[str] = mapped_column(String(128), default="Right Plantar Hindfoot / Heel")
 
     # Authoritative IWGDF SINBAD 6-Factor Sub-Scores (0 or 1)
@@ -42,8 +42,8 @@ class WoundAssessment(Base):
     # Prognostics & Directives
     healing_estimate_weeks: Mapped[str] = mapped_column(String(64), default="8 - 12 Weeks")
     triage_level: Mapped[str] = mapped_column(String(64), default="MODERATE RISK")
-    triage_color: Mapped[str] = mapped_column(String(16), default="#f59e0b")
-    triage_bg: Mapped[str] = mapped_column(String(16), default="#fffbeb")
+    triage_color: Mapped[str] = mapped_column(String(32), default="#f59e0b")
+    triage_bg: Mapped[str] = mapped_column(String(32), default="#fffbeb")
 
     # Structured JSON Telemetry
     radar_data: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)
@@ -90,6 +90,7 @@ class WoundAssessment(Base):
 
         return {
             "id": p.id if p else "DFU-UNKNOWN",
+            "clinicId": (getattr(p, "clinic_id", None) or "default-clinic") if p else "default-clinic",
             "assessmentId": self.id,
             "reportNumber": act_plan.get("reportNumber"),
             "name": p.name if p else "Anonymous",
@@ -108,6 +109,8 @@ class WoundAssessment(Base):
             "sinbadScore": effective_score,
             "riskLevel": self.triage_level,
             "woundAreaCm2": self.wound_area_cm2,
+            "majorAxisCm": 0.0 if is_intact else float(vol_metrology.get("major_axis_cm") or 0.0),
+            "minorAxisCm": 0.0 if is_intact else float(vol_metrology.get("minor_axis_cm") or 0.0),
             "arucoCalibration": self.aruco_calibration,
             "arucoDetected": self.aruco_detected,
             "areaIsUncalibrated": not bool(self.aruco_detected),

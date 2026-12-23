@@ -59,9 +59,19 @@ services:
       - heal6-network
     expose:
       - "6379"
-    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    command:
+      [
+        "redis-server",
+        "--requirepass", "${REDIS_PASSWORD:-heal6_redis_local_dev}",
+        "--appendonly", "yes",
+        "--save", "60", "1",
+        "--maxmemory", "192mb",
+        "--maxmemory-policy", "allkeys-lru"
+      ]
+    volumes:
+      - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"${REDIS_PASSWORD:-heal6_redis_local_dev}\" redis-cli ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -71,6 +81,14 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 256M
+        reservations:
+          cpus: '0.1'
+          memory: 64M
 
   heal6-backend:
     build:
@@ -80,7 +98,6 @@ services:
         HEAL6_MODELS_BASE_URL: ${HEAL6_MODELS_BASE_URL:-}
         HEAL6_CONVNEXT_URL: ${HEAL6_CONVNEXT_URL:-}
         HEAL6_UNETPP_URL: ${HEAL6_UNETPP_URL:-}
-        HEAL6_MODELS_AUTH_TOKEN: ${HEAL6_MODELS_AUTH_TOKEN:-}
         HEAL6_CONVNEXT_SHA256: ${HEAL6_CONVNEXT_SHA256:-}
         HEAL6_UNETPP_SHA256: ${HEAL6_UNETPP_SHA256:-}
     container_name: heal6-backend
@@ -89,6 +106,7 @@ services:
       - heal6-network
     environment:
       - ENVIRONMENT=${ENVIRONMENT:-production}
+      - LOG_FORMAT=${LOG_FORMAT:-json}
       - PYTHONUNBUFFERED=1
       - PORT=8000
       - UVICORN_WORKERS=${UVICORN_WORKERS:-1}
@@ -96,18 +114,22 @@ services:
       - DATABASE_URL=${DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:-heal6_admin}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@heal6-postgres:5432/${POSTGRES_DB:-heal6_db}}
       - DIRECT_DATABASE_URL=${DIRECT_DATABASE_URL:-}
       - DATABASE_SSL_REQUIRE=${DATABASE_SSL_REQUIRE:-}
-      - REDIS_URL=${REDIS_URL:-redis://heal6-redis:6379/0}
+      - REDIS_URL=${REDIS_URL:-redis://:${REDIS_PASSWORD:-heal6_redis_local_dev}@heal6-redis:6379/0}
       - ALLOW_QUERY_JWT_STREAM=${ALLOW_QUERY_JWT_STREAM:-false}
       - ENABLE_API_DOCS=${ENABLE_API_DOCS:-false}
       - ENABLE_RESEARCH_SIMULATION_ENDPOINTS=${ENABLE_RESEARCH_SIMULATION_ENDPOINTS:-false}
       - METRICS_SCRAPE_TOKEN=${METRICS_SCRAPE_TOKEN:-}
       - JWT_SECRET_KEY=${JWT_SECRET_KEY:?Set JWT_SECRET_KEY (>=32 random chars)}
       - HEAL6_DOCTOR_INVITE_CODE=${HEAL6_DOCTOR_INVITE_CODE:?Set HEAL6_DOCTOR_INVITE_CODE}
+      - HEAL6_CLINIC_ADMIN_INVITE_CODE=${HEAL6_CLINIC_ADMIN_INVITE_CODE:-${CLINIC_ADMIN_INVITE_CODE:-}}
+      - HEAL6_CLINIC_INVITE_CODES=${HEAL6_CLINIC_INVITE_CODES:-${CLINIC_INVITE_CODES:-}}
       - HEAL6_SEED_DOCTOR_PASSWORD=${HEAL6_SEED_DOCTOR_PASSWORD:-}
       - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:5173,http://localhost:5174}
       - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-}
+      - ALLOWED_PUBLIC_HOSTS=${ALLOWED_PUBLIC_HOSTS:-}
       - TRUST_PROXY_HEADERS=${TRUST_PROXY_HEADERS:-true}
       - TRUSTED_PROXY_COUNT=${TRUSTED_PROXY_COUNT:-1}
+      - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
       - STORAGE_BACKEND=${STORAGE_BACKEND:-local}
       - SUPABASE_URL=${SUPABASE_URL:-}
       - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY:-}
@@ -117,8 +139,13 @@ services:
       - S3_ACCESS_KEY_ID=${S3_ACCESS_KEY_ID:-}
       - S3_SECRET_ACCESS_KEY=${S3_SECRET_ACCESS_KEY:-}
       - S3_REGION=${S3_REGION:-auto}
-      - S3_PUBLIC_BASE_URL=${S3_PUBLIC_BASE_URL:-}
       - CLINIC_ALERT_EMAILS=${CLINIC_ALERT_EMAILS:-}
+      - CLINIC_ALERT_PHONES=${CLINIC_ALERT_PHONES:-}
+      - TWILIO_ACCOUNT_SID=${TWILIO_ACCOUNT_SID:-}
+      - TWILIO_AUTH_TOKEN=${TWILIO_AUTH_TOKEN:-}
+      - TWILIO_FROM_NUMBER=${TWILIO_FROM_NUMBER:-}
+      - SMS_WEBHOOK_URL=${SMS_WEBHOOK_URL:-}
+      - SMS_WEBHOOK_TOKEN=${SMS_WEBHOOK_TOKEN:-}
       - HEAL6_MODELS_BASE_URL=${HEAL6_MODELS_BASE_URL:-}
       - HEAL6_CONVNEXT_URL=${HEAL6_CONVNEXT_URL:-}
       - HEAL6_UNETPP_URL=${HEAL6_UNETPP_URL:-}
@@ -149,7 +176,7 @@ services:
       interval: 20s
       timeout: 8s
       retries: 3
-      start_period: 60s
+      start_period: 180s
     logging:
       driver: "json-file"
       options:
@@ -174,13 +201,17 @@ services:
     restart: unless-stopped
     networks:
       - heal6-network
+    environment:
+      - RUNTIME_API_URL=${DOCTOR_RUNTIME_API_URL:-}
+      - RUNTIME_SENTRY_DSN=${SENTRY_DSN:-}
+      - RUNTIME_ENVIRONMENT=${ENVIRONMENT:-production}
     ports:
-      - "${DOCKER_BIND_HOST:-127.0.0.1}:${DOCTOR_PORT:-5173}:80"
+      - "${DOCKER_BIND_HOST:-127.0.0.1}:${DOCTOR_PORT:-5173}:8080"
     depends_on:
       heal6-backend:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:80/nginx-health"]
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/nginx-health"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -209,13 +240,15 @@ services:
     restart: unless-stopped
     networks:
       - heal6-network
+    environment:
+      - RUNTIME_API_URL=${PATIENT_RUNTIME_API_URL:-}
     ports:
-      - "${DOCKER_BIND_HOST:-127.0.0.1}:${PATIENT_PORT:-5174}:80"
+      - "${DOCKER_BIND_HOST:-127.0.0.1}:${PATIENT_PORT:-5174}:8080"
     depends_on:
       heal6-backend:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:80/nginx-health"]
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/nginx-health"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -234,9 +267,38 @@ services:
           cpus: '0.1'
           memory: 64M
 
+  heal6-pg-backup:
+    image: postgres:16-alpine
+    container_name: heal6-pg-backup
+    profiles: ["backup"]
+    restart: "no"
+    networks:
+      - heal6-network
+    environment:
+      POSTGRES_HOST: heal6-postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER:-heal6_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-heal6_db}
+      BACKUP_DIR: /backups
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
+    volumes:
+      - ./scripts/backup_postgres.sh:/usr/local/bin/backup_postgres.sh:ro
+      - postgres_backups:/backups
+    depends_on:
+      heal6-postgres:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "/usr/local/bin/backup_postgres.sh"]
+
 volumes:
   postgres_data:
     name: heal6_postgres_data
+    driver: local
+  redis_data:
+    name: heal6_redis_data
+    driver: local
+  postgres_backups:
+    name: heal6_postgres_backups
     driver: local
   backend_storage:
     name: heal6_backend_storage

@@ -16,6 +16,8 @@ export type Language = 'english' | 'hindi' | 'odia';
 export interface SavedAppointment {
   reason: string;
   date: string;
+  preferredTime?: string;
+  status?: string;
   notes?: string;
   timestamp: string;
 }

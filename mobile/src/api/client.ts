@@ -1,23 +1,47 @@
 import axios from 'axios';
+import Constants from 'expo-constants';
 import { Platform, NativeModules } from 'react-native';
 import { AppStorage } from '../services/appStorage';
 
 const IS_DEV = typeof __DEV__ !== 'undefined' ? __DEV__ : process.env.NODE_ENV !== 'production';
 const FALLBACK_DEV_HOST_IP = Platform.OS === 'android' ? '10.0.2.2' : '127.0.0.1';
 
+const extractUsableHost = (raw?: string | null): string | null => {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const withoutScheme = trimmed.replace(/^https?:\/\//i, '');
+  const host = withoutScheme.split(/[/:?#]/)[0]?.trim();
+  if (!host) return null;
+  const lower = host.toLowerCase();
+  if (
+    lower === 'localhost' ||
+    lower === '127.0.0.1' ||
+    lower === '0.0.0.0' ||
+    lower.endsWith('.exp.direct')
+  ) {
+    return null;
+  }
+  return host;
+};
+
 /**
- * Dynamically extracts the host machine's current LAN IP from the React Native
- * Metro bundler scriptURL (e.g. "http://192.168.1.42:8081/index.bundle...")
+ * Dynamically extracts the host machine's current LAN IP from Expo Constants
+ * (works under Bridgeless / New Architecture) or Metro bundler scriptURL
  * during local development so switching Wi-Fi networks works automatically.
  */
 const resolveDynamicHostIp = (): string => {
   try {
-    const scriptURL: string | undefined = NativeModules?.SourceCode?.scriptURL;
-    if (scriptURL) {
-      const match = scriptURL.match(/https?:\/\/([^/:]+):\d+/);
-      if (match && match[1] && match[1] !== 'localhost' && match[1] !== '127.0.0.1') {
-        return match[1];
-      }
+    const candidates: Array<string | undefined | null> = [
+      Constants.expoConfig?.hostUri,
+      (Constants as any)?.expoGoConfig?.debuggerHost,
+      (Constants as any)?.manifest2?.extra?.expoClient?.hostUri,
+      (Constants as any)?.manifest?.debuggerHost,
+      NativeModules?.SourceCode?.scriptURL,
+    ];
+    for (const candidate of candidates) {
+      const host = extractUsableHost(candidate);
+      if (host) return host;
     }
   } catch {
     // Fallback to default dev host
@@ -95,6 +119,9 @@ export const rewriteMediaUrlToApiOrigin = (rawUrl?: string | null): string => {
   }
   if (/^https?:\/\/(127\.0\.0\.1|localhost|0\.0\.0\.0)(:\d+)?/i.test(trimmed)) {
     return trimmed.replace(/^https?:\/\/(127\.0\.0\.1|localhost|0\.0\.0\.0)(:\d+)?/i, API_BASE_URL);
+  }
+  if (IS_DEV && isPrivateLanUrl(trimmed) && trimmed.includes('/api/v1/')) {
+    return trimmed.replace(/^https?:\/\/[^/]+/i, API_BASE_URL);
   }
   // Enforce HTTPS on media links when app is pointed at an HTTPS cloud API
   if (API_BASE_URL.startsWith('https://') && trimmed.startsWith('http://')) {
@@ -194,7 +221,10 @@ apiClient.interceptors.response.use(
 export const checkBackendHealth = async (): Promise<boolean> => {
   try {
     const res = await apiClient.get('/api/v1/health', { timeout: 5000 });
-    return res.data?.status === 'ONLINE' || res.data?.database === 'connected';
+    return (
+      res.data?.status === 'ONLINE' ||
+      (res.data?.database === 'connected' && res.data?.modelsReady !== false)
+    );
   } catch {
     return false;
   }

@@ -1,7 +1,9 @@
+import asyncio
 import hashlib
 import hmac
 import io
 import json
+import logging
 import re
 import secrets
 import threading
@@ -35,7 +37,7 @@ from app.services.object_storage import (
     downscale_pil_for_inference,
     make_db_thumbnail_data_url,
 )
-from app.services.notification_service import notify_clinic_critical_alert_sync
+from app.services.notification_service import mask_patient_ref, notify_clinic_critical_alert_sync
 from app.core.patient_auth import (
     get_current_patient_id,
     get_optional_patient_id,
@@ -70,6 +72,7 @@ from app.ml_engine.authenticity_engine import verify_ulcer_authenticity
 from app.ml_engine.depth_metrology import compute_volumetric_depth_metrology
 from app.ml_engine.explainability import generate_explainability_report
 from app.services.report_service import build_pdf
+from app.core.clinical_triage import validate_clinical_photo_quality, compute_sinbad_and_triage
 from app.core.event_bus import event_bus
 from app.core.database import AsyncSessionLocal
 from app.api.routes_patients import add_or_update_patient_in_db
@@ -136,13 +139,19 @@ def apply_crop_data_to_pil(
             if cx2 - cx > 20 and cy2 - cy > 20:
                 return pil_full.crop((cx, cy, cx2, cy2))
     except Exception as crop_err:
-        print(f"⚠️ [CROP DATA WARNING] {crop_err}")
+        logging.getLogger("heal6.screenings").warning("Crop telemetry skipped: %s", crop_err)
     return pil_full
 
 
-def risk_from_score(score: int, wound_detected: bool = False, necrotic_percent: float = 0.0, area: float = 0.0):
+def risk_from_score(
+    score: int,
+    wound_detected: bool = False,
+    necrotic_percent: float = 0.0,
+    area: float = 0.0,
+    aruco_detected: bool = True,
+):
     if wound_detected:
-        if score >= 4 or necrotic_percent >= 30.0 or area >= 5.0:
+        if score >= 4 or necrotic_percent >= 30.0 or (aruco_detected and area >= 5.0):
             return 'High Risk', 'URGENT_ATTENTION'
         return 'Moderate Risk', 'ATTENTION_RECOMMENDED'
     if score >= 4:
@@ -178,25 +187,7 @@ def _run_screening_cv_sync(
     warnings = []
 
     # 0. Pre-inference Image Quality & Non-Photographic Graphic Gate
-    gray_check = cv2.cvtColor(full_cv, cv2.COLOR_BGR2GRAY)
-    laplacian_var = float(cv2.Laplacian(gray_check, cv2.CV_64F).var())
-    mean_luma = float(np.mean(gray_check))
-    std_luma = float(np.std(gray_check))
-    if mean_luma < 12.0 or mean_luma > 252.0 or std_luma < 7.5:
-        raise ValueError(
-            "Photo is too dark, overexposed, or blank/uniform to screen safely. Please photograph the foot in bright, even lighting."
-        )
-    if laplacian_var < 12.0:
-        raise ValueError(
-            "Photo is too blurry to evaluate safely. Hold the camera steady and tap to focus before capturing."
-        )
-    # Reject flat digital logos / solid computer graphics (>78% zero-gradient quantized pixels)
-    dx = np.abs(np.diff(gray_check.astype(np.int16), axis=1))
-    flat_ratio = float(np.mean(dx == 0))
-    if flat_ratio > 0.78:
-        raise ValueError(
-            "Image appears to be a graphic, screenshot, or flat surface rather than a real clinical foot photograph. Please capture a clear photo of the foot."
-        )
+    validate_clinical_photo_quality(full_cv)
 
     # 1. ArUco 25mm Metric Spatial Calibration on FULL uncropped frame
     # (Running after cropping strips the bedside marker and shrinks fallback px/cm!)
@@ -219,7 +210,7 @@ def _run_screening_cv_sync(
     pil.save(image_path, format='JPEG', quality=90)
     open_cv = np.array(pil)[:, :, ::-1].copy()
 
-    # 2. Thread-Safe PyTorch Classification, Segmentation & Grad-CAM (FAIL CLOSED — never fabricate "Normal 92.4%" on model error!)
+    # 2. Thread-Safe PyTorch Classification & Segmentation (defer Grad-CAM until after Authenticity check!)
     with _ML_PIPELINE_LOCK:
         try:
             task1 = predict_wound(pil)
@@ -238,22 +229,38 @@ def _run_screening_cv_sync(
             pred_label = 'Abnormal (Ulcer)'
 
         is_classified_ulcer = bool(task1.get('is_ulcer', False)) or pred_label == 'Abnormal (Ulcer)'
+        ulcer_prob_val = float(task1.get('ulcer_probability', task1.get('infection_probability', 0.0)))
 
-        ulcer_prob_val = float(task1.get('infection_probability', 0.0))
-        try:
-            target_idx = 0 if is_classified_ulcer else 1
-            gradcam_results = generate_explainability_report(
-                pil,
-                target_class_idx=target_idx,
-                ulcer_probability=ulcer_prob_val,
-            )
-        except Exception as grad_err:
-            warnings.append(f"Grad-CAM note: {grad_err}")
-            gradcam_results = {}
+        # Two-stage crop-aware ConvNeXt rescue: ConvNeXt was trained on tightly cropped wound beds.
+        # On an uncropped full-foot image where UNet++ localizes a coherent ROI, re-run ConvNeXt on the ROI patch.
+        wound_roi = seg.get('wound_roi') or {}
+        if not is_classified_ulcer and seg.get('is_wound_detected') and isinstance(wound_roi, dict) and wound_roi.get('has_focused_roi'):
+            try:
+                rx = max(0, int(wound_roi.get('x', 0)))
+                ry = max(0, int(wound_roi.get('y', 0)))
+                rw = int(wound_roi.get('width', 0))
+                rh = int(wound_roi.get('height', 0))
+                if rw >= 24 and rh >= 24:
+                    roi_pil = pil.crop((rx, ry, min(pil.width, rx + rw), min(pil.height, ry + rh)))
+                    roi_task1 = predict_wound(roi_pil)
+                    roi_ulcer_prob = float(roi_task1.get('ulcer_probability', roi_task1.get('infection_probability', 0.0)))
+                    if bool(roi_task1.get('is_ulcer', False)) or roi_ulcer_prob > ulcer_prob_val:
+                        task1 = roi_task1
+                        ulcer_prob_val = roi_ulcer_prob
+                        pred_label = task1.get('prediction', 'Normal (Healthy skin)')
+                        if pred_label == 'Normal(Healthy skin)':
+                            pred_label = 'Normal (Healthy skin)'
+                        elif pred_label == 'Abnormal(Ulcer)':
+                            pred_label = 'Abnormal (Ulcer)'
+                        is_classified_ulcer = bool(task1.get('is_ulcer', False)) or pred_label == 'Abnormal (Ulcer)'
+                        if is_classified_ulcer:
+                            warnings.append("Focused ROI ConvNeXt confirmation applied on localized ulcer bed.")
+            except Exception as roi_err:
+                logging.getLogger("heal6.screenings").debug("ROI ConvNeXt refinement skipped: %s", roi_err)
 
     conf = round(float(task1.get('confidence', 90.0)), 1)
 
-    # 3. Authenticity Engine Gatekeeper (with real raw_mask_np passed in)
+    # 3. Authenticity Engine Gatekeeper (with real raw_mask_np & class_map passed in)
     # Never let unverified patient checkboxes bypass authenticity gates!
     try:
         is_authentic, auth_reason = verify_ulcer_authenticity(
@@ -262,11 +269,13 @@ def _run_screening_cv_sync(
             open_cv_bgr=open_cv,
             mask_array=seg.get('raw_mask_np'),
             has_ulcer_clinical_override=False,
+            class_map=seg.get('pred_classes_full_np'),
         )
     except Exception as auth_err:
-        print(f"⚠️ [AUTHENTICITY ENGINE WARNING] Veto check error: {auth_err}")
+        logging.getLogger("heal6.screenings").warning("Authenticity engine error: %s", auth_err)
         is_authentic, auth_reason = is_classified_ulcer, "engine_fallback"
 
+    gradcam_results = {}
     if not is_authentic:
         warnings.append(f"[AuthenticityEngine] False-positive vetoed: {auth_reason}")
         pred_label = 'Normal (Healthy skin)'
@@ -290,6 +299,8 @@ def _run_screening_cv_sync(
             "max_depth_mm": 0.0,
             "mean_depth_mm": 0.0,
             "wound_volume_cm3": 0.0,
+            "major_axis_cm": 0.0,
+            "minor_axis_cm": 0.0,
             "depth_classification": "Intact Epithelium"
         }
     else:
@@ -306,6 +317,24 @@ def _run_screening_cv_sync(
             area = 0.0
 
         wound_detected = bool(seg.get('is_wound_detected', False) and area > 0)
+        if wound_detected:
+            with _ML_PIPELINE_LOCK:
+                try:
+                    gradcam_results = generate_explainability_report(
+                        pil,
+                        target_class_idx=0,
+                        ulcer_probability=ulcer_prob_val,
+                    )
+                except Exception as grad_err:
+                    warnings.append(f"Grad-CAM note: {grad_err}")
+                    gradcam_results = {}
+        else:
+            gradcam_results = {
+                "gradcam_heatmap_base64": "",
+                "gradcam_overlay_base64": "",
+                "peak_intensity": 0.0,
+                "clinical_focus": "Intact skin (no ulcer focus detected)"
+            }
         tissue_breakdown = seg.get('tissue_breakdown', {})
         if not wound_detected:
             area = 0.0
@@ -326,7 +355,7 @@ def _run_screening_cv_sync(
                     tissue_breakdown=tissue_breakdown
                 )
             except Exception as e:
-                print(f"⚠️ [Depth Metrology Fallback] {e}")
+                logging.getLogger("heal6.screenings").warning("Depth metrology fallback: %s", e)
                 volumetric_results = {
                     "max_depth_mm": 0.0,
                     "mean_depth_mm": 0.0,
@@ -352,14 +381,78 @@ def _run_screening_cv_sync(
     }
 
 
-_SCREENING_IDEMPOTENCY_TTL_S = 600.0
-_SCREENING_IDEMPOTENCY_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_SCREENING_IDEMPOTENCY_TTL_S = 600
+_IN_FLIGHT_TTL_S = 120
+_IN_FLIGHT_SENTINEL = "__IN_FLIGHT__"
+_SCREENING_IDEMPOTENCY_CACHE: Dict[str, Tuple[float, Any]] = {}
 _SCREENING_IDEMPOTENCY_LOCK = threading.Lock()
+_IDEM_REDIS_CLIENT = None
+_IDEM_REDIS_RETRY_AFTER = 0.0
+_IDEM_REDIS_LOCK = threading.Lock()
 
 
-def _get_cached_idempotent_screening(cache_key: str) -> Optional[Dict[str, Any]]:
-    if not cache_key:
+def _get_idem_redis():
+    global _IDEM_REDIS_CLIENT, _IDEM_REDIS_RETRY_AFTER
+    if not settings.REDIS_URL:
         return None
+    if _time.monotonic() < _IDEM_REDIS_RETRY_AFTER:
+        return None
+    with _IDEM_REDIS_LOCK:
+        if _IDEM_REDIS_CLIENT is None:
+            try:
+                import redis
+                client = redis.from_url(
+                    settings.REDIS_URL,
+                    socket_connect_timeout=0.5,
+                    socket_timeout=0.5,
+                    decode_responses=True,
+                )
+                client.ping()
+                _IDEM_REDIS_CLIENT = client
+            except Exception:
+                _IDEM_REDIS_CLIENT = None
+                _IDEM_REDIS_RETRY_AFTER = _time.monotonic() + 30.0
+        return _IDEM_REDIS_CLIENT
+
+
+def _try_acquire_idempotency_sync(cache_key: str) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """
+    Returns (state, cached_payload):
+      - ('HIT', dict): completed response available immediately
+      - ('ACQUIRED', None): caller owns exclusive execution slot for `cache_key`
+      - ('IN_FLIGHT', None): another worker/request is currently executing this key
+    """
+    global _IDEM_REDIS_CLIENT, _IDEM_REDIS_RETRY_AFTER
+    if not cache_key:
+        return ("ACQUIRED", None)
+
+    r_client = _get_idem_redis()
+    if r_client is not None:
+        r_key = f"heal6:idem:{cache_key}"
+        try:
+            acquired = r_client.set(r_key, _IN_FLIGHT_SENTINEL, nx=True, ex=_IN_FLIGHT_TTL_S)
+            if acquired:
+                return ("ACQUIRED", None)
+            val = r_client.get(r_key)
+            if val is None:
+                # Expired right between SET NX and GET; retry once
+                if r_client.set(r_key, _IN_FLIGHT_SENTINEL, nx=True, ex=_IN_FLIGHT_TTL_S):
+                    return ("ACQUIRED", None)
+                return ("IN_FLIGHT", None)
+            if val == _IN_FLIGHT_SENTINEL:
+                return ("IN_FLIGHT", None)
+            try:
+                parsed = json.loads(val)
+                if isinstance(parsed, dict):
+                    return ("HIT", parsed)
+            except Exception:
+                pass
+            return ("IN_FLIGHT", None)
+        except Exception:
+            with _IDEM_REDIS_LOCK:
+                _IDEM_REDIS_CLIENT = None
+                _IDEM_REDIS_RETRY_AFTER = _time.monotonic() + 30.0
+
     now_m = _time.monotonic()
     with _SCREENING_IDEMPOTENCY_LOCK:
         stale = [k for k, (exp, _) in _SCREENING_IDEMPOTENCY_CACHE.items() if exp < now_m]
@@ -367,13 +460,32 @@ def _get_cached_idempotent_screening(cache_key: str) -> Optional[Dict[str, Any]]
             _SCREENING_IDEMPOTENCY_CACHE.pop(k, None)
         hit = _SCREENING_IDEMPOTENCY_CACHE.get(cache_key)
         if hit and hit[0] >= now_m:
-            return dict(hit[1])
-    return None
+            val = hit[1]
+            if val == _IN_FLIGHT_SENTINEL:
+                return ("IN_FLIGHT", None)
+            return ("HIT", dict(val))
+        if len(_SCREENING_IDEMPOTENCY_CACHE) >= 500:
+            oldest = sorted(_SCREENING_IDEMPOTENCY_CACHE.items(), key=lambda kv: kv[1][0])[:100]
+            for k, _ in oldest:
+                _SCREENING_IDEMPOTENCY_CACHE.pop(k, None)
+        _SCREENING_IDEMPOTENCY_CACHE[cache_key] = (now_m + _IN_FLIGHT_TTL_S, _IN_FLIGHT_SENTINEL)
+        return ("ACQUIRED", None)
 
 
-def _store_idempotent_screening(cache_key: str, payload: Dict[str, Any]) -> None:
+def _store_idempotent_screening_sync(cache_key: str, payload: Dict[str, Any]) -> None:
+    global _IDEM_REDIS_CLIENT, _IDEM_REDIS_RETRY_AFTER
     if not cache_key:
         return
+    r_client = _get_idem_redis()
+    if r_client is not None:
+        try:
+            r_client.setex(f"heal6:idem:{cache_key}", _SCREENING_IDEMPOTENCY_TTL_S, json.dumps(payload))
+            return
+        except Exception:
+            with _IDEM_REDIS_LOCK:
+                _IDEM_REDIS_CLIENT = None
+                _IDEM_REDIS_RETRY_AFTER = _time.monotonic() + 30.0
+
     now_m = _time.monotonic()
     with _SCREENING_IDEMPOTENCY_LOCK:
         if len(_SCREENING_IDEMPOTENCY_CACHE) >= 500:
@@ -381,6 +493,53 @@ def _store_idempotent_screening(cache_key: str, payload: Dict[str, Any]) -> None
             for k, _ in oldest:
                 _SCREENING_IDEMPOTENCY_CACHE.pop(k, None)
         _SCREENING_IDEMPOTENCY_CACHE[cache_key] = (now_m + _SCREENING_IDEMPOTENCY_TTL_S, dict(payload))
+
+
+def _release_idempotency_sync(cache_key: str) -> None:
+    global _IDEM_REDIS_CLIENT, _IDEM_REDIS_RETRY_AFTER
+    if not cache_key:
+        return
+    r_client = _get_idem_redis()
+    if r_client is not None:
+        try:
+            val = r_client.get(f"heal6:idem:{cache_key}")
+            if val == _IN_FLIGHT_SENTINEL:
+                r_client.delete(f"heal6:idem:{cache_key}")
+            return
+        except Exception:
+            with _IDEM_REDIS_LOCK:
+                _IDEM_REDIS_CLIENT = None
+                _IDEM_REDIS_RETRY_AFTER = _time.monotonic() + 30.0
+
+    with _SCREENING_IDEMPOTENCY_LOCK:
+        hit = _SCREENING_IDEMPOTENCY_CACHE.get(cache_key)
+        if hit and hit[1] == _IN_FLIGHT_SENTINEL:
+            _SCREENING_IDEMPOTENCY_CACHE.pop(cache_key, None)
+
+
+def _get_cached_idempotent_screening(cache_key: str) -> Optional[Dict[str, Any]]:
+    if not cache_key:
+        return None
+    r_client = _get_idem_redis()
+    if r_client is not None:
+        try:
+            val = r_client.get(f"heal6:idem:{cache_key}")
+            if val and val != _IN_FLIGHT_SENTINEL:
+                parsed = json.loads(val)
+                if isinstance(parsed, dict):
+                    return parsed
+        except Exception:
+            pass
+    now_m = _time.monotonic()
+    with _SCREENING_IDEMPOTENCY_LOCK:
+        hit = _SCREENING_IDEMPOTENCY_CACHE.get(cache_key)
+        if hit and hit[0] >= now_m and isinstance(hit[1], dict):
+            return dict(hit[1])
+    return None
+
+
+def _store_idempotent_screening(cache_key: str, payload: Dict[str, Any]) -> None:
+    _store_idempotent_screening_sync(cache_key, payload)
 
 
 def _compact_report_for_summary(item: Dict[str, Any]) -> Dict[str, Any]:
@@ -411,7 +570,7 @@ async def create_screening(
     request: Request,
     background_tasks: BackgroundTasks,
     image: UploadFile = File(..., description="High-resolution clinical wound photograph"),
-    patient_identifier: str = Form(..., description="Patient Identifier or MRN"),
+    patient_identifier: str = Form("", description="Patient Identifier or MRN"),
     clinical_data: str = Form(..., description="JSON-encoded clinical observation checklist"),
     latitude: Optional[float] = Form(None),
     longitude: Optional[float] = Form(None),
@@ -421,21 +580,75 @@ async def create_screening(
     user_id: Optional[int] = Depends(get_optional_patient_id),
     web_scope: Optional[Dict[str, Any]] = Depends(get_optional_web_patient_scope),
 ):
-    idem_clean = (idempotency_key or "").strip()[:96]
-    idem_actor = f"u:{user_id}" if user_id is not None else (f"w:{web_scope['patient_id']}" if web_scope else f"ip:{_client_ip(request)}")
-    idem_cache_key = f"{idem_actor}:{idem_clean}" if idem_clean else ""
-    if idem_cache_key:
-        cached_resp = _get_cached_idempotent_screening(idem_cache_key)
-        if cached_resp is not None:
-            return cached_resp
-
     try:
         clinical = json.loads(clinical_data)
     except Exception:
         raise HTTPException(status_code=400, detail="clinical_data must be valid JSON")
+    if not isinstance(clinical, dict):
+        raise HTTPException(status_code=400, detail="clinical_data must be a JSON object")
 
     if not (image.content_type or '').startswith('image/'):
         raise HTTPException(status_code=400, detail="Upload a valid JPEG or PNG image")
+
+    idem_clean = (idempotency_key or "").strip()[:96]
+    idem_actor = f"u:{user_id}" if user_id is not None else (f"w:{web_scope['patient_id']}" if web_scope else f"ip:{_client_ip(request)}")
+    idem_cache_key = f"{idem_actor}:{idem_clean}" if idem_clean else ""
+    idem_acquired = False
+    if idem_cache_key:
+        state, cached_resp = await run_in_threadpool(_try_acquire_idempotency_sync, idem_cache_key)
+        if state == "HIT" and cached_resp is not None:
+            return cached_resp
+        if state == "IN_FLIGHT":
+            for _ in range(40):
+                await asyncio.sleep(0.25)
+                state, cached_resp = await run_in_threadpool(_try_acquire_idempotency_sync, idem_cache_key)
+                if state == "HIT" and cached_resp is not None:
+                    return cached_resp
+                if state == "ACQUIRED":
+                    break
+            else:
+                raise HTTPException(
+                    status_code=409,
+                    detail="A screening with this Idempotency-Key is currently processing. Please retry shortly.",
+                    headers={"Retry-After": "3"},
+                )
+        idem_acquired = True
+
+    try:
+        return await _execute_create_screening_inner(
+            request=request,
+            background_tasks=background_tasks,
+            image=image,
+            patient_identifier=patient_identifier,
+            clinical=clinical,
+            latitude=latitude,
+            longitude=longitude,
+            crop_data=crop_data,
+            authorization=authorization,
+            user_id=user_id,
+            web_scope=web_scope,
+            idem_cache_key=idem_cache_key,
+        )
+    finally:
+        if idem_acquired and idem_cache_key:
+            await run_in_threadpool(_release_idempotency_sync, idem_cache_key)
+
+
+async def _execute_create_screening_inner(
+    *,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    image: UploadFile,
+    patient_identifier: str,
+    clinical: Dict[str, Any],
+    latitude: Optional[float],
+    longitude: Optional[float],
+    crop_data: Optional[str],
+    authorization: Optional[str],
+    user_id: Optional[int],
+    web_scope: Optional[Dict[str, Any]],
+    idem_cache_key: str,
+) -> Dict[str, Any]:
 
     raw = await read_upload_bounded(image, MAX_UPLOAD_BYTES)
     now = datetime.now(timezone.utc)
@@ -447,10 +660,31 @@ async def create_screening(
     # 2. Existing Patient Web session: pin strictly to the JWT's scoped patient_id (cannot pivot to another ID).
     # 3. Anonymous walk-in (no valid token): NEVER trust caller-supplied patient_identifier; mint an opaque server ID.
     if user_id is not None:
-        patient_identifier = str(patient_identifier or f"PT-{user_id}").strip()[:32] or f"PT-{user_id}"
+        raw_pid = str(patient_identifier or "").strip()[:64]
+        should_canonicalize = not raw_pid
+        if not should_canonicalize and raw_pid.upper().startswith("PAT-"):
+            owned_same_pat = await run_in_threadpool(
+                fetchone,
+                "SELECT 1 FROM mobile_reports WHERE user_id = ? AND LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?)) LIMIT 1",
+                (user_id, raw_pid),
+            )
+            if not owned_same_pat:
+                should_canonicalize = True
+        if should_canonicalize:
+            existing_pid_row = await run_in_threadpool(
+                fetchone,
+                "SELECT patient_identifier FROM mobile_reports WHERE user_id = ? AND patient_identifier IS NOT NULL AND TRIM(patient_identifier) != '' ORDER BY id DESC LIMIT 1",
+                (user_id,),
+            )
+            if existing_pid_row and existing_pid_row["patient_identifier"]:
+                patient_identifier = str(existing_pid_row["patient_identifier"]).strip()[:64]
+            else:
+                patient_identifier = f"PT-{user_id}"
+        else:
+            patient_identifier = raw_pid
         await run_in_threadpool(assert_patient_identifier_claimable_sync, user_id, patient_identifier)
     elif web_scope is not None:
-        patient_identifier = str(web_scope["patient_id"]).strip()[:32]
+        patient_identifier = str(web_scope["patient_id"]).strip()[:64]
     else:
         patient_identifier = f"PAT-{secrets.token_hex(5).upper()}"
 
@@ -529,39 +763,68 @@ async def create_screening(
         float(task1.get('ulcer_probability', task1.get('infection_probability', 0.0))) * 100.0,
         1,
     )
-    biofilm_signal = min(92.0, round((necrotic_pct * 0.85) + (slough_pct * 0.55), 1))
 
-    # Separate ulcer detection probability (ConvNeXt Abnormal vs Healthy) from bacterial infection burden
-    if not wound_detected and not has_bacterial_override:
-        infection_risk_percent = 0.0
-    elif has_bacterial_override:
-        infection_risk_percent = max(78.5, biofilm_signal)
-    else:
-        infection_risk_percent = biofilm_signal
-
-    # 5. Clinical SINBAD Scoring Matrix (0 - 6)
-    # - Bacterial point requires explicit clinical signs OR severe necrotic/slough burden (NOT raw ulcer probability)
-    # - Depth point requires documented bedside deep/Probe-to-Bone flag (NEVER auto-awarded from 2D shading)
+    # 5. Unified IWGDF SINBAD Scoring Matrix (0 - 6) & Honest Triage Guardrails
     site_val = str(clinical.get('site') or 'none').strip().lower()
-    site_pt = 1 if (wound_detected and site_val not in ('none', 'forefoot', '')) else 0
-    ischemia_pt = 1 if clinical.get('ischemia') in ('reduced_or_absent', 'reduced', 'yes', True) else 0
-    neuropathy_pt = 1 if has_neuropathy_override else 0
-    infection_pt = 1 if (has_bacterial_override or (wound_detected and (necrotic_pct >= 30.0 or infection_risk_percent >= 60.0))) else 0
-    area_pt = 1 if (wound_detected and area >= 1.0) else 0
-    depth_pt = 1 if (wound_detected and is_deep_clinical) else 0
-    depth_visual_alert = bool(volumetric_results.get('depth_visual_alert', False))
+    is_hindfoot_flag = site_val not in ('none', 'forefoot', '')
+    has_ischemia_flag = clinical.get('ischemia') in ('reduced_or_absent', 'reduced', 'yes', True)
+    location_label = str(
+        clinical.get('locationLabel')
+        or ('Plantar Hindfoot / Midfoot' if is_hindfoot_flag else 'Plantar Forefoot')
+    ).strip()[:128]
 
-    score = sum([site_pt, ischemia_pt, neuropathy_pt, infection_pt, area_pt, depth_pt])
-    risk, category = risk_from_score(score, wound_detected=wound_detected, necrotic_percent=necrotic_pct, area=area)
-    is_high_risk = (risk == 'High Risk' or score >= 4)
-    is_moderate_risk = (risk == 'Moderate Risk' or score >= 2) and not is_high_risk
+    triage_out = compute_sinbad_and_triage(
+        wound_present=wound_detected,
+        is_hindfoot=is_hindfoot_flag,
+        has_ischemia=has_ischemia_flag,
+        has_neuropathy=has_neuropathy_override,
+        has_bacterial_override=has_bacterial_override,
+        is_deep_clinical=is_deep_clinical,
+        area_cm2=area,
+        aruco_detected=aruco_detected,
+        necrotic_pct=necrotic_pct,
+        slough_pct=slough_pct,
+    )
+    site_pt = triage_out["siteScore"]
+    ischemia_pt = triage_out["ischemiaScore"]
+    neuropathy_pt = triage_out["neuropathyScore"]
+    infection_pt = triage_out["infectionScore"]
+    area_pt = triage_out["areaScore"]
+    depth_pt = triage_out["depthScore"]
+    score = triage_out["totalScore"]
+    biofilm_signal = triage_out["biofilmSignalPercent"]
+    infection_risk_percent = triage_out["infectionRiskPercent"]
+    clinical_infection_reported = triage_out["clinicalInfectionReported"]
+    risk = triage_out["riskLevel"]
+    category = triage_out["triageCategory"]
+    healing_estimate = triage_out["healingEstimateWeeks"]
+    is_high_risk = triage_out["isHighRisk"]
+    is_moderate_risk = triage_out["isModerateRisk"]
+    depth_visual_alert = bool(volumetric_results.get('depth_visual_alert', False))
+    major_axis_cm = float(volumetric_results.get('major_axis_cm', 0.0) or 0.0)
+    minor_axis_cm = float(volumetric_results.get('minor_axis_cm', 0.0) or 0.0)
+
+    if triage_out["areaUncalibratedWarning"]:
+        warnings.append("No 25mm ArUco marker detected — SINBAD Area score kept at 0 pending physical ruler/caliper confirmation.")
+    if triage_out["devitalizedTissueWarning"]:
+        warnings.append(f"High devitalized/biofilm visual signal ({biofilm_signal:.1f}%, necrotic {necrotic_pct:.1f}%) — evaluate clinically per IWGDF-2023-INF-01.")
+    if triage_out["intactInfectionWarning"]:
+        warnings.append("Patient reported clinical infection symptoms despite intact visual scan — urgent in-person exam required.")
 
     findings = [
         pred_label,
-        f"AI confidence: {conf}%",
-        f"Visual ulcer / infection risk signal: {infection_risk_percent}% (confirm clinically)",
+        f"AI ulcer confidence: {conf}% (Ulcer signal: {ulcer_prob_pct}%)",
         (
-            f"Calculated wound area: {area:.2f} cm² ({'ArUco calibrated' if aruco_detected else 'uncalibrated estimate'})"
+            f"Clinical infection signs reported by patient (SINBAD B=1); visual biofilm/devitalized cue: {biofilm_signal}%"
+            if clinical_infection_reported
+            else (
+                f"Visual biofilm / devitalized bed signal: {biofilm_signal}% (SINBAD Bacterial requires bedside clinical confirmation)"
+                if wound_detected
+                else "No visual ulcer biofilm signal (0.0%)"
+            )
+        ),
+        (
+            f"Measured wound area: {area:.2f} cm² ({major_axis_cm:.1f} x {minor_axis_cm:.1f} cm caliper; {'ArUco calibrated' if aruco_detected else 'uncalibrated — confirm physically'})"
             if wound_detected
             else "No active ulcerative skin breach (Intact healthy skin)"
         ),
@@ -602,19 +865,16 @@ async def create_screening(
     if not profile.get('phone') and clinical.get('phone'):
         profile['phone'] = str(clinical.get('phone')).strip()
 
-    healing_estimate = (
-        "20 - 28 Weeks" if is_high_risk else ("8 - 12 Weeks" if is_moderate_risk else ("3 - 4 Weeks" if wound_detected else "Intact Skin"))
-    )
-
     payload = {
         'patient_id': patient_identifier,
         'patientIdentifier': patient_identifier,
         'assessmentId': assessment_id,
         'reportNumber': report_number,
+        'locationLabel': location_label,
         'triageCategory': category,
         'riskLevel': risk,
         'severityTier': risk,
-        'triageColor': '#f43f5e' if is_high_risk else ('#f59e0b' if is_moderate_risk else '#10b981'),
+        'triageColor': triage_out["triageColor"],
         'healingEstimateWeeks': healing_estimate,
         'healing_time': healing_estimate,
         'sinbadBreakdown': {
@@ -638,8 +898,12 @@ async def create_screening(
             'segmentationModel': seg.get('model_type', 'sota_unetplusplus'),
             'convnextConfidence': conf,
             'infectionRiskPercent': infection_risk_percent,
+            'biofilmSignalPercent': biofilm_signal,
+            'clinicalInfectionReported': clinical_infection_reported,
             'ulcerProbabilityPercent': ulcer_prob_pct,
             'calculatedAreaCm2': round(area, 2),
+            'majorAxisCm': major_axis_cm,
+            'minorAxisCm': minor_axis_cm,
             'arucoDetected': aruco_detected,
             'areaIsUncalibrated': not aruco_detected,
             'depthIsHeuristic': True,
@@ -664,30 +928,45 @@ async def create_screening(
     pdf_path = REPORT_ROOT / f"{report_number}.pdf"
     rel_image_key = f"uploads/{safe_identifier}/{report_number}.jpg"
     rel_pdf_key = f"reports/{report_number}.pdf"
+    img_stored = False
+    pdf_stored = False
+    mobile_report_inserted = False
     try:
         try:
             img_bytes = await run_in_threadpool(image_path.read_bytes) if image_path.exists() else raw
             rel_image_key = await run_in_threadpool(object_storage.put_bytes, rel_image_key, img_bytes, "image/jpeg")
+            img_stored = True
         except Exception as img_store_err:
             if object_storage.backend != "local":
                 raise HTTPException(
                     status_code=503,
                     detail="Clinical cloud media storage is temporarily unavailable. Please retry.",
                 ) from img_store_err
-            print(f"⚠️ [STORAGE WARNING] Scan upload sync: {img_store_err}")
+            raise HTTPException(status_code=500, detail="Failed to store wound scan image.") from img_store_err
 
         try:
             await run_in_threadpool(build_pdf, str(pdf_path), payload, str(image_path))
-            if pdf_path.exists():
-                pdf_bytes = await run_in_threadpool(pdf_path.read_bytes)
-                await run_in_threadpool(object_storage.put_bytes, rel_pdf_key, pdf_bytes, "application/pdf")
+            if not pdf_path.exists():
+                raise RuntimeError("PDF builder produced no output file")
+            pdf_bytes = await run_in_threadpool(pdf_path.read_bytes)
+            await run_in_threadpool(object_storage.put_bytes, rel_pdf_key, pdf_bytes, "application/pdf")
+            pdf_stored = True
+        except HTTPException:
+            raise
         except Exception as pdf_err:
-            if object_storage.backend != "local" and pdf_path.exists():
+            try:
+                await run_in_threadpool(object_storage.delete_object, rel_image_key)
+            except Exception:
+                pass
+            if object_storage.backend != "local":
                 raise HTTPException(
                     status_code=503,
                     detail="Clinical cloud report storage is temporarily unavailable. Please retry.",
                 ) from pdf_err
-            print(f"⚠️ [PDF WARNING] PDF compilation: {pdf_err}")
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to generate clinical PDF screening report.",
+            ) from pdf_err
 
         base_url = resolve_public_base_url(request)
         if effective_user_id is None:
@@ -734,18 +1013,56 @@ async def create_screening(
         if consent_accepted_at:
             db_payload['consentAcceptedAt'] = consent_accepted_at
             db_payload['consentVersion'] = consent_version
+
+        def _resolve_patient_clinic() -> str:
+            try:
+                p_row = fetchone(
+                    "SELECT clinic_id FROM patients WHERE LOWER(TRIM(id)) = LOWER(TRIM(?)) LIMIT 1",
+                    (patient_identifier,),
+                )
+                if p_row and p_row["clinic_id"]:
+                    return str(p_row["clinic_id"]).strip()[:64] or "default-clinic"
+            except Exception:
+                pass
+            try:
+                r_row = fetchone(
+                    "SELECT clinic_id FROM mobile_reports WHERE LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?)) AND clinic_id IS NOT NULL AND clinic_id != '' ORDER BY id DESC LIMIT 1",
+                    (patient_identifier,),
+                )
+                if r_row and r_row["clinic_id"]:
+                    return str(r_row["clinic_id"]).strip()[:64] or "default-clinic"
+            except Exception:
+                pass
+            if effective_user_id is not None:
+                try:
+                    ru_row = fetchone(
+                        "SELECT clinic_id FROM mobile_reports WHERE user_id = ? AND clinic_id IS NOT NULL AND clinic_id != '' ORDER BY id DESC LIMIT 1",
+                        (effective_user_id,),
+                    )
+                    if ru_row and ru_row["clinic_id"]:
+                        return str(ru_row["clinic_id"]).strip()[:64] or "default-clinic"
+                except Exception:
+                    pass
+            return "default-clinic"
+
+        patient_clinic_id = await run_in_threadpool(_resolve_patient_clinic)
         try:
             await run_in_threadpool(
                 execute,
-                '''INSERT INTO mobile_reports(user_id, report_number, assessment_id, patient_identifier,
+                '''INSERT INTO mobile_reports(user_id, report_number, assessment_id, patient_identifier, clinic_id,
                                              generated_at, image_path, latitude, longitude, access_code_hash,
                                              consent_accepted_at, consent_version, payload_json)
-                   VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-                (effective_user_id, report_number, assessment_id, patient_identifier, now.isoformat(),
-                 rel_image_key, latitude, longitude, access_code_hash,
+                   VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                (effective_user_id, report_number, assessment_id, patient_identifier, patient_clinic_id,
+                 now.isoformat(), rel_image_key, latitude, longitude, access_code_hash,
                  consent_accepted_at, consent_version, json.dumps(db_payload))
             )
+            mobile_report_inserted = True
         except Exception:
+            if img_stored:
+                await run_in_threadpool(object_storage.delete_object, rel_image_key)
+            if pdf_stored:
+                await run_in_threadpool(object_storage.delete_object, rel_pdf_key)
             raise HTTPException(
                 status_code=500,
                 detail="Failed to persist clinical screening report."
@@ -756,6 +1073,7 @@ async def create_screening(
                 "web_patient", patient_identifier, str(clinical.get("name") or ""),
                 "WALKIN_CONSENT_ACCEPTED", "consent", report_number,
                 {"version": consent_version}, _client_ip(request),
+                patient_clinic_id,
             )
 
         # 8. Real-time Hospital Doctor Queue Ingestion & Event Bus Broadcast
@@ -790,13 +1108,15 @@ async def create_screening(
 
             patient_record_dict = {
                 "id": patient_identifier,
+                "clinicId": patient_clinic_id,
+                "assessmentId": assessment_id,
                 "reportNumber": report_number,
-                "name": patient_name,
+                "name": str(patient_name).strip()[:128],
                 "age": patient_age,
-                "gender": patient_gender,
-                "diabetesType": patient_diabetes,
-                "hba1c": patient_hba1c,
-                "locationLabel": clinical.get('locationLabel') or ("Plantar Hindfoot / Midfoot" if site_pt == 1 else "Plantar Forefoot"),
+                "gender": str(patient_gender).strip()[:32],
+                "diabetesType": str(patient_diabetes).strip()[:128],
+                "hba1c": str(patient_hba1c).strip()[:32],
+                "locationLabel": location_label,
                 "siteScore": site_pt,
                 "ischemiaScore": ischemia_pt,
                 "neuropathyScore": neuropathy_pt,
@@ -806,14 +1126,18 @@ async def create_screening(
                 "calculatedSinbad": score,
                 "triageCategory": category,
                 "triageStatus": category,
-                "triageLevel": category,
-                "triageColor": "#f43f5e" if is_high_risk else ("#f59e0b" if is_moderate_risk else "#10b981"),
-                "triageBg": "#fff1f1" if is_high_risk else ("#fffbeb" if is_moderate_risk else "#ecfdf5"),
+                "triageLevel": triage_out["triageLevel"],
+                "triageColor": triage_out["triageColor"],
+                "triageBg": triage_out["triageBg"],
                 "woundAreaCm2": round(area, 2),
+                "majorAxisCm": major_axis_cm,
+                "minorAxisCm": minor_axis_cm,
                 "arucoCalibration": round(float(pixels_per_cm), 1),
                 "arucoDetected": aruco_detected,
                 "areaIsUncalibrated": not aruco_detected,
                 "infectionRiskPercent": infection_risk_percent,
+                "biofilmSignalPercent": biofilm_signal,
+                "clinicalInfectionReported": clinical_infection_reported,
                 "convnextConfidence": conf,
                 "tissueBreakdown": tissue_breakdown,
                 "originalImage": orig_img_data_url,
@@ -831,7 +1155,7 @@ async def create_screening(
                     {"axis": "Ischemia", "value": 100 if ischemia_pt else 10, "label": f"{'Reduced' if ischemia_pt else 'Intact'} ({ischemia_pt})"},
                     {"axis": "Neuropathy", "value": 100 if neuropathy_pt else 10, "label": f"{'Present' if neuropathy_pt else 'Intact'} ({neuropathy_pt})"},
                     {"axis": "Bacterial Load", "value": round(infection_risk_percent), "label": f"{infection_risk_percent}% ({infection_pt})"},
-                    {"axis": "Area (>=1cm²)", "value": 90 if area >= 1.0 else 30, "label": f"{round(area, 2)}cm² ({area_pt})"},
+                    {"axis": "Area (>=1cm²)", "value": 90 if area_pt else 20, "label": f"{round(area, 2)}cm² ({area_pt})"},
                     {"axis": "Depth (Bone/Fascia)", "value": 100 if depth_pt else 20, "label": f"{'Deep' if depth_pt else 'Superficial'} ({depth_pt})"},
                 ],
                 "trajectoryData": (
@@ -862,6 +1186,8 @@ async def create_screening(
                     "reportNumber": report_number,
                     "headline": recommendation,
                     "protocol": protocol,
+                    "trajectoryIsIllustrative": True,
+                    "trajectoryDisclaimer": "Educational reference model only; not measured longitudinal history.",
                     "volumetricMetrology": volumetric_results,
                     "gradcamTelemetry": {
                         "overlay": gradcam_results.get("gradcam_overlay_base64", ""),
@@ -874,32 +1200,48 @@ async def create_screening(
             async with AsyncSessionLocal() as session:
                 saved_record = await add_or_update_patient_in_db(session, patient_record_dict)
         except Exception:
+            # Compensating rollback: keep mobile_reports, object storage, and hospital triage queue strictly consistent
+            if mobile_report_inserted:
+                try:
+                    await run_in_threadpool(execute, "DELETE FROM mobile_reports WHERE report_number = ?", (report_number,))
+                except Exception:
+                    pass
+            if img_stored:
+                try:
+                    await run_in_threadpool(object_storage.delete_object, rel_image_key)
+                except Exception:
+                    pass
+            if pdf_stored:
+                try:
+                    await run_in_threadpool(object_storage.delete_object, rel_pdf_key)
+                except Exception:
+                    pass
             raise HTTPException(
                 status_code=500,
                 detail="Failed to ingest screening into hospital triage queue."
             )
 
         try:
-            await event_bus.broadcast_patient_intake(saved_record)
-            print(
-                f"⚡ [EVENT BUS] Live pushed PATIENT_INTAKE_PROCESSED for {saved_record.get('id')} "
-                f"(new={saved_record.get('isNewPatient')}, ws={len(event_bus.active_websockets)}, sse={len(event_bus.sse_queues)})"
+            await event_bus.broadcast_patient_intake(saved_record, clinic_id=patient_clinic_id)
+            logging.getLogger("heal6.screenings").info(
+                "Broadcasted PATIENT_INTAKE_PROCESSED for %s (clinic=%s, new=%s)",
+                saved_record.get('id'), patient_clinic_id, saved_record.get('isNewPatient'),
             )
         except Exception as bus_err:
-            print(f"⚠️ [EVENT BUS WARNING] Live doctor sync notice: {bus_err}")
+            logging.getLogger("heal6.screenings").warning("Live doctor sync notice: %s", bus_err)
             payload["liveBroadcastWarning"] = True
 
         if score >= 4 or is_high_risk:
             background_tasks.add_task(
                 notify_clinic_critical_alert_sync,
-                f"Critical Foot Screening (SINBAD {score}/6) — {patient_identifier}",
-                f"Report {report_number} ({patient_identifier}) scored SINBAD {score}/6 ({risk}), wound area {round(area, 2) if wound_detected else 0.0} cm².",
+                "High-Priority Patient Screening Alert",
+                f"A high-priority patient screening (Case Ref {mask_patient_ref(patient_identifier)}) requires prompt clinician review in the Heal6 Doctor Portal.",
                 "CRITICAL_TRIAGE_ALERT",
                 patient_identifier,
             )
 
         if idem_cache_key:
-            _store_idempotent_screening(idem_cache_key, payload)
+            await run_in_threadpool(_store_idempotent_screening_sync, idem_cache_key, payload)
         return payload
     finally:
         # Clean up temporary local files in non-local cloud storage mode so container disks never fill up
@@ -922,11 +1264,19 @@ async def lookup_walkin_screening(body: ScreeningLookupRequest, request: Request
 
     row = await run_in_threadpool(
         fetchone,
-        "SELECT report_number, patient_identifier, access_code_hash, payload_json FROM mobile_reports WHERE UPPER(report_number) = ? LIMIT 1",
+        "SELECT report_number, patient_identifier, clinic_id, access_code_hash, payload_json FROM mobile_reports WHERE UPPER(report_number) = ? LIMIT 1",
         (rep_num,),
     )
     if not row or not row["access_code_hash"]:
         raise HTTPException(status_code=404, detail="Report not found or access code does not match.")
+
+    is_locked, lock_retry = await rate_limiter.is_limited_async(f"lookup_rep_fail:{row['report_number']}", 8, 900)
+    if is_locked:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many incorrect access code attempts for this report. Please wait 15 minutes and try again.",
+            headers={"Retry-After": str(lock_retry)},
+        )
 
     expected_hash = _hash_lookup_code(row["report_number"], code_raw)
     if not hmac.compare_digest(expected_hash, str(row["access_code_hash"])):
@@ -956,11 +1306,13 @@ async def lookup_walkin_screening(body: ScreeningLookupRequest, request: Request
     item["originalImage"] = f"{base_url}/api/v1/reports/{report_number}/image?token={img_sig}"
     item["sessionToken"] = new_session_tok
 
+    rep_clinic = str(row["clinic_id"] if "clinic_id" in row.keys() else "default-clinic").strip() or "default-clinic"
     await run_in_threadpool(
         record_audit_event,
         "web_patient", pid, "",
         "WALKIN_REPORT_RECOVERED", "report", report_number, {},
         _client_ip(request),
+        rep_clinic,
     )
     return item
 
@@ -992,7 +1344,7 @@ async def delete_walkin_screening(
 
     row = await run_in_threadpool(
         fetchone,
-        "SELECT report_number, user_id, patient_identifier, access_code_hash FROM mobile_reports WHERE UPPER(report_number) = ? LIMIT 1",
+        "SELECT report_number, user_id, patient_identifier, clinic_id, access_code_hash FROM mobile_reports WHERE UPPER(report_number) = ? LIMIT 1",
         (rep_clean,),
     )
     if not row:
@@ -1004,6 +1356,7 @@ async def delete_walkin_screening(
         )
 
     pid = str(row["patient_identifier"] or "").strip()
+    rep_clinic = str(row["clinic_id"] if "clinic_id" in row.keys() else "default-clinic").strip() or "default-clinic"
     authorized = False
     if web_scope and str(web_scope.get("patient_id") or "").strip().lower() == pid.lower():
         authorized = True
@@ -1015,6 +1368,13 @@ async def delete_walkin_screening(
         or ""
     ).strip()
     if not authorized and supplied_code and row["access_code_hash"]:
+        is_locked, lock_retry = await rate_limiter.is_limited_async(f"lookup_rep_fail:{row['report_number']}", 8, 900)
+        if is_locked:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many incorrect access code attempts for this report. Please wait 15 minutes and try again.",
+                headers={"Retry-After": str(lock_retry)},
+            )
         expected_hash = _hash_lookup_code(row["report_number"], supplied_code)
         if hmac.compare_digest(expected_hash, str(row["access_code_hash"])):
             authorized = True
@@ -1065,22 +1425,42 @@ async def delete_walkin_screening(
 
     summary = await run_in_threadpool(delete_walkin_report_data, row["report_number"], extra_storage_keys)
     deleted_charts = 0
-    if summary.get("deleteClinicalChart") and pid:
+    if pid:
         from sqlalchemy import select as sa_select, func as sa_func
         from app.db.models.patient import Patient as OrmPatient
+        from app.db.models.assessment import WoundAssessment as OrmAssessment
         try:
             async with AsyncSessionLocal() as session:
-                res = await session.execute(sa_select(OrmPatient).where(sa_func.lower(OrmPatient.id) == pid.lower()))
-                for pat_obj in res.scalars().all():
-                    await session.delete(pat_obj)
-                    deleted_charts += 1
+                if summary.get("deleteClinicalChart"):
+                    res = await session.execute(sa_select(OrmPatient).where(sa_func.lower(sa_func.trim(OrmPatient.id)) == pid.lower()))
+                    for pat_obj in res.scalars().all():
+                        await session.delete(pat_obj)
+                        deleted_charts += 1
+                else:
+                    # Multi-report walk-in deleted a single scan: remove ONLY that scan's WoundAssessment PHI row
+                    del_asmt_id = str(summary.get("assessmentId") or "").strip().lower()
+                    asmt_res = await session.execute(
+                        sa_select(OrmAssessment).where(
+                            sa_func.lower(sa_func.trim(OrmAssessment.patient_id)) == pid.lower()
+                        )
+                    )
+                    for a_obj in asmt_res.scalars().all():
+                        ap_rep = str((a_obj.action_plan or {}).get("reportNumber") or "").strip().upper() if isinstance(a_obj.action_plan, dict) else ""
+                        if (del_asmt_id and str(a_obj.id or "").strip().lower() == del_asmt_id) or (ap_rep == str(row["report_number"]).strip().upper()):
+                            await session.delete(a_obj)
+                            deleted_charts += 1
                 await session.commit()
         except Exception as sa_err:
-            print(f"⚠️ [WALKIN DELETE] Clinical chart cleanup notice: {sa_err}")
+            logging.getLogger("heal6.screenings").warning("Walk-in clinical chart cleanup notice: %s", sa_err)
 
-    token = extract_bearer_token(authorization)
-    if token and web_scope:
-        await run_in_threadpool(revoke_token_sync, token, "web_patient", pid)
+    if summary.get("deleteClinicalChart"):
+        try:
+            await event_bus.broadcast_patient_deleted([pid], clinic_id=rep_clinic)
+        except Exception:
+            pass
+        token = extract_bearer_token(authorization)
+        if token and web_scope:
+            await run_in_threadpool(revoke_token_sync, token, "web_patient", pid)
 
     await run_in_threadpool(
         record_audit_event,
@@ -1088,6 +1468,7 @@ async def delete_walkin_screening(
         "WALKIN_PHI_DELETED", "report", row["report_number"],
         {"deletedFiles": summary.get("deletedFiles", 0), "deletedClinicalCharts": deleted_charts},
         _client_ip(request),
+        rep_clinic,
     )
     return {
         "success": True,
@@ -1126,8 +1507,9 @@ async def list_reports(
     )
     max_rev_id = int(rev_row["max_rev"]) if rev_row and rev_row["max_rev"] is not None else 0
 
+    session_jti = _extract_session_jti(extract_bearer_token(authorization)) or ""
     hasher = hashlib.sha256()
-    hasher.update(f"u={user_id}:s={int(summary)}:l={limit}:o={offset}:r={max_rev_id}:t={int(_time.time() // 1800)}".encode("utf-8"))
+    hasher.update(f"u={user_id}:s={int(summary)}:l={limit}:o={offset}:r={max_rev_id}:jti={session_jti}:t={int(_time.time() // 1800)}".encode("utf-8"))
     for r in rows:
         hasher.update(str(r["id"]).encode("utf-8"))
         hasher.update((r["report_number"] or "").encode("utf-8"))
@@ -1138,7 +1520,6 @@ async def list_reports(
         return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-store, private"})
 
     base_url = resolve_public_base_url(request)
-    session_jti = _extract_session_jti(extract_bearer_token(authorization))
     results = []
     for r in rows:
         item = json.loads(r['payload_json'])
@@ -1220,13 +1601,14 @@ async def _authorize_report_artifact(
             return {"actor_role": "signed_media", "actor_id": report_number}
         tok_row = await run_in_threadpool(
             fetchone,
-            'SELECT report_number, expires_at FROM pdf_tokens WHERE token = ?',
+            'SELECT report_number, expires_at, purpose FROM pdf_tokens WHERE token = ?',
             (token,)
         )
-        if tok_row and tok_row['report_number'] == report_number:
+        tok_purpose = str((tok_row["purpose"] if tok_row and "purpose" in tok_row.keys() else "") or "pdf").strip().lower()
+        if tok_row and str(tok_row['report_number'] or '').strip().upper() == str(report_number or '').strip().upper() and tok_purpose == purpose:
             rep_exists = await run_in_threadpool(
                 fetchone,
-                'SELECT 1 FROM mobile_reports WHERE report_number = ? LIMIT 1',
+                'SELECT 1 FROM mobile_reports WHERE UPPER(report_number) = UPPER(?) LIMIT 1',
                 (report_number,),
             )
             if not rep_exists:
@@ -1254,7 +1636,35 @@ async def _authorize_report_artifact(
 
     doctor = await run_in_threadpool(resolve_doctor_from_token, bearer)
     if doctor:
-        return {"actor_role": "doctor", "actor_id": doctor["email"], "actor_name": doctor["name"]}
+        doc_clinic = str(doctor.get("clinic_id") or "default-clinic").strip() or "default-clinic"
+        doc_rep = await run_in_threadpool(
+            fetchone,
+            'SELECT report_number, patient_identifier, clinic_id FROM mobile_reports WHERE UPPER(report_number) = UPPER(?) LIMIT 1',
+            (report_number,),
+        )
+        if not doc_rep:
+            raise HTTPException(status_code=404, detail="Report not found.")
+        rep_clinic = str((doc_rep["clinic_id"] if "clinic_id" in doc_rep.keys() else "") or "").strip()
+        if not rep_clinic and doc_rep["patient_identifier"]:
+            try:
+                p_row = await run_in_threadpool(
+                    fetchone,
+                    'SELECT clinic_id FROM patients WHERE LOWER(TRIM(id)) = LOWER(TRIM(?)) LIMIT 1',
+                    (str(doc_rep["patient_identifier"]),),
+                )
+                if p_row and p_row["clinic_id"]:
+                    rep_clinic = str(p_row["clinic_id"]).strip()
+            except Exception:
+                pass
+        rep_clinic = rep_clinic or "default-clinic"
+        if doc_clinic != rep_clinic:
+            raise HTTPException(status_code=404, detail="Report not found.")
+        return {
+            "actor_role": "doctor",
+            "actor_id": doctor["email"],
+            "actor_name": doctor["name"],
+            "clinic_id": doc_clinic,
+        }
 
     payload = decode_access_token(bearer)
     if not payload or payload.get("typ") == "media":
@@ -1265,7 +1675,7 @@ async def _authorize_report_artifact(
 
     rep_row = await run_in_threadpool(
         fetchone,
-        'SELECT user_id, patient_identifier FROM mobile_reports WHERE report_number = ? LIMIT 1',
+        'SELECT user_id, patient_identifier FROM mobile_reports WHERE UPPER(report_number) = UPPER(?) LIMIT 1',
         (report_number,)
     )
     if not rep_row:
@@ -1301,7 +1711,7 @@ async def get_report_image(
     await _authorize_report_artifact(report_number, "image", token, authorization)
     row = await run_in_threadpool(
         fetchone,
-        'SELECT image_path FROM mobile_reports WHERE report_number = ? LIMIT 1',
+        'SELECT report_number, image_path FROM mobile_reports WHERE UPPER(report_number) = UPPER(?) LIMIT 1',
         (report_number,)
     )
     if not row or not row['image_path']:
@@ -1322,7 +1732,15 @@ async def download_pdf(
     if not _REPORT_NUMBER_RE.match(report_number or ""):
         raise HTTPException(status_code=400, detail="Invalid report identifier format.")
     actor = await _authorize_report_artifact(report_number, "pdf", token, authorization)
-    pdf_bytes = await run_in_threadpool(object_storage.get_bytes, f"reports/{report_number}.pdf")
+    rep_row = await run_in_threadpool(
+        fetchone,
+        'SELECT report_number FROM mobile_reports WHERE UPPER(report_number) = UPPER(?) LIMIT 1',
+        (report_number,),
+    )
+    canonical_rep = rep_row["report_number"] if rep_row else report_number.upper()
+    pdf_bytes = await run_in_threadpool(object_storage.get_bytes, f"reports/{canonical_rep}.pdf")
+    if pdf_bytes is None and canonical_rep != report_number:
+        pdf_bytes = await run_in_threadpool(object_storage.get_bytes, f"reports/{report_number}.pdf")
     if pdf_bytes is None:
         raise HTTPException(status_code=404, detail="PDF report file not found.")
     await run_in_threadpool(
@@ -1335,6 +1753,7 @@ async def download_pdf(
         report_number,
         {},
         _client_ip(request),
+        str(actor.get("clinic_id") or "default-clinic"),
     )
     return Response(
         content=pdf_bytes,
@@ -1354,13 +1773,20 @@ async def get_pdf_link(
 ):
     if not _REPORT_NUMBER_RE.match(report_number or ""):
         raise HTTPException(status_code=400, detail="Invalid report identifier format.")
-    await _authorize_report_artifact(report_number, "pdf", None, authorization)
+    actor = await _authorize_report_artifact(report_number, "pdf", None, authorization)
     token = secrets.token_urlsafe(24)
-    expires = (datetime.now(timezone.utc) + timedelta(minutes=60)).isoformat()
+    now_utc = datetime.now(timezone.utc)
+    expires = (now_utc + timedelta(minutes=60)).isoformat()
+    actor_id = str(actor.get("actor_id") or "")
     await run_in_threadpool(
         execute,
-        'INSERT INTO pdf_tokens(token, report_number, expires_at) VALUES(?, ?, ?)',
-        (token, report_number, expires)
+        'DELETE FROM pdf_tokens WHERE expires_at < ?',
+        (now_utc.isoformat(),),
+    )
+    await run_in_threadpool(
+        execute,
+        'INSERT INTO pdf_tokens(token, report_number, expires_at, actor_id, purpose) VALUES(?, ?, ?, ?, ?)',
+        (token, report_number, expires, actor_id, 'pdf')
     )
     base_url = resolve_public_base_url(request)
     return {'url': f"{base_url}/api/v1/reports/{report_number}/pdf?token={token}"}
@@ -1389,7 +1815,7 @@ async def get_latest_doctor_review(
     if report_number:
         report = await run_in_threadpool(
             fetchone,
-            "SELECT patient_identifier, report_number, generated_at, payload_json FROM mobile_reports WHERE user_id = ? AND report_number = ? LIMIT 1",
+            "SELECT patient_identifier, report_number, generated_at, payload_json FROM mobile_reports WHERE user_id = ? AND UPPER(report_number) = UPPER(?) LIMIT 1",
             (user_id, report_number)
         )
     else:
@@ -1423,22 +1849,25 @@ async def get_latest_doctor_review(
     # Match exact report_number first so a new unreviewed scan is never stamped with an older visit's review
     review = await run_in_threadpool(
         fetchone,
-        "SELECT * FROM doctor_reviews WHERE report_number = ? AND review_status != 'SUPERSEDED' ORDER BY id DESC LIMIT 1",
+        "SELECT * FROM doctor_reviews WHERE UPPER(report_number) = UPPER(?) AND review_status != 'SUPERSEDED' ORDER BY id DESC LIMIT 1",
         (rep_num,)
     )
     if not review and pid and not report_number:
         review = await run_in_threadpool(
             fetchone,
-            "SELECT * FROM doctor_reviews WHERE patient_identifier = ? AND review_status != 'SUPERSEDED' AND created_at >= ? ORDER BY id DESC LIMIT 1",
+            """SELECT * FROM doctor_reviews
+               WHERE LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?))
+                 AND (report_number IS NULL OR report_number = '')
+                 AND review_status != 'SUPERSEDED'
+                 AND created_at >= ?
+               ORDER BY id DESC LIMIT 1""",
             (pid, gen_at)
         )
-
-    if review and review["patient_identifier"] in ('P-TEST-9999', 'DFU-6092') and pid not in ('P-TEST-9999', 'DFU-6092'):
-        review = None
 
     if review:
         doc_rev = rep_payload.get("doctorReview") or {}
         sinbad_bd = rep_payload.get("sinbadBreakdown") or {}
+        ai_diag = rep_payload.get("aiDiagnostics") or {}
         return {
             "hasReview": True,
             "status": "REVIEWED",
@@ -1451,6 +1880,12 @@ async def get_latest_doctor_review(
             "healingEstimateWeeks": rep_payload.get("healingEstimateWeeks"),
             "sinbadBreakdown": sinbad_bd,
             "clinicalProtocol": rep_payload.get("clinicalProtocol"),
+            "doctorClearedUlcer": bool(ai_diag.get("doctorClearedUlcer", False)),
+            "doctorConfirmedUlcerOverride": bool(ai_diag.get("doctorConfirmedUlcerOverride", False)),
+            "doctorOverrideSummary": ai_diag.get("doctorOverrideSummary") or doc_rev.get("overrideSummary"),
+            "woundDetected": ai_diag.get("woundDetected"),
+            "woundAreaCm2": ai_diag.get("calculatedAreaCm2"),
+            "task1Classification": ai_diag.get("task1Classification"),
             "physicianName": review["physician_name"],
             "doctorNotes": review["doctor_notes"],
             "reviewStatus": review["review_status"],
@@ -1471,11 +1906,12 @@ async def get_latest_doctor_review(
     }
 
 
-def _fetch_user_referrals_sync(user_id: int) -> Tuple[list, list]:
+def _fetch_user_referrals_sync(user_id: int, active_only: bool = True) -> Tuple[list, list]:
     """
     Collects all patient_identifiers (MRNs) owned by this authenticated mobile user
-    and returns any specialist/vascular referrals dispatched to them by clinicians.
-    Uses portable `fetchall()` so it runs identically on PostgreSQL/Supabase and SQLite.
+    and returns specialist/vascular referrals dispatched to them by clinicians.
+    When `active_only=True`, hides referrals that have been scheduled, completed,
+    acknowledged, or superseded by a later non-cancelled clinic appointment request.
     """
     pid_list = get_owned_patient_identifiers(user_id)
     lower_pids = sorted({p.lower() for p in pid_list if p})
@@ -1496,34 +1932,115 @@ def _fetch_user_referrals_sync(user_id: int) -> Tuple[list, list]:
         tuple(lower_pids),
     )
 
-    referrals = [
-        {
-            "id": row["id"],
-            "referralCode": row["referral_code"],
-            "patientId": row["patient_id"],
-            "patientName": row["patient_name"] or row["patient_id"],
-            "department": row["department"],
-            "departmentLabel": row["department_label"] or row["department"],
-            "priority": row["priority"] or "expedited",
-            "clinicalNotes": row["clinical_notes"] or "",
-            "physicianName": row["physician_name"] or "Attending Physician",
-            "sinbadScore": int(row["sinbad_score"] or 0),
-            "woundAreaCm2": float(row["wound_area_cm2"] or 0.0),
-            "infectionRiskPercent": float(row["infection_risk_percent"] or 0.0),
-            "locationLabel": row["location_label"] or "Plantar Foot",
-            "status": row["status"] or "DISPATCHED",
-            "createdAt": row["created_at"],
-        }
-        for row in rows
-    ]
+    latest_appt_at = ""
+    if active_only:
+        appt_row = fetchone(
+            f"""
+            SELECT MAX(created_at) AS latest_at
+            FROM appointments
+            WHERE (user_id = ? OR LOWER(TRIM(patient_identifier)) IN ({placeholders}))
+              AND UPPER(COALESCE(status, 'REQUESTED')) != 'CANCELLED'
+            """,
+            (user_id, *lower_pids),
+        )
+        if appt_row and appt_row["latest_at"]:
+            latest_appt_at = str(appt_row["latest_at"]).strip()
+
+    referrals = []
+    for row in rows:
+        status_upper = str(row["status"] or "DISPATCHED").strip().upper()
+        created_at = str(row["created_at"] or "").strip()
+        if active_only:
+            if status_upper != "DISPATCHED":
+                continue
+            if latest_appt_at and created_at and created_at <= latest_appt_at:
+                continue
+        referrals.append(
+            {
+                "id": row["id"],
+                "referralCode": row["referral_code"],
+                "patientId": row["patient_id"],
+                "patientName": row["patient_name"] or row["patient_id"],
+                "department": row["department"],
+                "departmentLabel": row["department_label"] or row["department"],
+                "priority": row["priority"] or "expedited",
+                "clinicalNotes": row["clinical_notes"] or "",
+                "physicianName": row["physician_name"] or "Attending Physician",
+                "sinbadScore": int(row["sinbad_score"] or 0),
+                "woundAreaCm2": float(row["wound_area_cm2"] or 0.0),
+                "infectionRiskPercent": float(row["infection_risk_percent"] or 0.0),
+                "locationLabel": row["location_label"] or "Plantar Foot",
+                "status": row["status"] or "DISPATCHED",
+                "createdAt": row["created_at"],
+            }
+        )
     return pid_list, referrals
 
 
 @router.get('/screenings/referrals', summary="Get Specialist / Vascular Directives for Authenticated Patient")
-async def get_my_vascular_referrals(user_id: int = Depends(get_current_patient_id)):
-    patient_ids, referrals = await run_in_threadpool(_fetch_user_referrals_sync, user_id)
+async def get_my_vascular_referrals(
+    active_only: bool = True,
+    user_id: int = Depends(get_current_patient_id),
+):
+    patient_ids, referrals = await run_in_threadpool(_fetch_user_referrals_sync, user_id, active_only)
     return {
         "success": True,
         "patientIds": patient_ids,
         "referrals": referrals,
+    }
+
+
+def _acknowledge_referral_sync(user_id: int, referral_code: str) -> Optional[dict]:
+    code = (referral_code or "").strip().upper()
+    if not code:
+        return None
+    pid_list = get_owned_patient_identifiers(user_id)
+    lower_pids = sorted({p.lower() for p in pid_list if p})
+    if not lower_pids:
+        return None
+    placeholders = ",".join("?" for _ in lower_pids)
+    row = fetchone(
+        f"""
+        SELECT id, referral_code, patient_id, patient_name, clinic_id
+        FROM vascular_referrals
+        WHERE UPPER(TRIM(referral_code)) = ?
+          AND LOWER(TRIM(patient_id)) IN ({placeholders})
+        LIMIT 1
+        """,
+        (code, *lower_pids),
+    )
+    if not row:
+        return None
+    execute("UPDATE vascular_referrals SET status = 'ACKNOWLEDGED' WHERE id = ?", (row["id"],))
+    return dict(row)
+
+
+@router.post('/screenings/referrals/{referral_code}/acknowledge', summary="Mark Specialist / Vascular Directive Handled")
+async def acknowledge_vascular_referral(
+    referral_code: str,
+    request: Request,
+    user_id: int = Depends(get_current_patient_id),
+):
+    row = await run_in_threadpool(_acknowledge_referral_sync, user_id, referral_code)
+    if not row:
+        raise HTTPException(status_code=404, detail="Referral directive not found.")
+    try:
+        await run_in_threadpool(
+            record_audit_event,
+            "patient",
+            str(user_id),
+            row.get("patient_name") or str(row.get("patient_id") or ""),
+            "REFERRAL_ACKNOWLEDGED",
+            "vascular_referral",
+            row.get("referral_code") or referral_code,
+            {"patientId": row.get("patient_id")},
+            _client_ip(request),
+            str(row.get("clinic_id") or "default-clinic"),
+        )
+    except Exception:
+        pass
+    return {
+        "success": True,
+        "referralCode": row.get("referral_code") or referral_code.strip().upper(),
+        "status": "ACKNOWLEDGED",
     }

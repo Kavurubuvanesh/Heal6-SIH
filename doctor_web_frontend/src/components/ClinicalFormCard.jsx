@@ -1,6 +1,6 @@
-import React, { useState } from 'react'
+import React, { useState, useRef, useEffect } from 'react'
 import ClinicalSelect from './ClinicalSelect'
-import { lookupMobilePatients } from '../services/api'
+import { lookupMobilePatients, fetchPatientQueue } from '../services/api'
 import {
   MapPin,
   HeartCrack,
@@ -61,23 +61,93 @@ export default function ClinicalFormCard({
   const [mobileSearch, setMobileSearch] = useState('')
   const [mobileMatches, setMobileMatches] = useState([])
   const [searchingMobile, setSearchingMobile] = useState(false)
+  const mobileTimerRef = useRef(null)
+  const mobileSeqRef = useRef(0)
 
-  const handleSearchMobile = async (val) => {
+  const [existingSearch, setExistingSearch] = useState('')
+  const [remoteExistingPatients, setRemoteExistingPatients] = useState([])
+  const [searchingExisting, setSearchingExisting] = useState(false)
+  const existingTimerRef = useRef(null)
+  const existingSeqRef = useRef(0)
+
+  useEffect(() => {
+    return () => {
+      if (mobileTimerRef.current) clearTimeout(mobileTimerRef.current)
+      if (existingTimerRef.current) clearTimeout(existingTimerRef.current)
+    }
+  }, [])
+
+  const handleSearchMobile = (val) => {
     setMobileSearch(val)
-    if (val.trim().length < 2) {
+    const trimmed = val.trim()
+    if (mobileTimerRef.current) clearTimeout(mobileTimerRef.current)
+    if (trimmed.length < 2) {
+      mobileSeqRef.current += 1
       setMobileMatches([])
+      setSearchingMobile(false)
       return
     }
     setSearchingMobile(true)
-    const res = await lookupMobilePatients(val.trim())
-    setSearchingMobile(false)
-    if (res.success) {
-      setMobileMatches(res.patients || [])
-    }
+    const seq = ++mobileSeqRef.current
+    mobileTimerRef.current = setTimeout(async () => {
+      try {
+        const res = await lookupMobilePatients(trimmed)
+        if (seq !== mobileSeqRef.current) return
+        if (res.success) {
+          setMobileMatches(res.patients || [])
+        }
+      } finally {
+        if (seq === mobileSeqRef.current) setSearchingMobile(false)
+      }
+    }, 300)
   }
+
+  const handleSearchExisting = (val) => {
+    setExistingSearch(val)
+    const trimmed = val.trim()
+    if (existingTimerRef.current) clearTimeout(existingTimerRef.current)
+    if (trimmed.length < 2) {
+      existingSeqRef.current += 1
+      setRemoteExistingPatients([])
+      setSearchingExisting(false)
+      return
+    }
+    setSearchingExisting(true)
+    const seq = ++existingSeqRef.current
+    existingTimerRef.current = setTimeout(async () => {
+      try {
+        const res = await fetchPatientQueue({ search: trimmed, limit: 50 })
+        if (seq !== existingSeqRef.current) return
+        if (res.success && Array.isArray(res.data)) {
+          setRemoteExistingPatients(res.data)
+        }
+      } finally {
+        if (seq === existingSeqRef.current) setSearchingExisting(false)
+      }
+    }, 300)
+  }
+
+  const mergedExistingPatients = React.useMemo(() => {
+    const byId = new Map()
+    for (const p of existingPatients) {
+      if (p?.id) byId.set(p.id, p)
+    }
+    for (const p of remoteExistingPatients) {
+      if (p?.id && !byId.has(p.id)) byId.set(p.id, p)
+    }
+    const q = existingSearch.trim().toLowerCase()
+    const list = Array.from(byId.values())
+    if (!q) return list
+    return list.filter(
+      (p) =>
+        String(p.name || '').toLowerCase().includes(q) ||
+        String(p.id || '').toLowerCase().includes(q)
+    )
+  }, [existingPatients, remoteExistingPatients, existingSearch])
+
   const existingPatientOptions = [
     { value: '', label: 'New Walk-In Patient (Create Fresh MRN)' },
-    ...existingPatients.map((p) => ({
+    ...mergedExistingPatients.map((p) => ({
       value: p.id,
       label: `${p.name || 'Patient'} (${p.id})`
     }))
@@ -136,7 +206,7 @@ export default function ClinicalFormCard({
   ]
 
   return (
-    <div className="spotlight-card glass-panel-luxury rounded-3xl p-5 border border-slate-200/80 dark:border-white/10 shadow-xl flex flex-col justify-between gap-4 transition-all h-full w-full relative overflow-hidden group">
+    <div className="spotlight-card glass-panel-luxury rounded-3xl p-5 border border-slate-200/80 dark:border-white/10 shadow-xl flex flex-col justify-between gap-4 transition-all h-full w-full relative overflow-visible group">
       {/* Card Header */}
       <div className="flex items-center justify-between border-b border-[#12464e]/10 dark:border-[#223229] pb-3">
         <div className="flex items-center gap-2.5">
@@ -176,23 +246,36 @@ export default function ClinicalFormCard({
         </div>
 
         {/* Optional Follow-Up Link to Existing Patient (never carries over old foot photograph) */}
-        {onSelectExistingPatient && existingPatients.length > 0 && (
+        {onSelectExistingPatient && (
           <div className="p-2.5 rounded-xl bg-slate-50/90 dark:bg-[#0e120f]/70 border border-slate-200/80 dark:border-white/10 space-y-1.5">
             <div className="flex items-center justify-between gap-2">
-              <label className="text-[10px] font-mono font-semibold uppercase text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+              <label className="text-[11px] font-mono font-semibold uppercase text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
                 <UserCheck className="w-3 h-3 text-[#12464e] dark:text-[#aceba7]" />
                 <span>Link to Existing Patient (Optional Follow-Up)</span>
               </label>
               {linkedPatientId && (
-                <span className="text-[9.5px] font-mono font-bold px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
                   Linked: {linkedPatientId}
                 </span>
+              )}
+            </div>
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={existingSearch}
+                onChange={(e) => handleSearchExisting(e.target.value)}
+                placeholder="Search full clinic registry by name or MRN (finds patients #101+)..."
+                className="w-full pl-8 pr-8 py-1.5 rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#0e120f]/80 text-xs font-medium text-slate-900 dark:text-slate-100 focus:outline-hidden focus:border-[#aceba7]"
+              />
+              {searchingExisting && (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#12464e] absolute right-2.5 top-1/2 -translate-y-1/2" />
               )}
             </div>
             <ClinicalSelect
               size="sm"
               value={linkedPatientId || ''}
-              onChange={(val) => onSelectExistingPatient(val)}
+              onChange={(val) => onSelectExistingPatient(val, mergedExistingPatients.find((p) => p.id === val) || null)}
               options={existingPatientOptions}
               placeholder="New Walk-In Patient (Create Fresh MRN)"
               buttonClassName="dark:bg-[#0e120f]/90"
@@ -347,25 +430,30 @@ export default function ClinicalFormCard({
             />
           </div>
 
-          {/* Patient Contact (Auto-Links to Mobile Account if Registered) */}
+          {/* Patient Email (Mobile Sync) */}
           <div>
-            <label className="block text-[10px] font-mono font-semibold uppercase text-slate-500 dark:text-slate-400 mb-1">
-              Patient Email / Phone (Mobile Sync)
+            <label className="block text-[11px] font-mono font-semibold uppercase text-slate-500 dark:text-slate-400 mb-1">
+              Patient Email (Mobile Sync)
             </label>
             <input
-              type="text"
-              value={patientEmail || patientPhone}
-              onChange={(e) => {
-                const v = e.target.value
-                if (v.includes('@')) {
-                  setPatientEmail && setPatientEmail(v)
-                  setPatientPhone && setPatientPhone('')
-                } else {
-                  setPatientPhone && setPatientPhone(v)
-                  setPatientEmail && setPatientEmail('')
-                }
-              }}
-              placeholder="email@example.com or phone #"
+              type="email"
+              value={patientEmail}
+              onChange={(e) => setPatientEmail && setPatientEmail(e.target.value)}
+              placeholder="patient@example.com"
+              className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-white/10 dark:bg-[#0e120f]/80 text-xs font-medium text-slate-900 dark:text-slate-100 focus:outline-hidden focus:border-[#aceba7] transition-all"
+            />
+          </div>
+
+          {/* Patient Phone (SMS / Mobile Sync) */}
+          <div>
+            <label className="block text-[11px] font-mono font-semibold uppercase text-slate-500 dark:text-slate-400 mb-1">
+              Patient Phone (Optional)
+            </label>
+            <input
+              type="tel"
+              value={patientPhone}
+              onChange={(e) => setPatientPhone && setPatientPhone(e.target.value)}
+              placeholder="+91 98765 43210"
               className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-white/10 dark:bg-[#0e120f]/80 text-xs font-medium text-slate-900 dark:text-slate-100 focus:outline-hidden focus:border-[#aceba7] transition-all"
             />
           </div>

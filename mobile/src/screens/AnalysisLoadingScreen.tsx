@@ -1,9 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { ActivityIndicator, Alert, Animated, Easing, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { NativeStackNavigationProp, NativeStackScreenProps } from '@react-navigation/native-stack';
 import { Colors } from '../constants/colors';
+import { AmbientCanvas, FluidPressable } from '../components/fluid';
+import { FluidColors, FluidRadii, FluidShadows, FluidTypography, useReducedMotion } from '../theme/fluidTokens';
 import { ScreeningService } from '../api/screeningService';
 import { LocationService } from '../services/locationService';
 import { OfflineStorage } from '../services/offlineStorage';
@@ -18,7 +20,7 @@ type Props = NativeStackScreenProps<ScanStackParamList, 'AnalysisLoading'>;
 
 export const AnalysisLoadingScreen = ({ route, navigation }: Props) => {
   const insets = useSafeAreaInsets();
-  const { profile } = useApp();
+  const { profile, resetSymptomFlags } = useApp();
   const { imageUri, patientId, clinicalData, cropData } = route.params;
   const [step, setStep] = useState(1);
   const [queueing, setQueueing] = useState(false);
@@ -26,6 +28,42 @@ export const AnalysisLoadingScreen = ({ route, navigation }: Props) => {
   const idempotencyKeyRef = useRef<string>(`mob-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [errorState, setErrorState] = useState<{ title: string; detail: string; isQualityIssue: boolean } | null>(null);
+  const reducedMotion = useReducedMotion();
+  const outerSpin = useRef(new Animated.Value(0)).current;
+  const innerSpin = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    if (reducedMotion || errorState) {
+      outerSpin.stopAnimation();
+      innerSpin.stopAnimation();
+      return;
+    }
+    const outerLoop = Animated.loop(
+      Animated.timing(outerSpin, {
+        toValue: 1,
+        duration: 2400,
+        easing: Easing.linear,
+        useNativeDriver: true,
+      })
+    );
+    const innerLoop = Animated.loop(
+      Animated.timing(innerSpin, {
+        toValue: 1,
+        duration: 1800,
+        easing: Easing.linear,
+        useNativeDriver: true,
+      })
+    );
+    outerLoop.start();
+    innerLoop.start();
+    return () => {
+      outerLoop.stop();
+      innerLoop.stop();
+    };
+  }, [reducedMotion, errorState, outerSpin, innerSpin]);
+
+  const outerRotate = outerSpin.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '360deg'] });
+  const innerRotate = innerSpin.interpolate({ inputRange: [0, 1], outputRange: ['360deg', '0deg'] });
 
   useEffect(() => {
     executeAnalysis();
@@ -56,9 +94,9 @@ export const AnalysisLoadingScreen = ({ route, navigation }: Props) => {
       const record: PatientRecord = {
         id: result.assessmentId,
         reportNumber: result.reportNumber,
-        patientIdentifier: patientId,
+        patientIdentifier: (result as any)?.patientIdentifier || (result as any)?.patient_id || patientId,
         timestamp: result.generatedAt,
-        imageUri,
+        imageUri: (result as any)?.originalImage || imageUri,
         clinicalData,
         screeningResult: result,
         triageStatus: result.triageCategory,
@@ -66,6 +104,7 @@ export const AnalysisLoadingScreen = ({ route, navigation }: Props) => {
         syncStatus: 'synced',
       };
       await OfflineStorage.saveAssessment(record, profile?.email);
+      resetSymptomFlags();
       setTimeout(() => navigation.replace(ROUTES.RESULT_SUMMARY, { record, response: result }), 450);
     } catch (err: any) {
       const httpStatus = err?.response?.status;
@@ -111,6 +150,7 @@ export const AnalysisLoadingScreen = ({ route, navigation }: Props) => {
         latitude: lastLocationRef.current.latitude,
         longitude: lastLocationRef.current.longitude,
       });
+      resetSymptomFlags();
       const rootNav = navigation.getParent()?.getParent<NativeStackNavigationProp<RootStackParamList>>();
       Alert.alert(
         'Saved to Offline Sync Queue',
@@ -119,10 +159,9 @@ export const AnalysisLoadingScreen = ({ route, navigation }: Props) => {
           {
             text: 'Go to Home',
             onPress: () => {
+              navigation.popToTop();
               if (rootNav) {
                 rootNav.navigate(ROUTES.MAIN_APP, { screen: ROUTES.HOME });
-              } else {
-                navigation.popToTop();
               }
             },
           },
@@ -137,8 +176,12 @@ export const AnalysisLoadingScreen = ({ route, navigation }: Props) => {
 
   if (errorState) {
     return (
-      <View style={[styles.container, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
-        <View style={styles.content}>
+      <AmbientCanvas>
+        <ScrollView
+          showsVerticalScrollIndicator={false}
+          style={[styles.container, { paddingTop: insets.top, paddingBottom: insets.bottom }]}
+          contentContainerStyle={styles.errorScrollContent}
+        >
           <View style={[styles.brandBadge, { backgroundColor: errorState.isQualityIssue ? Colors.warning : Colors.danger }]}>
             <Ionicons name={errorState.isQualityIssue ? 'camera-outline' : 'cloud-offline-outline'} size={30} color={Colors.white} />
           </View>
@@ -158,24 +201,25 @@ export const AnalysisLoadingScreen = ({ route, navigation }: Props) => {
           <View style={styles.errorActions}>
             {!errorState.isQualityIssue && (
               <>
-                <TouchableOpacity style={styles.retryBtn} onPress={executeAnalysis} activeOpacity={0.85}>
-                  <Ionicons name="refresh" size={18} color={Colors.white} />
+                <FluidPressable haptic style={styles.retryBtn} onPress={executeAnalysis}>
+                  <Ionicons name="refresh" size={18} color={Colors.accentMint} />
                   <Text style={styles.retryBtnText}>Retry Upload Now</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
+                </FluidPressable>
+                <FluidPressable
+                  haptic
                   style={styles.queueBtn}
                   onPress={handleQueueOffline}
                   disabled={queueing}
-                  activeOpacity={0.85}
                 >
                   <Ionicons name="cloud-upload-outline" size={18} color="#92400E" />
                   <Text style={styles.queueBtnText}>
                     {queueing ? 'Saving to Queue...' : 'Save & Auto-Sync When Online'}
                   </Text>
-                </TouchableOpacity>
+                </FluidPressable>
               </>
             )}
-            <TouchableOpacity
+            <FluidPressable
+              haptic
               style={styles.backBtn}
               onPress={() => {
                 if (errorState.isQualityIssue) {
@@ -184,30 +228,36 @@ export const AnalysisLoadingScreen = ({ route, navigation }: Props) => {
                   navigation.goBack();
                 }
               }}
-              activeOpacity={0.85}
             >
-              <Ionicons name={errorState.isQualityIssue ? 'camera-outline' : 'arrow-back'} size={18} color={Colors.primaryTeal} />
+              <Ionicons name={errorState.isQualityIssue ? 'camera-outline' : 'arrow-back'} size={18} color={Colors.primaryDark} />
               <Text style={styles.backBtnText}>
                 {errorState.isQualityIssue ? 'Retake Photo' : 'Go Back'}
               </Text>
-            </TouchableOpacity>
+            </FluidPressable>
           </View>
-        </View>
-      </View>
+        </ScrollView>
+      </AmbientCanvas>
     );
   }
 
   return (
-    <View style={[styles.container, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
+    <AmbientCanvas>
+      <View style={[styles.container, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
       <View style={styles.content}>
 
-        {/* Branded Header */}
-        <View style={styles.brandBadge}>
-          <Ionicons name="pulse" size={28} color={Colors.white} />
+        {/* Dual Concentric Orbital Rings (matched to Patient Web View 2) */}
+        <View style={styles.orbitWrap}>
+          <Animated.View style={[styles.orbitOuter, { transform: [{ rotate: outerRotate }] }]} />
+          <Animated.View style={[styles.orbitInner, { transform: [{ rotate: innerRotate }] }]} />
+          <View style={styles.orbitCenter}>
+            <Ionicons name="pulse" size={24} color={Colors.accentMint} />
+          </View>
         </View>
         <Text style={styles.brandLabel}>Heal6 Screening Engine</Text>
         <Text style={styles.title}>Analyzing Foot Scan</Text>
-        <Text style={styles.subtitle}>{subtitles[Math.min(step - 1, 2)]}</Text>
+        <View style={styles.statusPill}>
+          <Text style={styles.subtitle}>{subtitles[Math.min(step - 1, 2)]}</Text>
+        </View>
 
         {/* Step Cards */}
         <View style={styles.stepsCard}>
@@ -260,12 +310,63 @@ export const AnalysisLoadingScreen = ({ route, navigation }: Props) => {
         </Text>
       </View>
     </View>
+    </AmbientCanvas>
   );
 };
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: Colors.background },
+  container: { flex: 1, backgroundColor: 'transparent' },
   content: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 24 },
+  errorScrollContent: { flexGrow: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 24, paddingVertical: 28 },
+  orbitWrap: {
+    width: 92,
+    height: 92,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 18,
+  },
+  orbitOuter: {
+    position: 'absolute',
+    width: 92,
+    height: 92,
+    borderRadius: 46,
+    borderWidth: 2.5,
+    borderColor: 'rgba(18, 70, 78, 0.14)',
+    borderTopColor: Colors.primaryTeal,
+  },
+  orbitInner: {
+    position: 'absolute',
+    width: 68,
+    height: 68,
+    borderRadius: 34,
+    borderWidth: 2.5,
+    borderColor: 'rgba(172, 235, 167, 0.30)',
+    borderBottomColor: Colors.accentMint,
+  },
+  orbitCenter: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: Colors.primaryTeal,
+    alignItems: 'center',
+    justifyContent: 'center',
+    shadowColor: '#0F3D44',
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.35,
+    shadowRadius: 12,
+    elevation: 6,
+  },
+  statusPill: {
+    marginTop: 10,
+    marginBottom: 24,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    maxWidth: '100%',
+    borderRadius: 18,
+    backgroundColor: '#EDF7F6',
+    borderWidth: 1,
+    borderColor: 'rgba(18, 70, 78, 0.14)',
+  },
   brandBadge: {
     width: 64,
     height: 64,
@@ -274,7 +375,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     marginBottom: 12,
-    shadowColor: Colors.primaryTeal,
+    shadowColor: '#0F3D44',
     shadowOffset: { width: 0, height: 6 },
     shadowOpacity: 0.35,
     shadowRadius: 12,
@@ -288,15 +389,15 @@ const styles = StyleSheet.create({
     textTransform: 'uppercase',
     marginBottom: 6,
   },
-  title: { fontSize: 22, fontWeight: '900', color: Colors.textPrimary, textAlign: 'center' },
+  title: { fontSize: 23, fontWeight: '800', color: Colors.primaryDark, textAlign: 'center', letterSpacing: -0.3 },
   subtitle: {
-    color: Colors.textSecondary,
+    color: Colors.primaryDark,
     fontSize: 12,
     lineHeight: 18,
+    fontWeight: '600',
     textAlign: 'center',
-    marginTop: 6,
-    maxWidth: 300,
-    marginBottom: 28,
+    flexShrink: 1,
+    ...FluidTypography.tabularNums,
   },
   errorDetail: {
     color: Colors.textSecondary,
@@ -332,53 +433,56 @@ const styles = StyleSheet.create({
   },
   retryBtn: {
     width: '100%',
+    minHeight: 50,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
     backgroundColor: Colors.primaryTeal,
     paddingVertical: 14,
-    borderRadius: 14,
+    paddingHorizontal: 20,
+    borderRadius: FluidRadii.buttonLg,
+    ...FluidShadows.buttonPrimary,
   },
-  retryBtnText: { color: Colors.white, fontSize: 14, fontWeight: '800' },
+  retryBtnText: { color: Colors.white, fontSize: 14, fontWeight: '800', flexShrink: 1, textAlign: 'center' },
   queueBtn: {
     width: '100%',
+    minHeight: 48,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
     backgroundColor: '#FEF3C7',
-    borderWidth: 1.5,
+    borderWidth: 1.25,
     borderColor: '#F59E0B',
     paddingVertical: 13,
-    borderRadius: 14,
+    paddingHorizontal: 20,
+    borderRadius: FluidRadii.buttonMd,
   },
-  queueBtnText: { color: '#92400E', fontSize: 14, fontWeight: '800' },
+  queueBtnText: { color: '#92400E', fontSize: 14, fontWeight: '800', flexShrink: 1, textAlign: 'center' },
   backBtn: {
     width: '100%',
+    minHeight: 48,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
-    backgroundColor: Colors.white,
-    borderWidth: 1.5,
-    borderColor: Colors.primaryTeal,
+    backgroundColor: FluidColors.buttonSurface,
+    borderWidth: 1.25,
+    borderColor: 'rgba(18, 70, 78, 0.24)',
     paddingVertical: 13,
-    borderRadius: 14,
+    paddingHorizontal: 20,
+    borderRadius: FluidRadii.buttonMd,
   },
-  backBtnText: { color: Colors.primaryTeal, fontSize: 14, fontWeight: '800' },
+  backBtnText: { color: Colors.primaryDark, fontSize: 14, fontWeight: '800', flexShrink: 1, textAlign: 'center' },
   stepsCard: {
     width: '100%',
-    backgroundColor: Colors.white,
-    borderRadius: 18,
-    borderWidth: 1,
-    borderColor: Colors.border,
+    backgroundColor: FluidColors.cardSurface,
+    borderRadius: 22,
+    borderWidth: 1.25,
+    borderColor: 'rgba(255, 255, 255, 0.94)',
     overflow: 'hidden',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.06,
-    shadowRadius: 8,
-    elevation: 3,
+    ...FluidShadows.card,
   },
   stepRow: {
     flexDirection: 'row',
@@ -413,8 +517,8 @@ const styles = StyleSheet.create({
     backgroundColor: Colors.primaryLight,
   },
   stepIconPending: {
-    backgroundColor: '#F8FAFC',
-    borderColor: '#E2E8F0',
+    backgroundColor: '#F4F9F9',
+    borderColor: 'rgba(18, 70, 78, 0.12)',
   },
   stepText: { fontSize: 13, fontWeight: '700', color: Colors.textMuted },
   stepTextDone: { color: Colors.success },

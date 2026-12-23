@@ -1,0 +1,32 @@
+groups:
+  - name: heal6_clinical_slo
+    rules:
+      - alert: Heal6BackendDown
+        expr: up{job="heal6-backend"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Heal6 clinical backend is unreachable"
+          description: "Prometheus failed to scrape heal6-backend for more than 1 minute."
+
+      - alert: Heal6HighServerErrorRate
+        expr: |
+          sum(rate(heal6_http_errors_total[5m]))
+          /
+          clamp_min(sum(rate(heal6_http_requests_total[5m])), 0.01) > 0.05
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Heal6 API 5xx error ratio above 5%"
+          description: "More than 5% of clinical API requests returned HTTP 5xx over the last 3 minutes."
+
+      - alert: Heal6ScreeningLatencyHigh
+        expr: heal6_inference_p95_milliseconds > 8000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Heal6 HTTP/ML latency p95 above 8 seconds"
+          description: "P95 request/inference latency exceeded 8000ms for 5 minutes."

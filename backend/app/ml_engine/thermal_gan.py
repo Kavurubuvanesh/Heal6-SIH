@@ -183,8 +183,8 @@ class ThermalIschemiaEngine:
                 # Neuro-ischemic ulcer: cold periwound border
                 temp_field[periwound_halo] += (halo_erythema[periwound_halo] * 0.9) - 1.4
             else:
-                # Active inflammatory / infected periwound halo (+1.5°C to +3.6°C)
-                temp_field[periwound_halo] += np.maximum(0.8, halo_erythema[periwound_halo] * 1.35) + (0.015 * gran_pct)
+                # Allow physiological periwound variation (neutral/cool halos stay realistic without forced +0.8°C bias)
+                temp_field[periwound_halo] += (halo_erythema[periwound_halo] * 1.35) + (0.015 * gran_pct)
 
         # 5. Pennes Bio-Heat Conduction Smoothing (thermal diffusion across tissue)
         temp_field = cv2.GaussianBlur(temp_field, (15, 15), 0)
@@ -255,7 +255,9 @@ class ThermalIschemiaEngine:
                 "min_temperature_c": round(min_temp, 2),
                 "max_temperature_c": round(max_temp, 2),
                 "baseline_reference_c": baseline_temp_c,
+                "max_baseline_delta_t": round(max_delta_t, 2),
                 "max_contralateral_delta_t": round(max_delta_t, 2),
+                "baseline_delta_note": "Computed relative to intra-foot reference baseline (no contralateral foot image captured).",
                 "ischemic_area_percent": round(ischemic_area_pct, 1),
                 "inflammatory_area_percent": round(inflammatory_area_pct, 1)
             },

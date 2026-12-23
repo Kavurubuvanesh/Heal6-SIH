@@ -118,6 +118,7 @@ def test_resolve_public_base_url_proxy_and_explicit():
     prev_public = settings.PUBLIC_BASE_URL
     prev_trust = settings.TRUST_PROXY_HEADERS
     prev_prod = settings.IS_PRODUCTION
+    prev_allowed = settings.ALLOWED_PUBLIC_HOSTS
     try:
         req = SimpleNamespace(
             base_url="http://internal-backend:8000/",
@@ -132,6 +133,7 @@ def test_resolve_public_base_url_proxy_and_explicit():
 
         settings.PUBLIC_BASE_URL = ""
         settings.TRUST_PROXY_HEADERS = True
+        settings.ALLOWED_PUBLIC_HOSTS = "api.heal6.example"
         assert resolve_public_base_url(req) == "https://api.heal6.example"
 
         # When untrusted proxy in production, spoofed forwarded headers are ignored
@@ -142,6 +144,7 @@ def test_resolve_public_base_url_proxy_and_explicit():
         settings.PUBLIC_BASE_URL = prev_public
         settings.TRUST_PROXY_HEADERS = prev_trust
         settings.IS_PRODUCTION = prev_prod
+        settings.ALLOWED_PUBLIC_HOSTS = prev_allowed
 
 
 def test_object_storage_s3_403_fails_closed_and_unknown_backend():

@@ -3,7 +3,6 @@ import {
   Alert,
   ActivityIndicator,
   KeyboardAvoidingView,
-  Modal,
   Platform,
   ScrollView,
   StyleSheet,
@@ -11,6 +10,7 @@ import {
   TextInput,
   TouchableOpacity,
   View,
+  useWindowDimensions,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -19,6 +19,8 @@ import * as Google from 'expo-auth-session/providers/google';
 import { useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { Colors } from '../constants/colors';
+import { AmbientCanvas, FluidModal, FluidModalHeader, FluidPressable, FluidTabs } from '../components/fluid';
+import { FluidColors, FluidRadii, FluidShadows, MIN_TOUCH_TARGET } from '../theme/fluidTokens';
 import { Heal6Logo } from '../components/common/Heal6Logo';
 import { AuthService } from '../api/authService';
 import { AppStorage, Language } from '../services/appStorage';
@@ -61,21 +63,27 @@ const isProfileComplete = (profile: UserProfile | null): boolean =>
   Boolean(profile && profile.name?.trim() && profile.age?.trim());
 
 interface GoogleSectionProps {
+  tab: 'signin' | 'signup';
   busy: boolean;
   consentAccepted: boolean;
   onRequireConsent: () => void;
+  onNeedGoogleConsent: (idToken: string) => void;
   onStartBusy: () => void;
   onStopBusy: () => void;
   onAuthenticated: (profile: UserProfile | null, forceSetup: boolean) => void;
+  onTransientAuthenticated: () => void;
 }
 
 const GoogleSignInSection: React.FC<GoogleSectionProps> = ({
+  tab,
   busy,
   consentAccepted,
   onRequireConsent,
+  onNeedGoogleConsent,
   onStartBusy,
   onStopBusy,
   onAuthenticated,
+  onTransientAuthenticated,
 }) => {
   const [request, response, promptAsync] = Google.useIdTokenAuthRequest({
     webClientId: GOOGLE_WEB_ID,
@@ -93,14 +101,51 @@ const GoogleSignInSection: React.FC<GoogleSectionProps> = ({
       }
       onStartBusy();
       try {
-        await AuthService.googleLogin(idToken, consentAccepted);
-        const profile = await AuthService.getProfile();
-        onAuthenticated(profile, false);
+        const googleAuthRes = await AuthService.googleLogin(idToken, consentAccepted);
+        const profileRes = await AuthService.getProfileResult();
+        if (!profileRes.ok && profileRes.transientError) {
+          const cached = await AppStorage.getProfile();
+          if (cached) {
+            onAuthenticated({ ...cached, id: cached.id ?? googleAuthRes.user?.id }, false);
+          } else if (googleAuthRes.user?.email || googleAuthRes.user?.id) {
+            onAuthenticated(
+              {
+                id: googleAuthRes.user?.id,
+                name: googleAuthRes.user?.name || '',
+                email: googleAuthRes.user?.email || '',
+                age: '',
+                gender: '',
+                dateOfBirth: '',
+                heightCm: '',
+                weightKg: '',
+                bloodGroup: '',
+                diabetesType: 'not_sure',
+                diabetesDurationYears: '',
+                previousUlcer: false,
+                symptoms: '',
+                allergies: '',
+                phone: '',
+                emergencyContact: '',
+              },
+              false
+            );
+          } else {
+            onTransientAuthenticated();
+          }
+          return;
+        }
+        const mergedProfile: UserProfile | null = profileRes.profile
+          ? { ...profileRes.profile, id: profileRes.profile.id ?? googleAuthRes.user?.id }
+          : null;
+        onAuthenticated(mergedProfile, false);
       } catch (error: any) {
-        Alert.alert(
-          'Google Login Failed',
-          extractApiErrorMessage(error, 'The Google account could not be authenticated by the Heal6 server.')
-        );
+        const status = error?.response?.status;
+        const msg = extractApiErrorMessage(error, 'The Google account could not be authenticated by the Heal6 server.');
+        if (status === 400 && /consent/i.test(msg)) {
+          onNeedGoogleConsent(idToken);
+          return;
+        }
+        Alert.alert('Google Login Failed', msg);
       } finally {
         onStopBusy();
       }
@@ -115,11 +160,12 @@ const GoogleSignInSection: React.FC<GoogleSectionProps> = ({
         <Text style={styles.orText}>OR</Text>
         <View style={styles.line} />
       </View>
-      <TouchableOpacity
+      <FluidPressable
+        haptic
         style={styles.googleButton}
         disabled={!request || busy}
         onPress={() => {
-          if (!consentAccepted) {
+          if (tab === 'signup' && !consentAccepted) {
             Alert.alert(
               'Consent Required',
               'Please review and accept the Privacy Policy & Clinical Screening Consent before continuing with Google.',
@@ -132,17 +178,17 @@ const GoogleSignInSection: React.FC<GoogleSectionProps> = ({
           }
           promptAsync();
         }}
-        activeOpacity={0.85}
       >
         <Text style={styles.googleG}>G</Text>
         <Text style={styles.googleText}>Continue with Google</Text>
-      </TouchableOpacity>
+      </FluidPressable>
     </>
   );
 };
 
 export const AuthScreen = () => {
   const insets = useSafeAreaInsets();
+  const { height: windowHeight } = useWindowDimensions();
   const navigation = useNavigation<Nav>();
   const { language, setLanguage, setProfile } = useApp();
   const t = getDictionary(language);
@@ -155,6 +201,7 @@ export const AuthScreen = () => {
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [consentAccepted, setConsentAccepted] = useState(false);
+  const [pendingGoogleIdToken, setPendingGoogleIdToken] = useState<string | null>(null);
   const [privacyModalOpen, setPrivacyModalOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [checkingSession, setCheckingSession] = useState(true);
@@ -185,13 +232,12 @@ export const AuthScreen = () => {
       try {
         const token = await AppStorage.getToken();
         if (!token) return;
-        const valid = await AuthService.validateSession();
+        const profileRes = await AuthService.getProfileResult();
         if (!mounted) return;
-        if (!valid) {
+        if (!profileRes.ok && !profileRes.transientError) {
           await AppStorage.clearAuth();
           return;
         }
-        const profileRes = await AuthService.getProfileResult();
         const cached = await AppStorage.getProfile();
         const resolved = profileRes.profile || cached;
         if (!mounted) return;
@@ -245,25 +291,48 @@ export const AuthScreen = () => {
     setBusy(true);
     try {
       const isNewSignup = tab === 'signup';
-      if (tab === 'signin') {
-        await AuthService.login(email.trim(), password);
-      } else {
-        await AuthService.register(email.trim(), password, name.trim(), consentAccepted);
-      }
+      const authRes =
+        tab === 'signin'
+          ? await AuthService.login(email.trim(), password)
+          : await AuthService.register(email.trim(), password, name.trim(), consentAccepted);
       const profileRes = await AuthService.getProfileResult();
       const cleanEmail = email.trim().toLowerCase();
       if (!isNewSignup && !profileRes.ok && profileRes.transientError) {
         const cached = await AppStorage.getProfile();
         if (cached && (!cached.email || cached.email.toLowerCase() === cleanEmail)) {
-          setProfile(cached);
+          const hydrated = { ...cached, id: cached.id ?? authRes.user?.id };
+          await AppStorage.setProfile(hydrated);
+          setProfile(hydrated);
+        } else {
+          const fallbackProfile: UserProfile = {
+            id: authRes.user?.id,
+            name: authRes.user?.name || '',
+            email: authRes.user?.email || cleanEmail,
+            age: '',
+            gender: '',
+            dateOfBirth: '',
+            heightCm: '',
+            weightKg: '',
+            bloodGroup: '',
+            diabetesType: 'not_sure',
+            diabetesDurationYears: '',
+            previousUlcer: false,
+            symptoms: '',
+            allergies: '',
+            phone: '',
+            emergencyContact: '',
+          };
+          await AppStorage.setProfile(fallbackProfile);
+          setProfile(fallbackProfile);
         }
         navigation.replace(ROUTES.MAIN_APP);
         return;
       }
       const profile = profileRes.profile;
       const hydratedProfile: UserProfile | null = profile
-        ? { ...profile, email: profile.email || cleanEmail }
+        ? { ...profile, id: profile.id ?? authRes.user?.id, email: profile.email || cleanEmail }
         : {
+            id: authRes.user?.id,
             name: name.trim(),
             email: cleanEmail,
             age: '',
@@ -378,66 +447,63 @@ export const AuthScreen = () => {
 
   if (checkingSession) {
     return (
-      <View style={styles.sessionSplash}>
-        <Heal6Logo />
-        <ActivityIndicator size="large" color={Colors.primaryTeal} style={{ marginTop: 22 }} />
-        <Text style={styles.sessionSplashText}>Restoring your secure Heal6 session...</Text>
-      </View>
+      <AmbientCanvas>
+        <View style={styles.sessionSplash}>
+          <View style={styles.splashCard}>
+            <Heal6Logo />
+            <ActivityIndicator size="large" color={Colors.primaryTeal} style={{ marginTop: 22 }} />
+            <Text style={styles.sessionSplashText}>Restoring your secure Heal6 session...</Text>
+          </View>
+        </View>
+      </AmbientCanvas>
     );
   }
 
   return (
-    <KeyboardAvoidingView style={styles.container} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
-      <View style={styles.topGlow} />
-      <ScrollView
-        contentContainerStyle={[
-          styles.scrollContent,
-          {
-            paddingTop: Math.max(insets.top + 10, 24),
-            paddingBottom: Math.max(insets.bottom + 20, 36),
-          },
-        ]}
-        keyboardShouldPersistTaps="handled"
-      >
-        <View style={styles.card}>
-          <View style={styles.langSwitcherRow}>
+    <AmbientCanvas>
+      <KeyboardAvoidingView style={styles.container} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
+        <ScrollView
+          showsVerticalScrollIndicator={false}
+          contentContainerStyle={[
+            styles.scrollContent,
+            {
+              paddingTop: Math.max(insets.top + 10, 24),
+              paddingBottom: Math.max(insets.bottom + 20, 36),
+            },
+          ]}
+          keyboardShouldPersistTaps="handled"
+        >
+          <View style={styles.card}>
+            <View style={styles.langSwitcherRow}>
             {(['english', 'hindi', 'odia'] as Language[]).map((lang) => (
-              <TouchableOpacity
+              <FluidPressable
                 key={lang}
+                haptic
                 onPress={() => setLanguage(lang)}
                 style={[styles.langPill, language === lang && styles.langPillActive]}
-                activeOpacity={0.8}
               >
                 <Text style={[styles.langPillText, language === lang && styles.langPillTextActive]}>
                   {lang === 'english' ? 'English' : lang === 'hindi' ? 'हिन्दी' : 'ଓଡ଼ିଆ'}
                 </Text>
-              </TouchableOpacity>
+              </FluidPressable>
             ))}
           </View>
 
-          <Heal6Logo />
-
-          {/* Toggle Tabs */}
-          <View style={styles.tabContainer}>
-            <TouchableOpacity
-              style={[styles.tabBtn, tab === 'signin' && styles.tabBtnActive]}
-              onPress={() => setTab('signin')}
-              activeOpacity={0.8}
-            >
-              <Text style={[styles.tabText, tab === 'signin' && styles.tabTextActive]}>
-                {t.signIn || 'Sign In'}
-              </Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={[styles.tabBtn, tab === 'signup' && styles.tabBtnActive]}
-              onPress={() => setTab('signup')}
-              activeOpacity={0.8}
-            >
-              <Text style={[styles.tabText, tab === 'signup' && styles.tabTextActive]}>
-                {t.createAccount || 'Create Account'}
-              </Text>
-            </TouchableOpacity>
+          <View style={{ marginBottom: 18 }}>
+            <Heal6Logo />
           </View>
+
+          {/* Toggle Tabs — Apple Fluid spring-morphing segmented pill */}
+          <FluidTabs
+            tone="teal"
+            activeId={tab}
+            onChange={(next) => setTab(next)}
+            style={{ marginBottom: 14 }}
+            tabs={[
+              { id: 'signin', label: t.signIn || 'Sign In' },
+              { id: 'signup', label: t.createAccount || 'Create Account' },
+            ]}
+          />
 
           <Text style={styles.title}>
             {tab === 'signin' ? (t.welcomeBack || 'Welcome back') : (t.welcomeNew || 'Create Patient Account')}
@@ -502,7 +568,11 @@ export const AuthScreen = () => {
               </TouchableOpacity>
             </View>
             {tab === 'signin' && (
-              <TouchableOpacity onPress={openResetModal} style={styles.forgotLinkBtn}>
+              <TouchableOpacity
+                onPress={openResetModal}
+                style={styles.forgotLinkBtn}
+                hitSlop={{ top: 8, bottom: 8, left: 10, right: 6 }}
+              >
                 <Text style={styles.forgotLinkText}>{t.forgotPassword || 'Forgot password?'}</Text>
               </TouchableOpacity>
             )}
@@ -539,10 +609,10 @@ export const AuthScreen = () => {
           {/* Consent Checkbox for Sign Up */}
           {tab === 'signup' && (
             <View style={styles.consentBox}>
-              <TouchableOpacity
+              <FluidPressable
+                haptic
                 style={styles.consentRow}
                 onPress={() => setConsentAccepted((prev) => !prev)}
-                activeOpacity={0.8}
               >
                 <Ionicons
                   name={consentAccepted ? 'checkbox' : 'square-outline'}
@@ -552,7 +622,7 @@ export const AuthScreen = () => {
                 <Text style={styles.consentText}>
                   I understand Heal6 is an AI screening aid (not a medical diagnosis) and consent to secure transmission of my foot scans to authorized clinicians.
                 </Text>
-              </TouchableOpacity>
+              </FluidPressable>
               <TouchableOpacity onPress={() => setPrivacyModalOpen(true)} style={styles.privacyLinkBtn}>
                 <Text style={styles.privacyLinkText}>Read Privacy Policy & Data Rights</Text>
               </TouchableOpacity>
@@ -560,31 +630,46 @@ export const AuthScreen = () => {
           )}
 
           {/* Primary Action Button */}
-          <TouchableOpacity
+          <FluidPressable
+            haptic
             style={styles.primaryButton}
             disabled={busy}
             onPress={handleAuth}
-            activeOpacity={0.85}
           >
             {busy ? (
               <ActivityIndicator color={Colors.white} />
             ) : (
-              <Text style={styles.primaryText}>
-                {tab === 'signin' ? (t.signIn || 'Sign In') : (t.createAccount || 'Create Account')}
-              </Text>
+              <View style={styles.primaryBtnInner}>
+                <Ionicons
+                  name={tab === 'signin' ? 'log-in-outline' : 'person-add-outline'}
+                  size={18}
+                  color={Colors.accentMint}
+                />
+                <Text style={styles.primaryText}>
+                  {tab === 'signin' ? (t.signIn || 'Sign In') : (t.createAccount || 'Create Account')}
+                </Text>
+              </View>
             )}
-          </TouchableOpacity>
+          </FluidPressable>
 
           {/* Google OAuth Button — rendered only when real OAuth Client IDs are configured */}
           {HAS_GOOGLE_OAUTH_FOR_PLATFORM && (
             <GoogleSignInSection
+              tab={tab}
               busy={busy}
               consentAccepted={consentAccepted}
               onRequireConsent={() => setPrivacyModalOpen(true)}
+              onNeedGoogleConsent={(idToken) => {
+                setPendingGoogleIdToken(idToken);
+                setPrivacyModalOpen(true);
+              }}
               onStartBusy={() => setBusy(true)}
               onStopBusy={() => setBusy(false)}
               onAuthenticated={(prof, forceSetup) => {
                 completeNavigation(prof, forceSetup);
+              }}
+              onTransientAuthenticated={() => {
+                navigation.replace(ROUTES.MAIN_APP);
               }}
             />
           )}
@@ -601,260 +686,271 @@ export const AuthScreen = () => {
       </ScrollView>
 
       {/* Privacy Policy & Consent Modal */}
-      <Modal
+      <FluidModal
         visible={privacyModalOpen}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setPrivacyModalOpen(false)}
+        onClose={() => {
+          setPendingGoogleIdToken(null);
+          setPrivacyModalOpen(false);
+        }}
       >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalCard}>
-            <Text style={styles.modalTitle}>Privacy Policy & Screening Consent</Text>
-            <ScrollView style={styles.modalScroll}>
-              <Text style={styles.modalBody}>
-                1. Screening Aid Notice: Heal6 assists with early diabetic foot risk screening and clinician handoff. It is NOT a standalone medical diagnosis and never replaces in-person medical evaluation. If you experience fever, chills, spreading redness, or severe pain, go to an Emergency Department immediately.{'\n\n'}
-                2. Data Collected: Your profile details (name, age, diabetes history, phone), foot photographs, optional GPS coordinates, and appointment requests are stored on the Heal6 clinical server solely to deliver physician review and care coordination.{'\n\n'}
-                3. Security & Access: Access tokens are stored in device secure storage. Only you and authenticated clinic physicians can view your reports, and clinical actions are recorded in an audit log.{'\n\n'}
-                4. Your Rights: You can permanently delete your account, profile, screening history, and stored scan files at any time from Profile → Delete My Account.
-              </Text>
-            </ScrollView>
-            <View style={{ flexDirection: 'row', gap: 10 }}>
-              <TouchableOpacity
-                style={styles.modalSecondaryBtn}
-                onPress={() => setPrivacyModalOpen(false)}
-              >
-                <Text style={styles.modalSecondaryText}>Close</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.primaryButton, { flex: 1, marginTop: 0 }]}
-                onPress={() => {
-                  setConsentAccepted(true);
-                  setPrivacyModalOpen(false);
-                }}
-              >
-                <Text style={styles.primaryText}>Accept & Close</Text>
-              </TouchableOpacity>
-            </View>
-            <TouchableOpacity
-              style={{ marginTop: 10, paddingVertical: 8, alignItems: 'center' }}
+        <FluidModalHeader
+          title="Privacy Policy & Screening Consent"
+          subtitle="Heal6 clinical screening terms & your data rights"
+          icon="shield-checkmark"
+          onClose={() => {
+            setPendingGoogleIdToken(null);
+            setPrivacyModalOpen(false);
+          }}
+        />
+        <View style={styles.modalBodyWrap}>
+          <ScrollView style={styles.modalScroll}>
+            <Text style={styles.modalBody}>
+              1. Screening Aid Notice: Heal6 assists with early diabetic foot risk screening and clinician handoff. It is NOT a standalone medical diagnosis and never replaces in-person medical evaluation. If you experience fever, chills, spreading redness, or severe pain, go to an Emergency Department immediately.{'\n\n'}
+              2. Data Collected: Your profile details (name, age, diabetes history, phone), foot photographs, optional GPS coordinates, and appointment requests are stored on the Heal6 clinical server solely to deliver physician review and care coordination.{'\n\n'}
+              3. Security & Access: Access tokens are stored in device secure storage. Only you and authenticated clinic physicians can view your reports, and clinical actions are recorded in an audit log.{'\n\n'}
+              4. Your Rights: You can permanently delete your account, profile, screening history, and stored scan files at any time from Profile → Delete My Account.
+            </Text>
+          </ScrollView>
+          <View style={{ flexDirection: 'row', gap: 10 }}>
+            <FluidPressable
+              style={styles.modalSecondaryBtn}
               onPress={() => {
-                const legalBase = (
-                  process.env.EXPO_PUBLIC_LEGAL_BASE_URL ||
-                  process.env.EXPO_PUBLIC_PATIENT_WEB_URL ||
-                  'https://app.heal6.health'
-                ).replace(/\/+$/, '');
-                WebBrowser.openBrowserAsync(`${legalBase}/privacy`).catch(() => {});
+                setPendingGoogleIdToken(null);
+                setPrivacyModalOpen(false);
               }}
-              accessibilityRole="link"
             >
-              <Text style={styles.publicLegalText}>Open Full Privacy & Data Deletion Page</Text>
-            </TouchableOpacity>
+              <Text style={styles.modalSecondaryText}>Close</Text>
+            </FluidPressable>
+            <FluidPressable
+              haptic
+              containerStyle={{ flex: 1 }}
+              style={[styles.primaryButton, { marginTop: 0 }]}
+              onPress={async () => {
+                setConsentAccepted(true);
+                setPrivacyModalOpen(false);
+                if (pendingGoogleIdToken) {
+                  const tokenToComplete = pendingGoogleIdToken;
+                  setPendingGoogleIdToken(null);
+                  setBusy(true);
+                  try {
+                    const googleAuthRes = await AuthService.googleLogin(tokenToComplete, true);
+                    const profileRes = await AuthService.getProfileResult();
+                    if (!profileRes.ok && profileRes.transientError) {
+                      const cached = await AppStorage.getProfile();
+                      if (cached) {
+                        await completeNavigation({ ...cached, id: cached.id ?? googleAuthRes.user?.id }, false);
+                      } else {
+                        navigation.replace(ROUTES.MAIN_APP);
+                      }
+                      return;
+                    }
+                    const mergedProfile: UserProfile | null = profileRes.profile
+                      ? { ...profileRes.profile, id: profileRes.profile.id ?? googleAuthRes.user?.id }
+                      : null;
+                    await completeNavigation(mergedProfile, false);
+                  } catch (err: any) {
+                    Alert.alert(
+                      'Google Login Failed',
+                      extractApiErrorMessage(err, 'Could not complete Google Sign-In after accepting consent.')
+                    );
+                  } finally {
+                    setBusy(false);
+                  }
+                }
+              }}
+            >
+              <Text style={styles.primaryText}>Accept & Close</Text>
+            </FluidPressable>
           </View>
+          <TouchableOpacity
+            style={{ marginTop: 10, paddingVertical: 8, alignItems: 'center' }}
+            onPress={() => {
+              const legalBase = (
+                process.env.EXPO_PUBLIC_LEGAL_BASE_URL ||
+                process.env.EXPO_PUBLIC_PATIENT_WEB_URL ||
+                'https://app.heal6.health'
+              ).replace(/\/+$/, '');
+              WebBrowser.openBrowserAsync(`${legalBase}/privacy`).catch(() => {});
+            }}
+            accessibilityRole="link"
+          >
+            <Text style={styles.publicLegalText}>Open Full Privacy & Data Deletion Page</Text>
+          </TouchableOpacity>
         </View>
-      </Modal>
+      </FluidModal>
 
       {/* Forgot / Reset Password Modal */}
-      <Modal
+      <FluidModal
         visible={resetModalOpen}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setResetModalOpen(false)}
+        onClose={() => {
+          if (!resetBusy) setResetModalOpen(false);
+        }}
+        avoidKeyboard
       >
-        <KeyboardAvoidingView
-          style={styles.modalBackdrop}
-          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        <FluidModalHeader
+          title={t.resetPasswordTitle || 'Reset Your Password'}
+          subtitle={
+            resetStep === 'request'
+              ? 'Receive a 6-digit verification code by email'
+              : 'Enter your code and choose a new password'
+          }
+          icon="key-outline"
+          onClose={() => setResetModalOpen(false)}
+          closeDisabled={resetBusy}
+        />
+        <ScrollView
+          style={styles.resetScroll}
+          contentContainerStyle={styles.modalBodyWrap}
+          keyboardShouldPersistTaps="handled"
         >
-          <ScrollView
-            contentContainerStyle={{ flexGrow: 1, justifyContent: 'center' }}
-            keyboardShouldPersistTaps="handled"
-          >
-            <View style={styles.modalCard}>
-              <Text style={styles.modalTitle}>{t.resetPasswordTitle || 'Reset Your Password'}</Text>
-              <Text style={styles.resetSubtitle}>
-                {resetStep === 'request'
-                  ? (t.resetPasswordSubtitle || 'Enter your registered email to receive a 6-digit reset verification code.')
-                  : 'Enter the 6-digit verification code and choose a new password.'}
-              </Text>
+          <Text style={styles.resetSubtitle}>
+            {resetStep === 'request'
+              ? (t.resetPasswordSubtitle || 'Enter your registered email to receive a 6-digit reset verification code.')
+              : 'Enter the 6-digit verification code and choose a new password.'}
+          </Text>
 
-              {resetWarningBanner && (
-                <View style={styles.resetWarnBox}>
-                  <Ionicons name="warning-outline" size={18} color="#B45309" />
-                  <Text style={styles.resetWarnText}>{resetWarningBanner}</Text>
-                </View>
-              )}
+          {resetWarningBanner && (
+            <View style={styles.resetWarnBox}>
+              <Ionicons name="warning-outline" size={18} color="#B45309" />
+              <Text style={styles.resetWarnText}>{resetWarningBanner}</Text>
+            </View>
+          )}
 
-              {resetInfoBanner && (
-                <View style={styles.resetInfoBox}>
-                  <Ionicons name="information-circle-outline" size={18} color={Colors.primaryDark} />
-                  <Text style={styles.resetInfoText}>{resetInfoBanner}</Text>
-                </View>
-              )}
+          {resetInfoBanner && (
+            <View style={styles.resetInfoBox}>
+              <Ionicons name="information-circle-outline" size={18} color={Colors.primaryDark} />
+              <Text style={styles.resetInfoText}>{resetInfoBanner}</Text>
+            </View>
+          )}
 
+          <View style={styles.fieldGroup}>
+            <Text style={styles.label}>{t.email || 'Email'}</Text>
+            <TextInput
+              style={styles.input}
+              value={resetEmail}
+              onChangeText={setResetEmail}
+              autoCapitalize="none"
+              keyboardType="email-address"
+              placeholder="name@example.com"
+              placeholderTextColor={Colors.textMuted}
+              editable={resetStep === 'request'}
+            />
+          </View>
+
+          {resetStep === 'confirm' && (
+            <>
+              <View style={styles.resetHelperRow}>
+                <TouchableOpacity
+                  disabled={resetBusy}
+                  onPress={() => {
+                    setResetStep('request');
+                    setResetCode('');
+                  }}
+                >
+                  <Text style={styles.resetHelperLink}>Change Email</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  disabled={resetBusy}
+                  onPress={handleRequestResetCode}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                >
+                  <Text style={styles.resetHelperLink}>Resend Code</Text>
+                </TouchableOpacity>
+              </View>
               <View style={styles.fieldGroup}>
-                <Text style={styles.label}>{t.email || 'Email'}</Text>
+                <Text style={styles.label}>{t.resetCodeLabel || '6-Digit Verification Code'}</Text>
                 <TextInput
-                  style={styles.input}
-                  value={resetEmail}
-                  onChangeText={setResetEmail}
-                  autoCapitalize="none"
-                  keyboardType="email-address"
-                  placeholder="name@example.com"
+                  style={[styles.input, { fontVariant: ['tabular-nums'], letterSpacing: 2 }]}
+                  value={resetCode}
+                  onChangeText={setResetCode}
+                  keyboardType="number-pad"
+                  maxLength={6}
+                  placeholder="123456"
                   placeholderTextColor={Colors.textMuted}
-                  editable={resetStep === 'request'}
                 />
               </View>
-
-              {resetStep === 'confirm' && (
-                <>
-                  <View style={styles.resetHelperRow}>
-                    <TouchableOpacity
-                      disabled={resetBusy}
-                      onPress={() => {
-                        setResetStep('request');
-                        setResetCode('');
-                      }}
-                    >
-                      <Text style={styles.resetHelperLink}>Change Email</Text>
-                    </TouchableOpacity>
-                    <TouchableOpacity disabled={resetBusy} onPress={handleRequestResetCode}>
-                      <Text style={styles.resetHelperLink}>Resend Code</Text>
-                    </TouchableOpacity>
-                  </View>
-                  <View style={styles.fieldGroup}>
-                    <Text style={styles.label}>{t.resetCodeLabel || '6-Digit Verification Code'}</Text>
-                    <TextInput
-                      style={styles.input}
-                      value={resetCode}
-                      onChangeText={setResetCode}
-                      keyboardType="number-pad"
-                      maxLength={6}
-                      placeholder="123456"
-                      placeholderTextColor={Colors.textMuted}
+              <View style={styles.fieldGroup}>
+                <Text style={styles.label}>{t.newPasswordLabel || 'New Password (min 6 chars)'}</Text>
+                <View style={styles.passwordContainer}>
+                  <TextInput
+                    style={styles.passwordInput}
+                    value={resetNewPassword}
+                    onChangeText={setResetNewPassword}
+                    secureTextEntry={!showResetPassword}
+                    placeholder="••••••••"
+                    placeholderTextColor={Colors.textMuted}
+                  />
+                  <TouchableOpacity
+                    style={styles.eyeBtn}
+                    onPress={() => setShowResetPassword((v) => !v)}
+                    hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                  >
+                    <Ionicons
+                      name={showResetPassword ? 'eye-off-outline' : 'eye-outline'}
+                      size={20}
+                      color={Colors.textSecondary}
                     />
-                  </View>
-                  <View style={styles.fieldGroup}>
-                    <Text style={styles.label}>{t.newPasswordLabel || 'New Password (min 6 chars)'}</Text>
-                    <View style={styles.passwordContainer}>
-                      <TextInput
-                        style={styles.passwordInput}
-                        value={resetNewPassword}
-                        onChangeText={setResetNewPassword}
-                        secureTextEntry={!showResetPassword}
-                        placeholder="••••••••"
-                        placeholderTextColor={Colors.textMuted}
-                      />
-                      <TouchableOpacity
-                        style={styles.eyeBtn}
-                        onPress={() => setShowResetPassword((v) => !v)}
-                        hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-                      >
-                        <Ionicons
-                          name={showResetPassword ? 'eye-off-outline' : 'eye-outline'}
-                          size={20}
-                          color={Colors.textSecondary}
-                        />
-                      </TouchableOpacity>
-                    </View>
-                  </View>
-                </>
-              )}
+                  </TouchableOpacity>
+                </View>
+              </View>
+            </>
+          )}
 
-              <TouchableOpacity
-                style={styles.primaryButton}
-                disabled={resetBusy}
-                onPress={resetStep === 'request' ? handleRequestResetCode : handleConfirmReset}
-                activeOpacity={0.85}
-              >
-                {resetBusy ? (
-                  <ActivityIndicator color={Colors.white} />
-                ) : (
-                  <Text style={styles.primaryText}>
-                    {resetStep === 'request'
-                      ? (t.sendResetCode || 'Send 6-Digit Code')
-                      : (t.updatePassword || 'Update Password')}
-                  </Text>
-                )}
-              </TouchableOpacity>
+          <FluidPressable
+            haptic
+            style={styles.primaryButton}
+            disabled={resetBusy}
+            onPress={resetStep === 'request' ? handleRequestResetCode : handleConfirmReset}
+          >
+            {resetBusy ? (
+              <ActivityIndicator color={Colors.white} />
+            ) : (
+              <Text style={styles.primaryText}>
+                {resetStep === 'request'
+                  ? (t.sendResetCode || 'Send 6-Digit Code')
+                  : (t.updatePassword || 'Update Password')}
+              </Text>
+            )}
+          </FluidPressable>
 
-              <TouchableOpacity
-                style={styles.resetCancelBtn}
-                onPress={() => setResetModalOpen(false)}
-                disabled={resetBusy}
-              >
-                <Text style={styles.resetCancelText}>{t.cancel || 'Cancel'}</Text>
-              </TouchableOpacity>
-            </View>
-          </ScrollView>
-        </KeyboardAvoidingView>
-      </Modal>
+          <FluidPressable
+            style={styles.resetCancelBtn}
+            onPress={() => setResetModalOpen(false)}
+            disabled={resetBusy}
+          >
+            <Text style={styles.resetCancelText}>{t.cancel || 'Cancel'}</Text>
+          </FluidPressable>
+        </ScrollView>
+      </FluidModal>
     </KeyboardAvoidingView>
+    </AmbientCanvas>
   );
 };
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: Colors.background },
+  container: { flex: 1, backgroundColor: 'transparent' },
   scrollContent: { paddingHorizontal: 20, justifyContent: 'center' },
-  topGlow: {
-    position: 'absolute',
-    top: -120,
-    right: -80,
-    width: 300,
-    height: 300,
-    borderRadius: 150,
-    backgroundColor: Colors.primaryLight,
-  },
   card: {
-    backgroundColor: Colors.white,
-    borderRadius: 24,
+    backgroundColor: FluidColors.cardSurfaceStrong,
+    borderRadius: FluidRadii.sheet,
     padding: 22,
     borderWidth: 1,
-    borderColor: Colors.border,
-    shadowColor: '#000',
-    shadowOpacity: 0.08,
-    shadowRadius: 18,
-    elevation: 5,
+    borderColor: FluidColors.specularBorderLight,
+    ...FluidShadows.floating,
   },
-  tabContainer: {
-    flexDirection: 'row',
-    backgroundColor: '#F1F5F9',
-    borderRadius: 14,
-    padding: 4,
-    marginTop: 20,
-  },
-  tabBtn: {
-    flex: 1,
-    paddingVertical: 10,
-    alignItems: 'center',
-    borderRadius: 11,
-  },
-  tabBtnActive: {
-    backgroundColor: Colors.white,
-    shadowColor: '#000',
-    shadowOpacity: 0.06,
-    shadowRadius: 4,
-    elevation: 2,
-  },
-  tabText: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: Colors.textSecondary,
-  },
-  tabTextActive: {
-    color: Colors.primaryDark,
-    fontWeight: '900',
-  },
-  title: { fontSize: 24, fontWeight: '800', color: Colors.textPrimary, marginTop: 18 },
-  subtitle: { fontSize: 13, lineHeight: 18, color: Colors.textSecondary, marginTop: 4, marginBottom: 16 },
+  title: { fontSize: 24, fontWeight: '800', color: Colors.primaryDark, marginTop: 6, letterSpacing: -0.4 },
+  subtitle: { fontSize: 13, lineHeight: 19, color: Colors.textSecondary, marginTop: 4, marginBottom: 16 },
   fieldGroup: { marginBottom: 12 },
-  label: { fontSize: 12, fontWeight: '700', color: Colors.textSecondary, marginBottom: 6 },
+  label: { fontSize: 11.5, fontWeight: '800', color: Colors.textSecondary, marginBottom: 6, letterSpacing: 0.3 },
   input: {
     height: 48,
+    paddingVertical: 0,
     borderWidth: 1,
-    borderColor: Colors.border,
-    borderRadius: 12,
+    borderColor: 'rgba(18, 70, 78, 0.14)',
+    borderRadius: 14,
     paddingHorizontal: 14,
-    backgroundColor: '#FBFDFE',
-    color: Colors.textPrimary,
+    backgroundColor: 'rgba(255, 255, 255, 0.94)',
+    color: Colors.primaryDark,
     fontSize: 14,
   },
   passwordContainer: {
@@ -862,15 +958,15 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     height: 48,
     borderWidth: 1,
-    borderColor: Colors.border,
-    borderRadius: 12,
-    backgroundColor: '#FBFDFE',
+    borderColor: 'rgba(18, 70, 78, 0.14)',
+    borderRadius: 14,
+    backgroundColor: 'rgba(255, 255, 255, 0.94)',
     paddingLeft: 14,
     paddingRight: 10,
   },
   passwordInput: {
     flex: 1,
-    color: Colors.textPrimary,
+    color: Colors.primaryDark,
     fontSize: 14,
     paddingVertical: 0,
     paddingRight: 10,
@@ -886,132 +982,153 @@ const styles = StyleSheet.create({
   forgotLinkText: {
     fontSize: 12,
     fontWeight: '700',
-    color: Colors.primaryDark,
+    color: Colors.primaryTeal,
   },
   primaryButton: {
-    height: 50,
-    borderRadius: 13,
+    minHeight: Math.max(50, MIN_TOUCH_TARGET),
+    borderRadius: FluidRadii.buttonLg,
     backgroundColor: Colors.primaryTeal,
     alignItems: 'center',
     justifyContent: 'center',
+    paddingVertical: 13,
+    paddingHorizontal: 20,
     marginTop: 8,
-    shadowColor: Colors.primaryTeal,
-    shadowOffset: { width: 0, height: 3 },
-    shadowOpacity: 0.25,
-    shadowRadius: 5,
-    elevation: 3,
+    ...FluidShadows.buttonPrimary,
+  },
+  primaryBtnInner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
   },
   primaryText: { color: Colors.white, fontWeight: '800', fontSize: 15 },
   or: { flexDirection: 'row', alignItems: 'center', gap: 10, marginVertical: 14 },
   line: { flex: 1, height: 1, backgroundColor: Colors.border },
   orText: { color: Colors.textMuted, fontSize: 11, fontWeight: '700' },
   googleButton: {
-    height: 48,
-    borderRadius: 13,
-    backgroundColor: Colors.white,
-    borderWidth: 1,
-    borderColor: Colors.border,
+    minHeight: 48,
+    paddingVertical: 12,
+    paddingHorizontal: 18,
+    borderRadius: FluidRadii.buttonMd,
+    backgroundColor: FluidColors.buttonSurface,
+    borderWidth: 1.25,
+    borderColor: 'rgba(18, 70, 78, 0.16)',
     flexDirection: 'row',
     justifyContent: 'center',
     alignItems: 'center',
   },
   googleG: { color: '#4285F4', fontWeight: '900', fontSize: 20, marginRight: 10 },
-  googleText: { color: Colors.textPrimary, fontWeight: '700', fontSize: 14 },
+  googleText: { color: Colors.primaryDark, fontWeight: '700', fontSize: 14 },
   disclaimer: { color: Colors.textMuted, fontSize: 11.5, lineHeight: 16, textAlign: 'center', marginTop: 16 },
   langSwitcherRow: {
     flexDirection: 'row',
     justifyContent: 'center',
     gap: 6,
-    marginBottom: 14,
+    marginBottom: 16,
   },
   langPill: {
-    paddingHorizontal: 11,
-    paddingVertical: 5,
-    borderRadius: 999,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 19,
     borderWidth: 1,
-    borderColor: Colors.border,
-    backgroundColor: '#F8FAFC',
+    borderColor: 'rgba(18, 70, 78, 0.14)',
+    backgroundColor: FluidColors.buttonSurface,
+    minHeight: 38,
+    justifyContent: 'center',
   },
   langPillActive: {
-    backgroundColor: Colors.primaryLight,
+    backgroundColor: Colors.primaryTeal,
     borderColor: Colors.primaryTeal,
   },
   langPillText: {
-    fontSize: 11,
+    fontSize: 11.5,
     fontWeight: '700',
     color: Colors.textSecondary,
   },
   langPillTextActive: {
-    color: Colors.primaryDark,
+    color: Colors.white,
     fontWeight: '800',
   },
   publicLegalRow: { marginTop: 8, alignItems: 'center', paddingVertical: 4 },
-  publicLegalText: { color: Colors.primaryDark, fontSize: 11, fontWeight: '700', textDecorationLine: 'underline', textAlign: 'center' },
+  publicLegalText: { color: Colors.primaryTeal, fontSize: 11.5, fontWeight: '700', textDecorationLine: 'underline', textAlign: 'center' },
   consentBox: {
-    backgroundColor: '#F0FDFA',
+    backgroundColor: '#EDF7F6',
     borderWidth: 1,
-    borderColor: '#CCFBF1',
-    borderRadius: 12,
+    borderColor: 'rgba(18, 70, 78, 0.16)',
+    borderRadius: 16,
     padding: 12,
     marginBottom: 10,
   },
   consentRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 10 },
-  consentText: { flex: 1, fontSize: 11.5, lineHeight: 16, color: Colors.textPrimary, fontWeight: '600' },
+  consentText: { flex: 1, fontSize: 11.5, lineHeight: 16, color: Colors.primaryDark, fontWeight: '600' },
   privacyLinkBtn: { marginTop: 8, alignSelf: 'flex-start', paddingLeft: 32 },
-  privacyLinkText: { fontSize: 12, fontWeight: '800', color: Colors.primaryDark, textDecorationLine: 'underline' },
-  modalBackdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(15, 23, 42, 0.55)',
-    justifyContent: 'center',
+  privacyLinkText: { fontSize: 12, fontWeight: '800', color: Colors.primaryTeal, textDecorationLine: 'underline' },
+  modalBodyWrap: {
+    backgroundColor: '#FFFFFF',
     padding: 20,
   },
-  modalCard: {
-    backgroundColor: Colors.white,
-    borderRadius: 20,
-    padding: 20,
-    maxHeight: '85%',
+  resetScroll: {
+    maxHeight: 420,
   },
-  modalTitle: { fontSize: 17, fontWeight: '900', color: Colors.textPrimary, marginBottom: 8 },
   resetSubtitle: { fontSize: 12.5, lineHeight: 18, color: Colors.textSecondary, marginBottom: 12 },
   resetInfoBox: {
     flexDirection: 'row',
     alignItems: 'flex-start',
     gap: 8,
-    backgroundColor: '#F0FDFA',
+    backgroundColor: '#EDF7F6',
     borderWidth: 1,
-    borderColor: '#99F6E4',
-    borderRadius: 10,
-    padding: 10,
+    borderColor: 'rgba(18, 70, 78, 0.18)',
+    borderRadius: 14,
+    padding: 12,
     marginBottom: 12,
   },
   resetInfoText: { flex: 1, fontSize: 12, lineHeight: 17, color: Colors.primaryDark, fontWeight: '600' },
-  resetCancelBtn: { alignItems: 'center', paddingVertical: 12, marginTop: 4 },
-  resetCancelText: { fontSize: 13, fontWeight: '700', color: Colors.textSecondary },
+  resetCancelBtn: {
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 10,
+    marginTop: 8,
+    borderRadius: FluidRadii.pill,
+  },
+  resetCancelText: { fontSize: 13.5, fontWeight: '700', color: Colors.textSecondary },
   modalSecondaryBtn: {
-    height: 50,
-    paddingHorizontal: 18,
-    borderRadius: 13,
-    borderWidth: 1,
-    borderColor: Colors.border,
-    backgroundColor: '#F8FAFC',
+    minHeight: 50,
+    paddingVertical: 12,
+    paddingHorizontal: 20,
+    borderRadius: FluidRadii.buttonLg,
+    borderWidth: 1.25,
+    borderColor: 'rgba(18, 70, 78, 0.20)',
+    backgroundColor: FluidColors.buttonSurface,
     alignItems: 'center',
     justifyContent: 'center',
   },
   modalSecondaryText: { fontSize: 14, fontWeight: '700', color: Colors.textSecondary },
-  modalScroll: { maxHeight: 320, marginBottom: 14 },
+  modalScroll: { maxHeight: 320, marginBottom: 16 },
   modalBody: { fontSize: 13, lineHeight: 20, color: Colors.textSecondary },
   sessionSplash: {
     flex: 1,
-    backgroundColor: Colors.background,
     alignItems: 'center',
     justifyContent: 'center',
     padding: 24,
   },
+  splashCard: {
+    backgroundColor: FluidColors.cardSurfaceStrong,
+    borderRadius: FluidRadii.sheet,
+    borderWidth: 1,
+    borderColor: FluidColors.specularBorderLight,
+    paddingVertical: 32,
+    paddingHorizontal: 28,
+    alignItems: 'center',
+    width: '100%',
+    maxWidth: 340,
+    ...FluidShadows.floating,
+  },
   sessionSplashText: {
-    marginTop: 12,
+    marginTop: 14,
     fontSize: 13,
     fontWeight: '600',
     color: Colors.textSecondary,
+    textAlign: 'center',
   },
   resetWarnBox: {
     flexDirection: 'row',

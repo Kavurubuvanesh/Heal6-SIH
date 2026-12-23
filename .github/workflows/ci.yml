@@ -8,7 +8,7 @@ on:
 
 jobs:
   backend:
-    name: Backend API, Migrations & E2E Tests
+    name: Backend API, Migrations & Full Test Suite
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -22,35 +22,24 @@ jobs:
       - name: Install CPU-only PyTorch & test dependencies
         run: |
           pip install --upgrade pip
-          pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.2.0,<2.7.0" "torchvision>=0.17.0,<0.22.0"
-          pip install -r requirements-dev.txt
+          pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.2.0,<2.11.0" "torchvision>=0.17.0,<0.26.0"
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements-dev.txt
       - name: Python syntax check
         run: python -m compileall -q app alembic scripts
-      - name: Verify Alembic migration on fresh DB
+      - name: Verify Alembic migration & downgrade roundtrip on fresh DB
         env:
           DATABASE_URL: sqlite+aiosqlite:///./ci_alembic_test.db
         run: |
           alembic upgrade head
+          alembic downgrade base
+          alembic upgrade head
           rm -f ci_alembic_test.db
-      - name: Run isolated backend test suite
+      - name: Run full backend pytest suite
+        run: pytest -v --tb=short tests/
+      - name: Run dependency vulnerability audit (advisory)
         run: |
-          pytest -v --tb=short \
-            tests/test_main_chain_e2e.py \
-            tests/test_security_auth.py \
-            tests/test_stream.py \
-            tests/test_clinical_rag.py \
-            tests/test_federated.py \
-            tests/test_fhir.py \
-            tests/test_persistence.py \
-            tests/test_depth_metrology.py \
-            tests/test_telemetry.py \
-            tests/test_voice_agent.py \
-            tests/test_crop_pipeline.py \
-            tests/test_wave3_clinical_safety.py \
-            tests/test_wave4_security_compliance.py \
-            tests/test_phase_a_safety_and_flows.py \
-            tests/test_phase_b_security_privacy.py \
-            tests/test_phase_c_cloud_4g_flows.py
+          pip install --no-cache-dir pip-audit
+          pip-audit -r requirements.txt || echo "::warning::pip-audit reported dependency advisories"
 
   postgres-integration:
     name: Backend PostgreSQL 16 Migrations & Main-Chain E2E
@@ -81,8 +70,8 @@ jobs:
       - name: Install CPU-only PyTorch & test dependencies
         run: |
           pip install --upgrade pip
-          pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.2.0,<2.7.0" "torchvision>=0.17.0,<0.22.0"
-          pip install -r requirements-dev.txt
+          pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.2.0,<2.11.0" "torchvision>=0.17.0,<0.26.0"
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements-dev.txt
       - name: Run Alembic upgrade head against real PostgreSQL 16
         env:
           DATABASE_URL: postgresql+asyncpg://heal6_ci:heal6_ci_password@localhost:5432/heal6_ci_db
@@ -90,10 +79,10 @@ jobs:
       - name: Run main clinical chain E2E against real PostgreSQL 16
         env:
           DATABASE_URL: postgresql+asyncpg://heal6_ci:heal6_ci_password@localhost:5432/heal6_ci_db
-        run: pytest -v --tb=short tests/test_main_chain_e2e.py tests/test_persistence.py tests/test_wave4_security_compliance.py tests/test_phase_b_security_privacy.py tests/test_phase_c_cloud_4g_flows.py
+        run: pytest -v --tb=short tests/test_main_chain_e2e.py tests/test_persistence.py tests/test_wave4_security_compliance.py tests/test_phase_b_security_privacy.py tests/test_phase_c_cloud_4g_flows.py tests/test_backend_deep_hardening.py tests/test_portal_devops_hardening.py
 
   doctor-portal:
-    name: Doctor Portal Build
+    name: Doctor Portal Build & Bundle Budget
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -105,8 +94,22 @@ jobs:
           node-version: "20"
           cache: npm
           cache-dependency-path: doctor_web_frontend/package-lock.json
-      - run: npm ci || npm install
+      - run: npm ci
       - run: npm run build
+      - name: Enforce Doctor Portal entry chunk size budget (< 550 KB)
+        run: |
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const dir = path.join(process.cwd(), "dist", "assets");
+            const files = fs.readdirSync(dir).filter(f => /^index-.*\.js$/.test(f));
+            if (files.length === 0) throw new Error("Missing dist/assets/index-*.js");
+            for (const f of files) {
+              const kb = fs.statSync(path.join(dir, f)).size / 1024;
+              console.log(`${f}: ${kb.toFixed(2)} KB`);
+              if (kb >= 550) throw new Error(`${f} exceeded 550 KB entry budget (${kb.toFixed(2)} KB)`);
+            }
+          '
 
   patient-web:
     name: Patient Web Lint & Build (with ONNX WASM)
@@ -121,7 +124,7 @@ jobs:
           node-version: "20"
           cache: npm
           cache-dependency-path: heal6-patient-app/package-lock.json
-      - run: npm ci || npm install
+      - run: npm ci
       - run: npm run lint
       - run: npm run build
       - name: Verify ONNX WASM binaries copied into dist/ort-wasm
@@ -140,17 +143,29 @@ jobs:
           node-version: "20"
           cache: npm
           cache-dependency-path: mobile/package-lock.json
-      - run: npm ci || npm install
+      - run: npm ci
       - run: npx tsc --noEmit
 
   docker-compose-validation:
-    name: Docker Compose & Container Config Validation
+    name: Docker Compose & Frontend Container Image Validation
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Validate docker-compose.yml schema
+      - name: Validate base & production docker-compose schemas
         env:
           JWT_SECRET_KEY: ci-dummy-secret-key-at-least-32-characters-long
           POSTGRES_PASSWORD: ci-dummy-pg-password
+          REDIS_PASSWORD: ci-dummy-redis-password
           HEAL6_DOCTOR_INVITE_CODE: ci-dummy-invite-code
-        run: docker compose config -q
+          DOCTOR_DOMAIN: doctor.ci.heal6.local
+          PATIENT_DOMAIN: patient.ci.heal6.local
+          ACME_EMAIL: ci@heal6.local
+          PUBLIC_BASE_URL: https://doctor.ci.heal6.local
+          CORS_ORIGINS: https://doctor.ci.heal6.local,https://patient.ci.heal6.local
+        run: |
+          docker compose config -q
+          docker compose -f docker-compose.yml -f docker-compose.prod.yml config -q
+      - name: Build Doctor Web & Patient Web Docker images
+        run: |
+          docker build -t heal6-doctor-web:ci ./doctor_web_frontend
+          docker build -t heal6-patient-app:ci ./heal6-patient-app

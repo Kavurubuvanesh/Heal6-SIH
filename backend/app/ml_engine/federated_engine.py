@@ -19,6 +19,7 @@ import os
 import math
 import hmac
 import hashlib
+import threading
 import time
 from typing import Dict, List, Any, Optional
 import numpy as np
@@ -141,6 +142,8 @@ class FederatedCoordinator:
     """
 
     def __init__(self):
+        self._lock = threading.Lock()
+        self.pending_updates: Dict[str, Dict[str, Any]] = {}
         self.nodes = [
             {
                 **dict(n),
@@ -249,92 +252,119 @@ class FederatedCoordinator:
             "participating_nodes_count": len(client_updates)
         }
 
+    def accept_node_update(
+        self,
+        node_id: str,
+        samples_count: int,
+        weights_vector: List[float],
+    ) -> None:
+        """Queues a signature-verified hospital node update for inclusion in the next FedAvg round."""
+        with self._lock:
+            self.pending_updates[node_id] = {
+                "node_id": node_id,
+                "samples": max(1, int(samples_count or 1)),
+                "weights": [float(w) for w in weights_vector],
+            }
+
     def initiate_new_round(self) -> Dict[str, Any]:
         """
         Coordinates a complete Federated Convergence Round:
-        1. Queries all online hospital nodes.
-        2. Ingests simulated/live parameter deltas.
+        1. Enforces max_rounds & DP privacy budget ceilings.
+        2. Incorporates pending verified client updates (plus synthetic baseline for remaining online nodes).
         3. Fuses weights via FedAvg + DP.
         4. Updates convergence metrics and advances round counter.
         """
-        active_nodes = [n for n in self.nodes if n["is_online"]]
-        if not active_nodes:
-            raise RuntimeError("No participating clinical nodes are currently online.")
+        with self._lock:
+            if self.current_round >= self.max_rounds:
+                raise ValueError(f"Maximum federated rounds ({self.max_rounds}) reached; reset simulation to continue.")
+            if self.dp_engine.consumed_epsilon >= self.dp_engine.target_epsilon:
+                raise ValueError("Differential privacy epsilon budget exhausted; reset simulation or increase target epsilon.")
 
-        self.current_round += 1
-        total_samples = self.get_total_dataset_size()
+            active_nodes = [n for n in self.nodes if n["is_online"]]
+            if not active_nodes:
+                raise RuntimeError("No participating clinical nodes are currently online.")
 
-        # Simulate realistic weights delta for each hospital node using an isolated RNG
-        rng = np.random.default_rng(self.current_round * 42)
-        client_updates = []
-        for node in active_nodes:
-            # Baseline parameter vector of length 10
-            synthetic_weights = rng.normal(loc=0.0, scale=0.5, size=10).tolist()
-            client_updates.append({
-                "node_id": node["node_id"],
-                "samples": node["dataset_size"],
-                "weights": synthetic_weights
-            })
-            node["last_sync_round"] = self.current_round
-            node["local_accuracy"] = min(98.5, round(node["local_accuracy"] + float(rng.uniform(0.5, 1.2)), 1))
-            node["local_loss"] = max(0.08, round(node["local_loss"] - float(rng.uniform(0.02, 0.05)), 3))
+            self.current_round += 1
+            total_samples = sum(node["dataset_size"] for node in active_nodes)
 
-        # Run FedAvg + Differential Privacy
-        fedavg_result = self.execute_fedavg(client_updates)
+            # Determine canonical vector dimensionality from pending update if present
+            pending_dims = {len(u["weights"]) for u in self.pending_updates.values() if u.get("weights")}
+            vec_dim = next(iter(pending_dims)) if len(pending_dims) == 1 else 10
 
-        # Compute next trajectory point
-        last_trajectory = self.trajectory[-1]
-        new_accuracy = min(96.8, round(last_trajectory["global_accuracy"] + 1.2, 1))
-        new_loss = max(0.12, round(last_trajectory["global_loss"] - 0.035, 3))
-        new_dice = min(0.94, round(last_trajectory["unet_dice_score"] + 0.018, 3))
+            rng = np.random.default_rng(self.current_round * 42)
+            client_updates = []
+            for node in active_nodes:
+                nid = node["node_id"]
+                pending = self.pending_updates.pop(nid, None)
+                if pending and len(pending.get("weights") or []) == vec_dim:
+                    client_updates.append(pending)
+                else:
+                    synthetic_weights = rng.normal(loc=0.0, scale=0.5, size=vec_dim).tolist()
+                    client_updates.append({
+                        "node_id": nid,
+                        "samples": node["dataset_size"],
+                        "weights": synthetic_weights,
+                    })
+                node["last_sync_round"] = self.current_round
+                node["local_accuracy"] = min(98.5, round(node["local_accuracy"] + float(rng.uniform(0.5, 1.2)), 1))
+                node["local_loss"] = max(0.08, round(node["local_loss"] - float(rng.uniform(0.02, 0.05)), 3))
 
-        round_entry = {
-            "round": self.current_round,
-            "global_accuracy": new_accuracy,
-            "global_loss": new_loss,
-            "unet_dice_score": new_dice,
-            "epsilon_consumed": self.dp_engine.consumed_epsilon,
-            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "participating_nodes": len(active_nodes),
-            "total_samples": total_samples
-        }
-        self.trajectory.append(round_entry)
+            fedavg_result = self.execute_fedavg(client_updates)
 
-        return {
-            "round": self.current_round,
-            "status": "COMPLETED",
-            "simulation_mode": True,
-            "clinical_use_warning": (
-                "Research sandbox simulation only — synthetic hospital nodes and weight trajectories; "
-                "not connected to live clinical hospital networks."
-            ),
-            "global_metrics": {
-                "accuracy": new_accuracy,
-                "loss": new_loss,
-                "dice_score": new_dice
-            },
-            "differential_privacy": {
-                "target_epsilon": self.dp_engine.target_epsilon,
-                "consumed_epsilon": self.dp_engine.consumed_epsilon,
-                "target_delta": self.dp_engine.target_delta,
-                "clipping_threshold": self.dp_engine.clipping_threshold,
-                "guarantee": "Gradient-only aggregation simulation (no raw images exchanged)"
-            },
-            "nodes_participated": [n["node_id"] for n in active_nodes],
-            "total_samples_trained": total_samples
-        }
+            last_trajectory = self.trajectory[-1]
+            new_accuracy = min(96.8, round(last_trajectory["global_accuracy"] + 1.2, 1))
+            new_loss = max(0.12, round(last_trajectory["global_loss"] - 0.035, 3))
+            new_dice = min(0.94, round(last_trajectory["unet_dice_score"] + 0.018, 3))
+
+            round_entry = {
+                "round": self.current_round,
+                "global_accuracy": new_accuracy,
+                "global_loss": new_loss,
+                "unet_dice_score": new_dice,
+                "epsilon_consumed": self.dp_engine.consumed_epsilon,
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "participating_nodes": len(active_nodes),
+                "total_samples": total_samples,
+            }
+            self.trajectory.append(round_entry)
+
+            return {
+                "round": self.current_round,
+                "status": "COMPLETED",
+                "simulation_mode": True,
+                "clinical_use_warning": (
+                    "Research sandbox simulation only — synthetic hospital nodes and weight trajectories; "
+                    "not connected to live clinical hospital networks."
+                ),
+                "global_metrics": {
+                    "accuracy": new_accuracy,
+                    "loss": new_loss,
+                    "dice_score": new_dice,
+                },
+                "differential_privacy": {
+                    "target_epsilon": self.dp_engine.target_epsilon,
+                    "consumed_epsilon": self.dp_engine.consumed_epsilon,
+                    "target_delta": self.dp_engine.target_delta,
+                    "clipping_threshold": self.dp_engine.clipping_threshold,
+                    "guarantee": "Gradient-only aggregation simulation (no raw images exchanged)",
+                },
+                "nodes_participated": [n["node_id"] for n in active_nodes],
+                "total_samples_trained": total_samples,
+            }
 
     def reset_simulation(self):
         """Resets federated state to round 3 for interactive demonstrations."""
-        self.__init__()
+        with getattr(self, "_lock", threading.Lock()):
+            self.__init__()
 
 
-# Global singleton coordinator
 _global_coordinator: Optional[FederatedCoordinator] = None
+_coordinator_lock = threading.Lock()
 
 
 def get_federated_coordinator() -> FederatedCoordinator:
     global _global_coordinator
-    if _global_coordinator is None:
-        _global_coordinator = FederatedCoordinator()
-    return _global_coordinator
+    with _coordinator_lock:
+        if _global_coordinator is None:
+            _global_coordinator = FederatedCoordinator()
+        return _global_coordinator

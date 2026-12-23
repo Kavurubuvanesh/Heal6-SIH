@@ -89,6 +89,8 @@ async def init_db():
     safe and idempotent across SQLite and PostgreSQL.
     """
     async with engine.begin() as conn:
+        if conn.dialect.name == "postgresql":
+            await conn.execute(text("SELECT pg_advisory_xact_lock(64206421)"))
         await conn.run_sync(Base.metadata.create_all)
         migrations = [
             ("review_status", "TEXT DEFAULT 'Reviewed & Prescribed'"),
@@ -103,6 +105,12 @@ async def init_db():
             for col, col_type in migrations:
                 if col not in existing_cols:
                     await conn.exec_driver_sql(f"ALTER TABLE physician_validations ADD COLUMN {col} {col_type};")
+
+            p_res = await conn.exec_driver_sql("PRAGMA table_info(patients);")
+            p_cols = {row[1] for row in p_res.fetchall()}
+            if "clinic_id" not in p_cols:
+                await conn.exec_driver_sql("ALTER TABLE patients ADD COLUMN clinic_id VARCHAR(64) NOT NULL DEFAULT 'default-clinic';")
+            await conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_patients_clinic_id ON patients (clinic_id);")
         else:
             for col, col_type in migrations:
                 try:
@@ -112,3 +120,13 @@ async def init_db():
                         )
                 except Exception:
                     pass
+            try:
+                async with conn.begin_nested():
+                    await conn.exec_driver_sql(
+                        "ALTER TABLE patients ADD COLUMN IF NOT EXISTS clinic_id VARCHAR(64) NOT NULL DEFAULT 'default-clinic';"
+                    )
+                    await conn.exec_driver_sql(
+                        "CREATE INDEX IF NOT EXISTS ix_patients_clinic_id ON patients (clinic_id);"
+                    )
+            except Exception:
+                pass

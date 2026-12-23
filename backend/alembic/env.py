@@ -36,12 +36,22 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
-    from sqlalchemy import create_engine as _create_sync_engine
+    from sqlalchemy import create_engine as _create_sync_engine, text as sa_text
     connectable = _create_sync_engine(_alembic_url, poolclass=pool.NullPool)
     with connectable.connect() as connection:
-        context.configure(connection=connection, target_metadata=target_metadata)
-        with context.begin_transaction():
-            context.run_migrations()
+        is_pg = connection.dialect.name == "postgresql"
+        if is_pg:
+            connection.execute(sa_text("SELECT pg_advisory_lock(72461001)"))
+        try:
+            context.configure(connection=connection, target_metadata=target_metadata)
+            with context.begin_transaction():
+                context.run_migrations()
+        finally:
+            if is_pg:
+                try:
+                    connection.execute(sa_text("SELECT pg_advisory_unlock(72461001)"))
+                except Exception:
+                    pass
 
 
 if context.is_offline_mode():

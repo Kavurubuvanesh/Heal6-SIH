@@ -4,6 +4,9 @@
  * re-verification, and clinic booking remain strictly authorized to this patient's own case.
  */
 const getApiBaseUrl = () => {
+  if (typeof window !== 'undefined' && window.__HEAL6_CONFIG__?.apiUrl) {
+    return String(window.__HEAL6_CONFIG__.apiUrl).trim().replace(/\/+$/, '')
+  }
   const envUrl = (import.meta.env.VITE_API_URL ?? '').trim().replace(/\/+$/, '')
   if (envUrl) {
     return envUrl
@@ -578,19 +581,22 @@ export const cancelPatientAppointment = async (appointmentId) => {
   return await response.json();
 };
 
-export const reschedulePatientAppointment = async (appointmentId, { preferredDate, preferredTime, notes = '' }) => {
+export const reschedulePatientAppointment = async (appointmentId, { preferredDate, preferredTime, notes }) => {
   const token = getPatientSessionToken();
   const headers = { 'Content-Type': 'application/json' };
   if (token) headers['Authorization'] = `Bearer ${token}`;
+  const bodyObj = {
+    preferred_date: preferredDate,
+    preferred_time: preferredTime,
+    status: 'RESCHEDULED',
+  };
+  if (notes !== undefined) {
+    bodyObj.notes = notes;
+  }
   const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/appointments/${encodeURIComponent(appointmentId)}`, {
     method: 'PATCH',
     headers,
-    body: JSON.stringify({
-      preferred_date: preferredDate,
-      preferred_time: preferredTime,
-      notes,
-      status: 'RESCHEDULED',
-    }),
+    body: JSON.stringify(bodyObj),
   }, 15000);
   if (!response.ok) {
     throw new Error(await extractJsonError(response, `Could not reschedule appointment (HTTP ${response.status})`));

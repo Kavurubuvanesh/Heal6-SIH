@@ -58,27 +58,27 @@ class SinbadEngine:
         return has_infection, is_large
 
     def _determine_prognosis(self, score: int) -> Dict[str, Any]:
-        """Maps standard SINBAD scores to clinical outcomes and triage codes."""
+        """Maps standard SINBAD scores to clinical outcomes aligned with clinical_triage.py."""
         if score <= 1:
             return {
                 "triage": TriageLevel.ROUTINE,
                 "healing_probability": "85-95%",
-                "est_healing_time_weeks": "4-8",
-                "action": "Standard offloading and debridement."
+                "est_healing_time_weeks": "3 - 4",
+                "action": "Continue preventive foot care & routine surveillance."
             }
         elif score <= 3:
             return {
                 "triage": TriageLevel.URGENT,
-                "healing_probability": "50-60%",
-                "est_healing_time_weeks": "12-16",
-                "action": "Multidisciplinary team intervention. Vascular and infectious disease consults recommended."
+                "healing_probability": "50-65%",
+                "est_healing_time_weeks": "8 - 12",
+                "action": "Moderate diabetic foot risk — offloading footwear & podiatry clinic review within 7 days."
             }
         else:
             return {
                 "triage": TriageLevel.EMERGENCY,
-                "healing_probability": "< 30%",
-                "est_healing_time_weeks": "24+",
-                "action": "Immediate hospitalization. High risk of major amputation. Aggressive surgical intervention required."
+                "healing_probability": "< 35%",
+                "est_healing_time_weeks": "20 - 28",
+                "action": "Urgent surgical/vascular specialist escalation required within 24-48 hours."
             }
 
     def generate_report(self) -> Dict[str, Any]:

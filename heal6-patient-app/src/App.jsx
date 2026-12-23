@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react'
+import { motion } from 'framer-motion'
 import TopActionBar from './components/TopActionBar'
 import PatientHeader from './components/PatientHeader'
 import EmergencyAlert from './components/EmergencyAlert'
@@ -12,9 +13,13 @@ import AppointmentModal from './components/AppointmentModal'
 import ReverifyModal from './components/ReverifyModal'
 import ToolkitModal from './components/ToolkitModal'
 import ScannerCropperModal from './components/ScannerCropperModal'
+import ClinicalSelect from './components/ClinicalSelect'
 import LegalPagesView from './components/LegalPagesView'
+import CustomCursor from './components/CustomCursor'
+import { FluidModal, FluidTabs, MetricBadge } from './components/fluid'
+import { FLUID_SPRING, FLUID_TAP_SUBTLE } from './theme/fluidTokens'
 import { isLegalRoute } from './utils/legalRoutes'
-import { CloudArrowUp, Camera, Crop, Key, Copy, Check, SignIn, X } from '@phosphor-icons/react'
+import { CloudArrowUp, Camera, Crop, Key, Copy, Check, SignIn, X, ShieldCheck } from '@phosphor-icons/react'
 
 import {
   submitPatientDiagnostic,
@@ -49,7 +54,8 @@ import {
   syncPendingAssessmentsToCloud,
   registerAutoSync,
   purgeSyncedOfflineRecords,
-  clearAllOfflineAssessments
+  clearAllOfflineAssessments,
+  clearOfflineAssessmentsForOtherOwners
 } from "./services/offlineStorage"
 
 export default function App() {
@@ -157,16 +163,62 @@ export default function App() {
   const [cloudUploadError, setCloudUploadError] = useState('')
   const [inlineNotice, setInlineNotice] = useState(null) // { type: 'info' | 'error' | 'success', text: string }
   const submitAbortRef = useRef(null)
+  const activeOwnerKey = webAccountUser?.id ? `user:${webAccountUser.id}` : 'walkin'
+  const activeOwnerKeyRef = useRef(activeOwnerKey)
+  useEffect(() => {
+    activeOwnerKeyRef.current = activeOwnerKey
+    getPendingSyncCount(activeOwnerKey).then(setPendingSyncCount).catch(() => {})
+  }, [activeOwnerKey])
+
+  const normalizeDiabetesOption = (raw) => {
+    const val = String(raw || '').trim()
+    if (!val) return ''
+    const low = val.toLowerCase()
+    if (low === 'type 2' || low === 'type 2 dm' || low === 'type ii' || low.includes('type 2') || low.includes('type ii')) {
+      return 'Type 2 Diabetes'
+    }
+    if (low === 'type 1' || low === 'type 1 dm' || low === 'type i' || low.includes('type 1') || low.includes('type i')) {
+      return 'Type 1 Diabetes'
+    }
+    if (low.includes('gestational')) return 'Gestational Diabetes'
+    if (low.includes('prediabetes') || low.includes('pre-diabetes')) return 'Prediabetes'
+    if (low === 'none' || low.includes('not sure') || low.includes('not recorded') || low === 'n/a') {
+      return 'None / Not Sure'
+    }
+    return val
+  }
+
+  const resolvePatientScanId = () => {
+    if (webAccountUser?.id) {
+      const canonical =
+        accountReports?.[0]?.patientIdentifier ||
+        webAccountUser.patientId ||
+        `PT-${webAccountUser.id}`
+      sessionStorage.setItem('heal6_web_patient_id', canonical)
+      return canonical
+    }
+    let existingId = sessionStorage.getItem('heal6_web_patient_id')
+    if (!existingId) {
+      const randHex =
+        typeof crypto !== 'undefined' && crypto.randomUUID
+          ? crypto.randomUUID().replace(/-/g, '').slice(0, 8).toUpperCase()
+          : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`.slice(-8).toUpperCase()
+      existingId = `PAT-${randHex}`
+      sessionStorage.setItem('heal6_web_patient_id', existingId)
+    }
+    return existingId
+  }
 
   const applyProfilePrefill = (prof) => {
     if (!prof || typeof prof !== 'object') return
+    const mappedDm = normalizeDiabetesOption(prof.diabetesType)
     setFormData((prev) => ({
       ...prev,
       name: prof.name && String(prof.name).trim() ? String(prof.name).trim() : prev.name,
       age: prof.age !== undefined && prof.age !== null && String(prof.age).trim() ? String(prof.age).trim() : prev.age,
       gender: prof.gender && String(prof.gender).trim() ? String(prof.gender).trim() : prev.gender,
-      diabetesType: prof.diabetesType && String(prof.diabetesType).trim() ? String(prof.diabetesType).trim() : prev.diabetesType,
-      hba1c: prof.hba1c && String(prof.hba1c).trim() ? String(prof.hba1c).trim() : prev.hba1c,
+      diabetesType: mappedDm || prev.diabetesType,
+      hba1c: prof.hba1c && String(prof.hba1c).trim() && !['not recorded', 'n/a', 'none'].includes(String(prof.hba1c).trim().toLowerCase()) ? String(prof.hba1c).trim() : prev.hba1c,
     }))
   }
 
@@ -237,17 +289,21 @@ export default function App() {
   // --- INITIALIZE OFFLINE SYNC & LISTENERS (Edge AI is strictly lazy-loaded only when offline) ---
   useEffect(() => {
     purgeSyncedOfflineRecords().catch(() => {})
-    getPendingSyncCount().then(setPendingSyncCount).catch(console.warn)
+    getPendingSyncCount(activeOwnerKeyRef.current).then(setPendingSyncCount).catch(console.warn)
 
     const handleOnline = () => setIsOnline(true)
     const handleOffline = () => setIsOnline(false)
     window.addEventListener('online', handleOnline)
     window.addEventListener('offline', handleOffline)
 
-    const unregisterAutoSync = registerAutoSync(submitPatientDiagnostic, (syncRes) => {
-      promoteSyncedCloudReport(syncRes)
-      getPendingSyncCount().then(setPendingSyncCount)
-    })
+    const unregisterAutoSync = registerAutoSync(
+      submitPatientDiagnostic,
+      (syncRes) => {
+        promoteSyncedCloudReport(syncRes)
+        getPendingSyncCount(activeOwnerKeyRef.current).then(setPendingSyncCount)
+      },
+      () => activeOwnerKeyRef.current
+    )
 
     return () => {
       window.removeEventListener('online', handleOnline)
@@ -263,9 +319,9 @@ export default function App() {
     }
     setIsSyncing(true)
     try {
-      const res = await syncPendingAssessmentsToCloud(submitPatientDiagnostic)
+      const res = await syncPendingAssessmentsToCloud(submitPatientDiagnostic, activeOwnerKeyRef.current)
       promoteSyncedCloudReport(res)
-      const remaining = await getPendingSyncCount()
+      const remaining = await getPendingSyncCount(activeOwnerKeyRef.current)
       setPendingSyncCount(remaining)
       showNotice('success', `Cloud sync complete: ${res.synced} of ${res.count} screening(s) transmitted.`)
     } catch (err) {
@@ -377,6 +433,9 @@ export default function App() {
     setRecoveryBusy(true)
     try {
       const recovered = await lookupWalkinReport(lookupReportNo, lookupCodeInput)
+      await clearOfflineAssessmentsForOtherOwners('walkin')
+      activeOwnerKeyRef.current = 'walkin'
+      setPendingSyncCount(await getPendingSyncCount('walkin').catch(() => 0))
       // Walk-in recovery mints a walk-in token; clear stale registered account banner so tokens never desync
       setWebAccountUser(null)
       setAccountReports([])
@@ -401,6 +460,10 @@ export default function App() {
     setRecoveryBusy(true)
     try {
       const authRes = await loginPatientAccount(loginEmail, loginPassword)
+      const nextOwner = authRes.user?.id ? `user:${authRes.user.id}` : 'walkin'
+      await clearOfflineAssessmentsForOtherOwners(nextOwner)
+      activeOwnerKeyRef.current = nextOwner
+      setPendingSyncCount(await getPendingSyncCount(nextOwner).catch(() => 0))
       // Clear any previous walk-in tab ID so signed-in account never hits 403 claim mismatch
       sessionStorage.removeItem('heal6_web_patient_id')
       setWebAccountUser(authRes.user || null)
@@ -446,6 +509,10 @@ export default function App() {
         password: signupPassword,
         consentAccepted: signupConsent,
       })
+      const nextOwner = authRes.user?.id ? `user:${authRes.user.id}` : 'walkin'
+      await clearOfflineAssessmentsForOtherOwners(nextOwner)
+      activeOwnerKeyRef.current = nextOwner
+      setPendingSyncCount(await getPendingSyncCount(nextOwner).catch(() => 0))
       sessionStorage.removeItem('heal6_web_patient_id')
       setWebAccountUser(authRes.user || null)
       setSignupPassword('')
@@ -472,6 +539,14 @@ export default function App() {
     setRecoveryBusy(true)
     try {
       const res = await requestPatientPasswordReset(resetEmail)
+      if (res?.emailDelivered === false && !res?.devResetCode) {
+        setRecoveryError(
+          res?.message ||
+            'Email delivery is not yet configured on this server. Please contact your clinic administrator for password recovery.'
+        )
+        setResetStep('request')
+        return
+      }
       const hint = res?.devResetCode ? ` (Dev code: ${res.devResetCode})` : ''
       setRecoveryInfo((res?.message || 'Verification code sent if the account exists.') + hint)
       setResetStep('confirm')
@@ -575,28 +650,61 @@ export default function App() {
     const nextScore = typeof review.finalScore === 'number'
       ? review.finalScore
       : (prev?.calculatedSinbad ?? prev?.sinbadBreakdown?.totalScore ?? 0)
-    const nextCategory =
-      nextScore >= 4
-        ? 'URGENT_ATTENTION'
-        : nextScore >= 2
-          ? 'ATTENTION_RECOMMENDED'
-          : 'LOW_CONCERN'
-    const nextRecommendation =
-      nextScore >= 4
-        ? 'Urgent physician-verified diabetic foot escalation. Arrange immediate specialist / vascular evaluation per your care directives.'
-        : nextScore >= 2
-          ? 'Physician-verified moderate foot risk. Follow prescribed dressings, strict offloading, and attend scheduled podiatry follow-up.'
-          : 'Physician-verified low current foot risk. Continue preventive foot hygiene, protective footwear, and routine glycemic monitoring.'
+    const reviewTierUpper = String(review.triageLevel || '').toUpperCase()
+    const isHighVerified =
+      review.triageCategory === 'URGENT_ATTENTION' ||
+      nextScore >= 4 ||
+      /CRITICAL|URGENT|HIGH/.test(reviewTierUpper)
+    const isModVerified =
+      !isHighVerified && (
+        review.triageCategory === 'ATTENTION_RECOMMENDED' ||
+        nextScore >= 2 ||
+        reviewTierUpper.includes('MODERATE')
+      )
+    const nextCategory = isHighVerified
+      ? 'URGENT_ATTENTION'
+      : isModVerified
+        ? 'ATTENTION_RECOMMENDED'
+        : 'LOW_CONCERN'
+    const nextRecommendation = isHighVerified
+      ? 'Urgent physician-verified diabetic foot escalation. Arrange immediate specialist / vascular evaluation per your care directives.'
+      : isModVerified
+        ? 'Physician-verified moderate foot risk. Follow prescribed dressings, strict offloading, and attend scheduled podiatry follow-up.'
+        : 'Physician-verified low current foot risk. Continue preventive foot hygiene, protective footwear, and routine glycemic monitoring.'
     const nextDeadline =
       review.followUpDate
         ? `Scheduled clinical follow-up on ${review.followUpDate} (follow physician directives below).`
-        : nextScore >= 4
+        : isHighVerified
           ? 'Urgent Specialist / Vascular Evaluation Required (24-48 Hours).'
-          : nextScore >= 2
+          : isModVerified
             ? 'Follow-Up Podiatry Consultation Recommended within 7 Days.'
             : 'Continue Preventive Self-Care & Routine Diabetic Check-Ups.'
     const nextPrescriptions = Array.isArray(review.prescriptions) ? review.prescriptions : []
     const nextNotes = typeof review.doctorNotes === 'string' ? review.doctorNotes.trim() : ''
+    const prevAiDiag = prev?.aiDiagnostics || prev?.ai_diagnostics || {}
+    const clearedUlcer = Boolean(review.doctorClearedUlcer)
+    const confirmedOverride = Boolean(review.doctorConfirmedUlcerOverride)
+    const nextAiDiag = {
+      ...prevAiDiag,
+      doctorVerified: true,
+      doctorClearedUlcer: clearedUlcer,
+      doctorConfirmedUlcerOverride: confirmedOverride,
+      ...(review.doctorOverrideSummary ? { doctorOverrideSummary: review.doctorOverrideSummary } : {}),
+      ...(review.task1Classification ? { task1Classification: review.task1Classification } : {}),
+      ...(clearedUlcer
+        ? {
+            woundDetected: false,
+            calculatedAreaCm2: 0,
+            woundAreaCm2: 0,
+            maskImageBase64: '',
+            croppedImageBase64: '',
+            croppedMaskBase64: '',
+            tissueBreakdown: { granulation: 0, slough: 0, necrotic: 0 },
+          }
+        : confirmedOverride
+          ? { woundDetected: true }
+          : (typeof review.woundDetected === 'boolean' ? { woundDetected: review.woundDetected } : {})),
+    }
 
     return {
       ...prev,
@@ -608,6 +716,16 @@ export default function App() {
       riskLevel: review.triageLevel || prev?.riskLevel,
       triageColor: review.triageColor || prev?.triageColor,
       healingEstimateWeeks: review.healingEstimateWeeks || prev?.healingEstimateWeeks,
+      ...(clearedUlcer
+        ? {
+            woundAreaCm2: 0,
+            aiMaskImage: '',
+            tissue_granulation_percent: 0,
+            tissue_slough_percent: 0,
+            tissue_necrotic_percent: 0,
+          }
+        : {}),
+      aiDiagnostics: nextAiDiag,
       sinbadBreakdown: {
         ...(prev?.sinbadBreakdown || {}),
         totalScore: nextScore,
@@ -702,7 +820,7 @@ export default function App() {
     setAppointmentsList((prev) =>
       prev.map((a) =>
         a.id === rawId || a.rawId === rawId
-          ? { ...a, preferredDate: nextDate, preferredTime: nextTime, timeText: nextTimeText, notes: updated?.notes ?? notes, status: nextStatus }
+          ? { ...a, preferredDate: nextDate, preferredTime: nextTime, timeText: nextTimeText, notes: updated?.notes ?? (notes !== undefined ? notes : a.notes), status: nextStatus }
           : a
       )
     )
@@ -859,14 +977,37 @@ export default function App() {
           }
         }
 
+    const isHindfootBool = Boolean(formData.isHindfoot)
+    const isIschemiaBool = Boolean(formData.hasIschemia)
+    const isNeuropathyBool = Boolean(formData.hasNeuropathy)
+    const isInfectionBool = Boolean(formData.hasInfection)
+    const isDeepBool = Boolean(formData.isDeep)
+    const rawSb = aiReport?.sinbadBreakdown || {}
+    const hasVerifiedUlcer = currentArea > 0 || (isVerified && (
+      Number(rawSb.areaScore || 0) === 1 ||
+      Number(rawSb.depthScore || 0) === 1 ||
+      Number(rawSb.siteScore || 0) === 1 ||
+      Number(rawSb.infectionScore || 0) === 1
+    ))
+
     const sectionRefs = [
       { reference: reportUrn, display: "DiagnosticReport" },
       { reference: areaUrn, display: "Wound Area" },
       { reference: sinbadUrn, display: "SINBAD Total Score" }
     ]
-    if (currentArea > 0) {
+    if (hasVerifiedUlcer) {
       sectionRefs.push({ reference: condUrn, display: "Diabetic Foot Ulcer Condition" })
     }
+
+    const dmTypeClean = String(formData.diabetesType || '').trim()
+    const dmExt = dmTypeClean && !['not recorded', 'none', 'unknown', 'n/a'].includes(dmTypeClean.toLowerCase())
+      ? [{ url: "https://heal6.health/identifiers/diabetes-type", valueString: dmTypeClean }]
+      : []
+    const hba1cClean = String(formData.hba1c || aiReport?.profile?.hba1c || '').trim()
+    const hba1cExt = hba1cClean && !['not recorded', 'none', 'unknown', 'n/a'].includes(hba1cClean.toLowerCase())
+      ? [{ url: "https://heal6.health/identifiers/hba1c", valueString: hba1cClean }]
+      : []
+    const patientExtensions = [...dmExt, ...hba1cExt]
 
     const entries = [
       {
@@ -898,13 +1039,13 @@ export default function App() {
           id: currentId,
           name: [{ text: formData.name || "Walk-In Patient" }],
           gender: normalizeFhirGender(formData.gender),
-          extension: [{ url: "https://heal6.health/fhir/StructureDefinition/diabetes-type", valueString: formData.diabetesType }]
+          ...(patientExtensions.length > 0 ? { extension: patientExtensions } : {})
         }
       },
       authorEntry
     ]
 
-    if (currentArea > 0) {
+    if (hasVerifiedUlcer) {
       entries.push({
         fullUrl: condUrn,
         resource: {
@@ -930,6 +1071,15 @@ export default function App() {
     const examCategory = [{
       coding: [{ system: "http://terminology.hl7.org/CodeSystem/observation-category", code: "exam", display: "Exam" }]
     }]
+
+    const sinbadComponents = [
+      { code: { text: "Site (Hindfoot=1, Forefoot=0)" }, valueInteger: Number(rawSb.siteScore ?? (hasVerifiedUlcer && isHindfootBool ? 1 : 0)) },
+      { code: { text: "Ischemia (Reduced=1, Normal=0)" }, valueInteger: Number(rawSb.ischemiaScore ?? (isIschemiaBool ? 1 : 0)) },
+      { code: { text: "Neuropathy (Loss=1, Intact=0)" }, valueInteger: Number(rawSb.neuropathyScore ?? (isNeuropathyBool ? 1 : 0)) },
+      { code: { text: "Bacterial Infection (Present=1, None=0)" }, valueInteger: Number(rawSb.infectionScore ?? (isInfectionBool ? 1 : 0)) },
+      { code: { text: "Area >= 1cm2 (Yes=1, No=0)" }, valueInteger: Number(rawSb.areaScore ?? (!patientData.areaIsUncalibrated && currentArea >= 1.0 ? 1 : 0)) },
+      { code: { text: "Depth to Bone/Capsule (Yes=1, No=0)" }, valueInteger: Number(rawSb.depthScore ?? (hasVerifiedUlcer && isDeepBool ? 1 : 0)) },
+    ]
 
     entries.push(
       {
@@ -970,7 +1120,8 @@ export default function App() {
           },
           subject: { reference: patientUrn },
           effectiveDateTime: nowIso,
-          valueInteger: sinbadScore
+          valueInteger: sinbadScore,
+          component: sinbadComponents
         }
       },
       {
@@ -979,6 +1130,9 @@ export default function App() {
           resourceType: "DiagnosticReport",
           id: `report-${currentId}`,
           status: fhirStatus,
+          category: [{
+            coding: [{ system: "http://terminology.hl7.org/CodeSystem/v2-0074", code: "OTH", display: "Other (Clinical Wound Assessment)" }]
+          }],
           code: {
             coding: [{ system: "http://loinc.org", code: "39135-9", display: "Wound assessment" }]
           },
@@ -1012,19 +1166,11 @@ export default function App() {
     setCloudUploadError('')
     setAppState('analyzing')
     setAnalyzingStatus("Running on-device preliminary screening & queueing for clinic sync...")
-    let generatedPatientId = sessionStorage.getItem('heal6_web_patient_id')
-    if (!generatedPatientId) {
-      const randHex =
-        typeof crypto !== 'undefined' && crypto.randomUUID
-          ? crypto.randomUUID().replace(/-/g, '').slice(0, 8).toUpperCase()
-          : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`.slice(-8).toUpperCase()
-      generatedPatientId = `PAT-${randHex}`
-      sessionStorage.setItem('heal6_web_patient_id', generatedPatientId)
-    }
+    const generatedPatientId = resolvePatientScanId()
     try {
-      const edgeImageSource = cropData && imagePreview ? imagePreview : imageFile
       const edgeResult = await runEdgeInference({
-        imageSource: edgeImageSource,
+        imageSource: imageFile,
+        cropData,
         isHindfoot: formData.isHindfoot,
         hasIschemia: formData.hasIschemia,
         hasNeuropathy: formData.hasNeuropathy,
@@ -1034,11 +1180,12 @@ export default function App() {
         patientAge: formData.age,
         patientGender: formData.gender,
         diabetesType: formData.diabetesType,
+        hba1c: formData.hba1c || '',
         patientId: generatedPatientId,
         onProgress: (msg) => setAnalyzingStatus(typeof msg === 'string' ? msg : (msg?.message || 'Running on-device screening...'))
       })
-      await saveOfflineAssessment(edgeResult, imageFile, cropData)
-      const updatedCount = await getPendingSyncCount()
+      await saveOfflineAssessment(edgeResult, imageFile, cropData, activeOwnerKeyRef.current)
+      const updatedCount = await getPendingSyncCount(activeOwnerKeyRef.current)
       setPendingSyncCount(updatedCount)
       setAiReport(edgeResult)
       setReportMetadata({
@@ -1054,6 +1201,7 @@ export default function App() {
           (formData.isHindfoot ? 1 : 0) +
           (formData.hasIschemia ? 1 : 0) +
           (formData.hasNeuropathy ? 1 : 0) +
+          (formData.hasInfection ? 1 : 0) +
           (formData.isDeep ? 1 : 0)
         const queuedRecord = {
           isOfflineEdge: true,
@@ -1064,10 +1212,15 @@ export default function App() {
           patientAge: Number(formData.age) || 0,
           patientGender: formData.gender,
           diabetesType: formData.diabetesType,
+          hba1c: formData.hba1c || 'Not recorded',
+          hasInfection: Boolean(formData.hasInfection),
+          consentAccepted: Boolean(consentAccepted),
           locationLabel: formData.isHindfoot ? 'Right Plantar Hindfoot / Heel' : 'Forefoot / Plantar',
           siteScore: formData.isHindfoot ? 1 : 0,
           ischemiaScore: formData.hasIschemia ? 1 : 0,
           neuropathyScore: formData.hasNeuropathy ? 1 : 0,
+          infectionScore: formData.hasInfection ? 1 : 0,
+          bacterialScore: formData.hasInfection ? 1 : 0,
           depthScore: formData.isDeep ? 1 : 0,
           calculatedSinbad: queuedChecklistScore,
           woundAreaCm2: 0.0,
@@ -1084,8 +1237,8 @@ export default function App() {
             medications: []
           }
         }
-        await saveOfflineAssessment(queuedRecord, imageFile, cropData)
-        const updatedCount = await getPendingSyncCount()
+        await saveOfflineAssessment(queuedRecord, imageFile, cropData, activeOwnerKeyRef.current)
+        const updatedCount = await getPendingSyncCount(activeOwnerKeyRef.current)
         setPendingSyncCount(updatedCount)
         setAiReport(queuedRecord)
         setReportMetadata({
@@ -1119,16 +1272,8 @@ export default function App() {
 
     setAppState('analyzing')
 
-    // Per-tab sessionStorage ID (prevents shared clinic kiosks from merging Patient A & Patient B!)
-    let generatedPatientId = sessionStorage.getItem('heal6_web_patient_id')
-    if (!generatedPatientId) {
-      const randHex =
-        typeof crypto !== 'undefined' && crypto.randomUUID
-          ? crypto.randomUUID().replace(/-/g, '').slice(0, 8).toUpperCase()
-          : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`.slice(-8).toUpperCase()
-      generatedPatientId = `PAT-${randHex}`
-      sessionStorage.setItem('heal6_web_patient_id', generatedPatientId)
-    }
+    // Canonical ID for signed-in users; per-tab sessionStorage ID for anonymous walk-in kiosks
+    const generatedPatientId = resolvePatientScanId()
     const shouldUseEdge = !isOnline
 
     if (shouldUseEdge) {
@@ -1309,6 +1454,7 @@ export default function App() {
     reportDate: reportMetadata.date,
     originalImage: aiReport?.isOfflineEdge ? (imagePreview || aiReport?.originalImage || null) : (aiReport?.originalImage || imagePreview || null),
     isOfflineEdge: aiReport?.isOfflineEdge || false,
+    queuedWithoutEdgeAi: Boolean(aiReport?.queuedWithoutEdgeAi),
 
     aiMaskImage: (() => {
       const rawMask =
@@ -1347,7 +1493,9 @@ export default function App() {
         : "Pending Physician Review"),
     reviewStatus: aiReport?.verifiedByDoctor
       ? (aiReport?.reviewStatus || "Verified by Physician")
-      : (aiReport?.isOfflineEdge ? "Edge Calculated (Offline Queue)" : "Pending Physician Review"),
+      : (aiReport?.queuedWithoutEdgeAi
+        ? "Photo Queued Offline (Pending Cloud AI)"
+        : (aiReport?.isOfflineEdge ? "Edge Calculated (Offline Queue)" : "Pending Physician Review")),
 
     arucoDetected: Boolean(
       aiReport?.arucoDetected ??
@@ -1368,6 +1516,49 @@ export default function App() {
     ulcerationRisk: aiReport
       ? (aiReport.infectionRiskPercent ?? aiReport.aiDiagnostics?.infectionRiskPercent ?? aiReport.ai_diagnostics?.infection_risk_percent ?? 0)
       : 0,
+    biofilmSignalPercent: aiReport
+      ? (aiReport.biofilmSignalPercent ?? aiReport.aiDiagnostics?.biofilmSignalPercent ?? aiReport.aiDiagnostics?.infectionRiskPercent ?? 0)
+      : 0,
+    clinicalInfectionReported: Boolean(
+      aiReport?.clinicalInfectionReported ??
+      aiReport?.aiDiagnostics?.clinicalInfectionReported ??
+      aiReport?.ai_diagnostics?.clinical_infection_reported ??
+      (aiReport?.sinbadBreakdown?.infectionScore === 1)
+    ),
+    doctorClearedUlcer: Boolean(
+      aiReport?.doctorClearedUlcer ??
+      aiReport?.aiDiagnostics?.doctorClearedUlcer ??
+      false
+    ),
+    doctorConfirmedUlcerOverride: Boolean(
+      aiReport?.doctorConfirmedUlcerOverride ??
+      aiReport?.aiDiagnostics?.doctorConfirmedUlcerOverride ??
+      false
+    ),
+    doctorOverrideSummary:
+      aiReport?.doctorOverrideSummary ||
+      aiReport?.aiDiagnostics?.doctorOverrideSummary ||
+      '',
+    modelWarnings: Array.isArray(aiReport?.aiDiagnostics?.modelWarnings)
+      ? aiReport.aiDiagnostics.modelWarnings
+      : (Array.isArray(aiReport?.modelWarnings) ? aiReport.modelWarnings : []),
+    depthVisualAlert: Boolean(
+      aiReport?.depthVisualAlert ??
+      aiReport?.aiDiagnostics?.depthVisualAlert ??
+      false
+    ),
+    majorAxisCm: Number(
+      aiReport?.majorAxisCm ??
+      aiReport?.aiDiagnostics?.majorAxisCm ??
+      aiReport?.aiDiagnostics?.volumetric?.major_axis_cm ??
+      0
+    ),
+    minorAxisCm: Number(
+      aiReport?.minorAxisCm ??
+      aiReport?.aiDiagnostics?.minorAxisCm ??
+      aiReport?.aiDiagnostics?.volumetric?.minor_axis_cm ??
+      0
+    ),
     infectionSpread: aiReport
       ? (aiReport.tissue_slough_percent ?? aiReport.aiDiagnostics?.tissueBreakdown?.slough ?? aiReport.ai_diagnostics?.tissue_breakdown?.slough ?? 0.0)
       : 0.0,
@@ -1407,21 +1598,406 @@ export default function App() {
     verifiedByDoctor: Boolean(aiReport?.verifiedByDoctor),
     verificationStatus: aiReport?.verifiedByDoctor
       ? (aiReport.reviewStatus || "Verified by Physician")
-      : (aiReport?.isOfflineEdge ? "Edge Calculated (Offline Queue)" : "Pending Physician Review"),
+      : (aiReport?.queuedWithoutEdgeAi
+        ? "Photo Queued Offline (Pending Cloud AI)"
+        : (aiReport?.isOfflineEdge ? "Edge Calculated (Offline Queue)" : "Pending Physician Review")),
     followUpDate: aiReport?.followUpDate,
     precautions: aiReport?.precautions || []
   }
+
+  const handleLegalDataDeleted = async ({ type, reportNumber } = {}) => {
+    const activeRepNum = aiReport?.reportNumber || aiReport?.report_number || ''
+    if (
+      type === 'account' ||
+      !reportNumber ||
+      (activeRepNum && String(activeRepNum).toUpperCase() === String(reportNumber).toUpperCase())
+    ) {
+      clearActiveWebReportState()
+      sessionStorage.removeItem('heal6_web_patient_id')
+      setAiReport(null)
+      setVascularReferrals([])
+      setAppointmentsList([])
+      setConfirmedAppointment(null)
+      setReportMetadata({ id: '', date: '' })
+      setImageFile(null)
+      setOriginalImageSrc(null)
+      setCropData(null)
+      setImagePreview(null)
+      setAppState('intake')
+    }
+    if (type === 'account') {
+      await clearAllOfflineAssessments().catch(() => {})
+      prefilledAccountRef.current = null
+      setPatientSessionToken(null)
+      setSavedWebPatientUser(null)
+      setWebAccountUser(null)
+      setAccountReports([])
+      setPendingSyncCount(0)
+      setConsentAccepted(false)
+      setFormData({
+        name: "",
+        age: "",
+        gender: "Male",
+        diabetesType: "Type 2 Diabetes",
+        hba1c: "",
+        isHindfoot: false,
+        hasIschemia: false,
+        hasNeuropathy: false,
+        hasInfection: false,
+        isDeep: false,
+      })
+    }
+  }
+
+  const handleOpenMyReports = () => {
+    setRecoveryTab('account')
+    setRecoveryError('')
+    setIsRecoveryModalOpen(true)
+    if (!webAccountUser) return
+    fetchAuthenticatedReports()
+      .then(setAccountReports)
+      .catch((err) => {
+        if (err?.status === 401 || err?.status === 403) {
+          setWebAccountUser(null)
+          setAccountReports([])
+          setPatientSessionToken(null)
+          setSavedWebPatientUser(null)
+          setRecoveryError('Your session expired. Please sign in again to view your saved reports.')
+        }
+      })
+  }
+
+  const recoveryModal = (
+    <FluidModal
+      isOpen={Boolean(isRecoveryModalOpen)}
+      onClose={() => setIsRecoveryModalOpen(false)}
+      maxWidthClass="max-w-md"
+      ariaLabel="Access Your Screening Reports"
+      backdropClassName="no-print"
+      panelClassName="rounded-[28px] bg-white/95 backdrop-blur-2xl border border-white/85 shadow-[0_36px_90px_-20px_rgba(12,38,48,0.34),0_6px_20px_-6px_rgba(12,38,48,0.12),inset_0_1.5px_0_rgba(255,255,255,0.96)] max-h-[92vh] flex flex-col text-slate-900"
+    >
+      {/* Deep Teal Signature Header (matched to Doctor Portal screenshots) */}
+      <div className="bg-[#12464e] px-6 py-4 space-y-3 shrink-0">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div className="w-10 h-10 rounded-2xl bg-white/12 border border-white/15 text-[#aceba7] flex items-center justify-center shrink-0">
+              <Key weight="bold" className="text-xl" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="font-extrabold text-[15.5px] text-white tracking-[-0.015em] leading-snug">Access Your Screening Reports</h3>
+              <p className="text-[12px] text-[#cfe5e2]/85 font-medium mt-0.5">Walk-in access code or registered patient account</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setIsRecoveryModalOpen(false)}
+            aria-label="Close modal"
+            className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center transition-colors text-white/85 hover:text-white fluid-pressable cursor-pointer shrink-0"
+          >
+            <X weight="bold" className="text-base" />
+          </button>
+        </div>
+
+        <FluidTabs
+          layoutId="patient-recovery-tabs"
+          tone="mint-dark"
+          size="sm"
+          fullWidth
+          className="w-full"
+          ariaLabel="Report recovery mode"
+          activeId={recoveryTab}
+          onChange={(nextTab) => { setRecoveryTab(nextTab); setRecoveryError('') }}
+          tabs={[
+            { id: 'code', label: 'Walk-In Code', icon: Key },
+            { id: 'account', label: 'Patient Account', icon: SignIn }
+          ]}
+        />
+      </div>
+
+      <div className="p-6 overflow-y-auto space-y-4 bg-gradient-to-b from-[#f8fcfb] via-[#fbfefd] to-white">
+        {recoveryError && (
+          <div className="p-3.5 rounded-2xl bg-rose-50/95 border border-rose-200 text-rose-800 text-xs font-semibold">
+            {recoveryError}
+          </div>
+        )}
+        {recoveryInfo && (
+          <div className="p-3.5 rounded-2xl bg-emerald-50/95 border border-emerald-200 text-emerald-800 text-xs font-semibold">
+            {recoveryInfo}
+          </div>
+        )}
+
+        {recoveryTab === 'code' ? (
+          <form onSubmit={handleLookupWalkinReport} className="space-y-3.5">
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Enter the <strong className="text-[#0f3d44]">Report Number</strong> and <strong className="text-[#0f3d44]">6-character Access Code</strong> shown after your screening to view doctor updates and download your PDF.
+            </p>
+            <div>
+              <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">Report Number</label>
+              <input
+                type="text"
+                required
+                value={lookupReportNo}
+                onChange={(e) => setLookupReportNo(e.target.value)}
+                placeholder="H6-20261128-AB12CD"
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200/90 bg-white/90 focus:bg-white focus:border-[#12464e] focus:ring-2 focus:ring-[#aceba7]/50 outline-none text-xs font-mono font-bold text-slate-800 uppercase transition-all"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">Access Code</label>
+              <input
+                type="text"
+                required
+                value={lookupCodeInput}
+                onChange={(e) => setLookupCodeInput(e.target.value)}
+                placeholder="XXX-XXX"
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200/90 bg-white/90 focus:bg-white focus:border-[#12464e] focus:ring-2 focus:ring-[#aceba7]/50 outline-none text-xs font-mono font-bold text-slate-800 uppercase tracking-widest transition-all"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={recoveryBusy}
+              className="w-full py-3 rounded-full bg-[#12464e] hover:bg-[#0e373e] text-white text-xs font-bold shadow-[0_12px_28px_-10px_rgba(18,70,78,0.5),inset_0_1px_0_rgba(255,255,255,0.2)] fluid-pressable transition-all disabled:opacity-50 cursor-pointer"
+            >
+              {recoveryBusy ? 'Looking up report...' : 'Recover My Screening Report'}
+            </button>
+          </form>
+        ) : webAccountUser ? (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between text-xs bg-[#edf7f6]/90 border border-[#12464e]/15 p-3.5 rounded-2xl gap-2">
+              <span className="font-bold text-[#0f3d44] truncate">Signed in as {webAccountUser.email}</span>
+              <button type="button" onClick={handleWebAccountSignOut} className="text-rose-600 hover:text-rose-700 font-bold cursor-pointer fluid-pressable shrink-0">
+                Sign Out
+              </button>
+            </div>
+            {accountReports.length === 0 ? (
+              <p className="text-xs text-slate-500 text-center py-6">No screening reports on file yet.</p>
+            ) : (
+              <div className="max-h-60 overflow-y-auto space-y-2 pr-1">
+                {accountReports.map((rep) => (
+                  <button
+                    key={rep.reportNumber || rep.assessmentId}
+                    type="button"
+                    disabled={loadingReportDetail}
+                    onClick={() => openAccountReportDetail(rep)}
+                    className="spotlight-card w-full text-left p-3.5 rounded-2xl bg-white border border-[#12464e]/12 hover:border-[#12464e]/40 hover:shadow-[0_10px_24px_-14px_rgba(18,70,78,0.24)] disabled:opacity-60 transition-all cursor-pointer flex items-center justify-between gap-2 fluid-pressable"
+                  >
+                    <div className="relative z-10 min-w-0">
+                      <div className="text-xs font-mono font-bold text-[#0f3d44] fluid-metric">{rep.reportNumber}</div>
+                      <div className="text-[11px] text-slate-500 mt-0.5 fluid-metric">
+                        {rep.generatedAt ? new Date(rep.generatedAt).toLocaleDateString() : ''} · {rep.riskLevel || rep.triageLevel}
+                      </div>
+                    </div>
+                    <span className="relative z-10 text-[11px] font-bold text-[#12464e] shrink-0">{loadingReportDetail ? 'Loading…' : 'Open →'}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="space-y-3.5">
+            <FluidTabs
+              layoutId="patient-account-subtabs"
+              tone="teal"
+              size="sm"
+              fullWidth
+              className="w-full"
+              ariaLabel="Account authentication action"
+              activeId={accountAuthMode}
+              onChange={(nextMode) => {
+                setAccountAuthMode(nextMode)
+                if (nextMode === 'reset') setResetStep('request')
+                setRecoveryError('')
+                setRecoveryInfo('')
+              }}
+              tabs={[
+                { id: 'signin', label: 'Sign In' },
+                { id: 'signup', label: 'Create Account' },
+                { id: 'reset', label: 'Reset' }
+              ]}
+            />
+
+            {accountAuthMode === 'signin' && (
+              <form onSubmit={handleWebPatientSignIn} className="space-y-3">
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Sign in with your Heal6 patient email and password to view all saved foot screenings, doctor prescriptions, and appointments.
+                </p>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">Email Address</label>
+                  <input
+                    type="email"
+                    required
+                    value={loginEmail}
+                    onChange={(e) => setLoginEmail(e.target.value)}
+                    placeholder="patient@example.com"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200/90 bg-white/90 focus:bg-white focus:border-[#12464e] focus:ring-2 focus:ring-[#aceba7]/50 outline-none text-xs font-semibold text-slate-800 transition-all"
+                  />
+                </div>
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider">Password</label>
+                    <button
+                      type="button"
+                      onClick={() => { setResetEmail(loginEmail.trim()); setResetStep('request'); setAccountAuthMode('reset'); setRecoveryError(''); setRecoveryInfo('') }}
+                      className="text-[11px] font-bold text-[#12464e] hover:underline cursor-pointer"
+                    >
+                      Forgot Password?
+                    </button>
+                  </div>
+                  <input
+                    type="password"
+                    required
+                    value={loginPassword}
+                    onChange={(e) => setLoginPassword(e.target.value)}
+                    placeholder="••••••••"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200/90 bg-white/90 focus:bg-white focus:border-[#12464e] focus:ring-2 focus:ring-[#aceba7]/50 outline-none text-xs font-semibold text-slate-800 transition-all"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={recoveryBusy}
+                  className="w-full py-3 rounded-full bg-[#12464e] hover:bg-[#0e373e] text-white text-xs font-bold shadow-[0_12px_28px_-10px_rgba(18,70,78,0.5),inset_0_1px_0_rgba(255,255,255,0.2)] fluid-pressable transition-all disabled:opacity-50 cursor-pointer"
+                >
+                  {recoveryBusy ? 'Signing in...' : 'Sign In & Load Reports'}
+                </button>
+              </form>
+            )}
+
+            {accountAuthMode === 'signup' && (
+              <form onSubmit={handleWebPatientSignUp} className="space-y-3">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">Full Name</label>
+                  <input
+                    type="text"
+                    required
+                    value={signupName}
+                    onChange={(e) => setSignupName(e.target.value)}
+                    placeholder="Your full name"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200/90 bg-white/90 focus:bg-white focus:border-[#12464e] focus:ring-2 focus:ring-[#aceba7]/50 outline-none text-xs font-semibold text-slate-800 transition-all"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">Email Address</label>
+                  <input
+                    type="email"
+                    required
+                    value={signupEmail}
+                    onChange={(e) => setSignupEmail(e.target.value)}
+                    placeholder="patient@example.com"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200/90 bg-white/90 focus:bg-white focus:border-[#12464e] focus:ring-2 focus:ring-[#aceba7]/50 outline-none text-xs font-semibold text-slate-800 transition-all"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">Password</label>
+                    <input
+                      type="password"
+                      required
+                      value={signupPassword}
+                      onChange={(e) => setSignupPassword(e.target.value)}
+                      placeholder="Min 8 chars"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200/90 bg-white/90 focus:bg-white focus:border-[#12464e] focus:ring-2 focus:ring-[#aceba7]/50 outline-none text-xs font-semibold text-slate-800 transition-all"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">Confirm</label>
+                    <input
+                      type="password"
+                      required
+                      value={signupConfirm}
+                      onChange={(e) => setSignupConfirm(e.target.value)}
+                      placeholder="Repeat"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200/90 bg-white/90 focus:bg-white focus:border-[#12464e] focus:ring-2 focus:ring-[#aceba7]/50 outline-none text-xs font-semibold text-slate-800 transition-all"
+                    />
+                  </div>
+                </div>
+                <label className="flex items-start gap-2 text-[11px] text-slate-600 cursor-pointer pt-1">
+                  <input
+                    type="checkbox"
+                    checked={signupConsent}
+                    onChange={(e) => setSignupConsent(e.target.checked)}
+                    className="mt-0.5 rounded accent-[#12464e]"
+                  />
+                  <span>I consent to Heal6 clinical screening terms and secure medical data storage.</span>
+                </label>
+                <button
+                  type="submit"
+                  disabled={recoveryBusy}
+                  className="w-full py-3 rounded-full bg-[#12464e] hover:bg-[#0e373e] text-white text-xs font-bold shadow-[0_12px_28px_-10px_rgba(18,70,78,0.5),inset_0_1px_0_rgba(255,255,255,0.2)] fluid-pressable transition-all disabled:opacity-50 cursor-pointer"
+                >
+                  {recoveryBusy ? 'Creating Account...' : 'Create Patient Account'}
+                </button>
+              </form>
+            )}
+
+            {accountAuthMode === 'reset' && (
+              <form onSubmit={resetStep === 'request' ? handleWebRequestPasswordReset : handleWebConfirmPasswordReset} className="space-y-3">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">Registered Email</label>
+                  <input
+                    type="email"
+                    required
+                    disabled={resetStep === 'confirm'}
+                    value={resetEmail}
+                    onChange={(e) => setResetEmail(e.target.value)}
+                    placeholder="patient@example.com"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200/90 bg-white/90 focus:bg-white focus:border-[#12464e] focus:ring-2 focus:ring-[#aceba7]/50 outline-none text-xs font-semibold text-slate-800 transition-all disabled:opacity-65"
+                  />
+                </div>
+                {resetStep === 'confirm' && (
+                  <>
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">6-Digit Reset Code</label>
+                      <input
+                        type="text"
+                        required
+                        value={resetCode}
+                        onChange={(e) => setResetCode(e.target.value)}
+                        placeholder="Enter 6-digit code"
+                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200/90 bg-white/90 focus:bg-white focus:border-[#12464e] focus:ring-2 focus:ring-[#aceba7]/50 outline-none text-xs font-mono font-bold tracking-widest text-slate-800 transition-all"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">New Password (Min 8 chars)</label>
+                      <input
+                        type="password"
+                        required
+                        value={resetNewPass}
+                        onChange={(e) => setResetNewPass(e.target.value)}
+                        placeholder="New password"
+                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200/90 bg-white/90 focus:bg-white focus:border-[#12464e] focus:ring-2 focus:ring-[#aceba7]/50 outline-none text-xs font-semibold text-slate-800 transition-all"
+                      />
+                    </div>
+                  </>
+                )}
+                <button
+                  type="submit"
+                  disabled={recoveryBusy}
+                  className="w-full py-3 rounded-full bg-[#12464e] hover:bg-[#0e373e] text-white text-xs font-bold shadow-[0_12px_28px_-10px_rgba(18,70,78,0.5),inset_0_1px_0_rgba(255,255,255,0.2)] fluid-pressable transition-all disabled:opacity-50 cursor-pointer"
+                >
+                  {recoveryBusy ? 'Submitting...' : (resetStep === 'request' ? 'Send Reset Code' : 'Update Password')}
+                </button>
+              </form>
+            )}
+          </div>
+        )}
+      </div>
+    </FluidModal>
+  )
 
   // ==========================================
   // PUBLIC LEGAL & DATA DELETION ROUTES (/privacy, /terms, /disclaimer, /account-deletion)
   // ==========================================
   if (legalPath) {
     return (
-      <LegalPagesView
-        pathname={legalPath}
-        onNavigate={openLegalPage}
-        onBack={closeLegalPage}
-      />
+      <>
+        <CustomCursor />
+        <LegalPagesView
+          pathname={legalPath}
+          onNavigate={openLegalPage}
+          onBack={closeLegalPage}
+          onDataDeleted={handleLegalDataDeleted}
+        />
+      </>
     )
   }
 
@@ -1430,48 +2006,40 @@ export default function App() {
   // ==========================================
   if (appState === 'intake') {
     return (
-      <div className="min-h-screen bg-slate-100 flex flex-col items-center py-12 px-4 sm:px-6 lg:px-8 font-sans">
-        <div className="max-w-4xl w-full bg-white rounded-3xl shadow-xl overflow-hidden border border-slate-200">
+      <div className="min-h-screen fluid-canvas relative overflow-x-hidden flex flex-col items-center py-10 sm:py-12 px-4 sm:px-6 lg:px-8 font-sans">
+        <CustomCursor />
+        <div className="ambient-light-ray" aria-hidden="true" />
+        <motion.div
+          initial={{ opacity: 0, y: 14 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={FLUID_SPRING}
+          className="relative z-10 max-w-4xl w-full glass-panel-luxury spotlight-card rounded-[28px] overflow-hidden"
+        >
 
           {/* HEADER */}
-          <div className="bg-white px-6 sm:px-10 py-6 sm:py-8 border-b border-slate-100 flex flex-wrap justify-between items-center gap-4">
+          <div className="relative z-10 bg-gradient-to-b from-[#edf7f6]/90 via-white/80 to-white/70 backdrop-blur-xl px-6 sm:px-10 py-6 sm:py-8 border-b border-[#12464e]/[0.08] flex flex-wrap justify-between items-center gap-4">
             <div className="flex items-center gap-4">
               <img src="/Heal6_LOGO.jpeg" alt="Heal6 Logo" className="h-14 object-contain" />
               <div>
-                <h2 className="text-2xl sm:text-3xl font-extrabold text-slate-900 tracking-tight">Clinical Intake Portal</h2>
+                <h2 className="text-2xl sm:text-3xl font-extrabold text-[#0f3d44] tracking-[-0.025em]">Clinical Intake Portal</h2>
                 <p className="text-slate-500 text-xs sm:text-sm mt-0.5 font-medium">Heal6 Diabetic Foot Screening &amp; Physician Review</p>
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               {webAccountUser ? (
-                <div className="flex items-center gap-2 bg-teal-50 border border-teal-200 px-3 py-1.5 rounded-xl text-xs">
-                  <span className="font-bold text-teal-900">{webAccountUser.name || webAccountUser.email}</span>
+                <div className="flex items-center gap-2.5 bg-[#edf7f6]/90 border border-[#12464e]/15 px-3.5 py-2 rounded-full text-xs shadow-[0_2px_10px_-4px_rgba(18,70,78,0.16)]">
+                  <span className="font-bold text-[#0f3d44]">{webAccountUser.name || webAccountUser.email}</span>
                   <button
                     type="button"
-                    onClick={() => {
-                      setRecoveryTab('account')
-                      setRecoveryError('')
-                      setIsRecoveryModalOpen(true)
-                      fetchAuthenticatedReports()
-                        .then(setAccountReports)
-                        .catch((err) => {
-                          if (err?.status === 401 || err?.status === 403) {
-                            setWebAccountUser(null)
-                            setAccountReports([])
-                            setPatientSessionToken(null)
-                            setSavedWebPatientUser(null)
-                            setRecoveryError('Your session expired. Please sign in again to view your saved reports.')
-                          }
-                        })
-                    }}
-                    className="text-teal-700 underline font-bold cursor-pointer"
+                    onClick={handleOpenMyReports}
+                    className="text-[#12464e] underline font-bold cursor-pointer fluid-pressable"
                   >
                     My Reports
                   </button>
                   <button
                     type="button"
                     onClick={handleWebAccountSignOut}
-                    className="text-rose-600 font-bold cursor-pointer ml-1"
+                    className="text-rose-600 hover:text-rose-700 font-bold cursor-pointer ml-1 fluid-pressable"
                   >
                     Sign Out
                   </button>
@@ -1484,16 +2052,16 @@ export default function App() {
                     setRecoveryError('')
                     setIsRecoveryModalOpen(true)
                   }}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-full bg-[#12464e] hover:bg-[#0e373e] text-white text-xs font-bold shadow-[0_10px_24px_-10px_rgba(18,70,78,0.52),inset_0_1px_0_rgba(255,255,255,0.2)] fluid-pressable hover:-translate-y-[1px] transition-all cursor-pointer"
                 >
-                  <Key weight="bold" className="text-teal-300 text-sm" />
+                  <Key weight="bold" className="text-[#aceba7] text-sm" />
                   <span>Recover Report / Sign In</span>
                 </button>
               )}
             </div>
           </div>
 
-          <form onSubmit={handleSubmit} className="p-6 sm:p-10">
+          <form onSubmit={handleSubmit} className="relative z-10 p-6 sm:p-10">
             {/* Inline Validation / Sync Notification Banner */}
             {inlineNotice && (
               <div className={`mb-5 p-3.5 rounded-2xl border text-xs font-bold flex items-center justify-between gap-2 ${
@@ -1504,7 +2072,7 @@ export default function App() {
                   : 'bg-sky-50 border-sky-300 text-sky-900'
               }`}>
                 <span>{inlineNotice.text}</span>
-                <button type="button" onClick={() => setInlineNotice(null)} className="p-1 cursor-pointer">
+                <button type="button" onClick={() => setInlineNotice(null)} className="p-1 cursor-pointer fluid-pressable">
                   <X weight="bold" />
                 </button>
               </div>
@@ -1521,14 +2089,14 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => handleSubmit()}
-                    className="px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-bold cursor-pointer"
+                    className="px-4 py-2 rounded-full bg-[#12464e] hover:bg-[#0e373e] text-white font-bold cursor-pointer fluid-pressable"
                   >
                     Retry Cloud Upload
                   </button>
                   <button
                     type="button"
                     onClick={runOfflineEdgeScreening}
-                    className="px-4 py-2 rounded-xl bg-white border border-rose-300 hover:bg-rose-100 text-rose-800 font-bold cursor-pointer"
+                    className="px-4 py-2 rounded-full bg-white border border-rose-300 hover:bg-rose-100 text-rose-800 font-bold cursor-pointer fluid-pressable"
                   >
                     Run Offline Preliminary Screening Instead
                   </button>
@@ -1536,7 +2104,7 @@ export default function App() {
               </div>
             )}
             {/* CLINICAL SCREENING DISCLAIMER BANNER */}
-            <div className="mb-6 p-4 rounded-2xl bg-amber-50 border border-amber-200 text-amber-950 text-xs leading-relaxed">
+            <div className="mb-6 p-4 rounded-2xl bg-amber-50/90 border border-amber-200/90 text-amber-950 text-xs leading-relaxed">
               <strong className="font-extrabold uppercase tracking-wider text-amber-900 block mb-1">
                 Screening Aid Only — Not a Medical Diagnosis
               </strong>
@@ -1547,7 +2115,7 @@ export default function App() {
 
             {/* Quiet Offline / Pending Sync Notice — only shown if offline or scans are queued */}
             {(!isOnline || pendingSyncCount > 0) && (
-              <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 mb-6 flex flex-wrap items-center justify-between gap-3">
+              <div className="bg-amber-50/90 border border-amber-200/90 rounded-2xl p-4 mb-6 flex flex-wrap items-center justify-between gap-3">
                 <div className="text-xs text-amber-950">
                   <strong className="font-bold block">
                     {!isOnline ? 'You appear to be offline' : `${pendingSyncCount} screening(s) waiting to sync to your clinic`}
@@ -1563,7 +2131,7 @@ export default function App() {
                     type="button"
                     onClick={handleManualSync}
                     disabled={isSyncing}
-                    className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                    className="px-4 py-2 rounded-full bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-50 fluid-pressable"
                   >
                     <CloudArrowUp weight="bold" />
                     <span>{isSyncing ? 'Syncing...' : `Sync Now (${pendingSyncCount})`}</span>
@@ -1576,68 +2144,94 @@ export default function App() {
 
               {/* COLUMN 1: PATIENT DEMOGRAPHICS */}
               <div className="space-y-6">
-                <h3 className="text-sm font-black text-slate-400 uppercase tracking-widest mb-4">1. Patient Profile</h3>
+                <h3 className="text-xs font-extrabold text-[#12464e] uppercase tracking-[0.14em] mb-4">1. Patient Profile</h3>
 
                 <div className="space-y-5">
                   <div>
-                    <label className="block text-[11px] font-bold text-slate-500 uppercase mb-2">Full Legal Name</label>
-                    <input type="text" name="name" required value={formData.name} onChange={handleInputChange} className="w-full px-4 py-3.5 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-teal-500 focus:bg-white transition-all outline-none font-medium text-slate-800" placeholder="e.g. Arjun Sharma" />
+                    <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-2">Full Legal Name</label>
+                    <input type="text" name="name" required value={formData.name} onChange={handleInputChange} className="w-full px-4 py-3.5 bg-white/90 border border-slate-200/90 rounded-xl focus:border-[#12464e] focus:ring-2 focus:ring-[#aceba7]/50 focus:bg-white transition-all outline-none font-medium text-slate-800" placeholder="e.g. Arjun Sharma" />
                   </div>
 
                   <div className="grid grid-cols-2 gap-5">
                     <div>
-                      <label className="block text-[11px] font-bold text-slate-500 uppercase mb-2">Age</label>
-                      <input type="number" name="age" min="1" max="120" required value={formData.age} onChange={handleInputChange} className="w-full px-4 py-3.5 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-teal-500 focus:bg-white transition-all outline-none font-medium text-slate-800 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none" placeholder="Years" />
+                      <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-2">Age</label>
+                      <input type="number" name="age" min="1" max="120" required value={formData.age} onChange={handleInputChange} className="w-full px-4 py-3.5 bg-white/90 border border-slate-200/90 rounded-xl focus:border-[#12464e] focus:ring-2 focus:ring-[#aceba7]/50 focus:bg-white transition-all outline-none font-medium text-slate-800 fluid-metric [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none" placeholder="Years" />
                     </div>
                     <div>
-                      <label className="block text-[11px] font-bold text-slate-500 uppercase mb-2">Gender</label>
-                      <select name="gender" value={formData.gender} onChange={handleInputChange} className="w-full px-4 py-3.5 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-teal-500 focus:bg-white transition-all outline-none font-medium text-slate-800 cursor-pointer">
-                        <option>Male</option><option>Female</option><option>Other</option>
-                      </select>
+                      <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-2">Gender</label>
+                      <ClinicalSelect
+                        size="md"
+                        value={formData.gender}
+                        onChange={(val) => handleInputChange({ target: { name: 'gender', value: val } })}
+                        options={['Male', 'Female', 'Other']}
+                        ariaLabel="Gender"
+                        buttonClassName="px-4 py-3.5 bg-white/90 border-slate-200/90 rounded-xl font-medium text-slate-800 text-sm"
+                      />
                     </div>
                   </div>
 
-                  <div>
-                    <label className="block text-[11px] font-bold text-slate-500 uppercase mb-2">Diabetes History</label>
-                    <select name="diabetesType" value={formData.diabetesType} onChange={handleInputChange} className="w-full px-4 py-3.5 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-teal-500 focus:bg-white transition-all outline-none font-medium text-slate-800 cursor-pointer">
-                      <option value="Type 2 Diabetes">Type 2 Diabetes</option>
-                      <option value="Type 1 Diabetes">Type 1 Diabetes</option>
-                      <option value="Gestational Diabetes">Gestational Diabetes</option>
-                      <option value="Prediabetes">Prediabetes</option>
-                      <option value="None / Not Sure">None / Not Sure</option>
-                    </select>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-2">Diabetes History</label>
+                      <ClinicalSelect
+                        size="md"
+                        value={formData.diabetesType}
+                        onChange={(val) => handleInputChange({ target: { name: 'diabetesType', value: val } })}
+                        options={[
+                          'Type 2 Diabetes',
+                          'Type 1 Diabetes',
+                          'Gestational Diabetes',
+                          'Prediabetes',
+                          'None / Not Sure'
+                        ]}
+                        ariaLabel="Diabetes History"
+                        buttonClassName="px-4 py-3.5 bg-white/90 border-slate-200/90 rounded-xl font-medium text-slate-800 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-2">Latest HbA1c (%)</label>
+                      <input
+                        type="text"
+                        name="hba1c"
+                        maxLength={20}
+                        value={formData.hba1c || ''}
+                        onChange={handleInputChange}
+                        className="w-full px-4 py-3.5 bg-white/90 border border-slate-200/90 rounded-xl focus:border-[#12464e] focus:ring-2 focus:ring-[#aceba7]/50 focus:bg-white transition-all outline-none font-medium text-slate-800 fluid-metric"
+                        placeholder="e.g. 7.4% (Optional)"
+                      />
+                    </div>
                   </div>
                 </div>
               </div>
 
               {/* COLUMN 2: CLINICAL CAPTURE & AUTO-CENTER SCANNER */}
               <div className="space-y-6">
-                <h3 className="text-sm font-black text-slate-400 uppercase tracking-widest mb-4">2. Clinical Diagnostics</h3>
+                <h3 className="text-xs font-extrabold text-[#12464e] uppercase tracking-[0.14em] mb-4">2. Clinical Diagnostics</h3>
 
                 <div>
                   <div
                     onDragOver={handleImageDragOver}
                     onDragLeave={handleImageDragLeave}
                     onDrop={handleImageDrop}
-                    className={`relative border-2 border-dashed rounded-2xl overflow-hidden group transition-all min-h-[170px] flex items-center justify-center ${
+                    className={`spotlight-card relative border-2 border-dashed rounded-2xl overflow-hidden group transition-all min-h-[170px] flex items-center justify-center ${
                       isDragOver
-                        ? 'border-teal-500 bg-teal-50/80 ring-2 ring-teal-300/60'
-                        : 'border-slate-300 bg-slate-50 hover:border-teal-500 hover:bg-slate-100/70'
+                        ? 'border-[#12464e] bg-[#edf7f6]/90 ring-2 ring-[#aceba7]/60'
+                        : 'border-[#12464e]/25 bg-white/80 hover:border-[#12464e]/55 hover:bg-[#edf7f6]/40'
                     }`}
                   >
                     {imagePreview ? (
-                      <div className="relative w-full h-full min-h-[170px] p-2 flex flex-col items-center justify-center">
+                      <div className="relative z-10 w-full h-full min-h-[170px] p-2 flex flex-col items-center justify-center">
                         <img src={imagePreview} alt="Ulcer preview" className="w-full max-h-52 object-contain rounded-xl shadow-xs" />
                         <div className="absolute top-3 right-3 flex items-center gap-2">
                           <button
                             type="button"
                             onClick={() => setIsScannerOpen(true)}
-                            className="bg-slate-900/90 backdrop-blur-md text-teal-300 hover:bg-slate-900 text-xs font-bold px-3 py-1.5 rounded-lg shadow-sm border border-teal-500/40 transition-all cursor-pointer flex items-center gap-1.5"
+                            className="bg-[#12464e]/95 backdrop-blur-md text-[#aceba7] hover:bg-[#0f3d44] text-xs font-bold px-3 py-1.5 rounded-full shadow-sm border border-[#aceba7]/35 fluid-pressable transition-all cursor-pointer flex items-center gap-1.5"
                           >
                             <Crop weight="bold" />
                             <span>Frame & Auto-Center</span>
                           </button>
-                          <label className="bg-white/95 backdrop-blur-md text-slate-700 hover:text-teal-700 hover:bg-white text-xs font-bold px-3 py-1.5 rounded-lg shadow-sm border border-slate-200 transition-all cursor-pointer flex items-center gap-1.5">
+                          <label className="bg-white/95 backdrop-blur-md text-slate-700 hover:text-[#12464e] hover:bg-white text-xs font-bold px-3 py-1.5 rounded-full shadow-sm border border-slate-200 fluid-pressable transition-all cursor-pointer flex items-center gap-1.5">
                             <span>Change</span>
                             <input
                               type="file"
@@ -1649,29 +2243,29 @@ export default function App() {
                           <button
                             type="button"
                             onClick={handleRemovePhoto}
-                            className="bg-white/95 backdrop-blur-md text-rose-600 hover:text-rose-700 hover:bg-white text-xs font-bold px-2.5 py-1.5 rounded-lg shadow-sm border border-slate-200 transition-all cursor-pointer flex items-center gap-1"
+                            className="bg-white/95 backdrop-blur-md text-rose-600 hover:text-rose-700 hover:bg-white text-xs font-bold px-2.5 py-1.5 rounded-full shadow-sm border border-slate-200 fluid-pressable transition-all cursor-pointer flex items-center gap-1"
                           >
                             <span>✕</span>
                           </button>
                         </div>
-                        <div className="absolute bottom-3 left-3 bg-emerald-950/80 backdrop-blur-md text-emerald-300 text-[11px] font-bold px-3 py-1 rounded-lg border border-emerald-500/30 flex items-center gap-1.5 shadow-sm">
-                          <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+                        <div className="absolute bottom-3 left-3 bg-[#0f3d44]/90 backdrop-blur-md text-[#aceba7] text-[11px] font-bold px-3 py-1 rounded-full border border-[#aceba7]/35 flex items-center gap-1.5 shadow-sm">
+                          <span className="w-2 h-2 rounded-full bg-[#aceba7] animate-pulse"></span>
                           <span>Clinical Photo Attached</span>
                         </div>
                       </div>
                     ) : (
-                      <label className="w-full h-full min-h-[170px] flex flex-col items-center justify-center p-6 text-center cursor-pointer">
-                        <div className="w-14 h-14 bg-white rounded-2xl shadow-sm border border-slate-200 flex items-center justify-center mx-auto mb-3 text-slate-400 group-hover:text-teal-600 group-hover:border-teal-300 transition-all">
+                      <label className="relative z-10 w-full h-full min-h-[170px] flex flex-col items-center justify-center p-6 text-center cursor-pointer">
+                        <div className="w-14 h-14 bg-[#edf7f6] rounded-2xl shadow-sm border border-[#12464e]/15 flex items-center justify-center mx-auto mb-3 text-[#12464e] group-hover:bg-[#12464e] group-hover:text-[#aceba7] transition-all">
                           <svg className="w-7 h-7" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth="2">
                             <path strokeLinecap="round" strokeLinejoin="round" d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z" />
                             <path strokeLinecap="round" strokeLinejoin="round" d="M15 13a3 3 0 11-6 0 3 3 0 016 0z" />
                           </svg>
                         </div>
-                        <div className="text-sm text-slate-800 font-bold group-hover:text-teal-700 transition-colors">
+                        <div className="text-sm text-[#0f3d44] font-bold group-hover:text-[#12464e] transition-colors">
                           Upload Clinical Foot / Wound Photo
                         </div>
-                        <div className="text-xs text-slate-400 mt-1 font-medium">
-                          Click to select image or drag & drop (JPG, PNG)
+                        <div className="text-xs text-slate-500 mt-1 font-medium">
+                          Click to select image or drag &amp; drop (JPG, PNG)
                         </div>
                         <input
                           type="file"
@@ -1684,17 +2278,17 @@ export default function App() {
                   </div>
 
                   {/* Live Camera & Native Rear-Camera Fallback */}
-                  <div className="mt-2.5 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <button
                       type="button"
                       onClick={() => setIsScannerOpen(true)}
-                      className="w-full py-2.5 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-teal-300 border border-teal-500/30 font-bold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer shadow-xs"
+                      className="w-full py-2.5 px-4 rounded-full bg-[#12464e] hover:bg-[#0e373e] text-white font-bold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer shadow-[0_10px_22px_-10px_rgba(18,70,78,0.5),inset_0_1px_0_rgba(255,255,255,0.2)] fluid-pressable hover:-translate-y-[1px]"
                     >
-                      <Camera weight="bold" className="text-base text-teal-400" />
+                      <Camera weight="bold" className="text-base text-[#aceba7]" />
                       <span>{imagePreview ? 'Adjust Target Frame & Auto-Center' : 'Open Live Camera Scanner'}</span>
                     </button>
-                    <label className="w-full py-2.5 px-4 rounded-xl bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 font-bold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer shadow-xs">
-                      <Camera weight="bold" className="text-base text-teal-600" />
+                    <label className="w-full py-2.5 px-4 rounded-full bg-white/95 hover:bg-white text-[#0f3d44] border border-slate-200/90 hover:border-[#12464e]/35 font-bold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer shadow-[0_4px_12px_-6px_rgba(15,42,54,0.12)] fluid-pressable hover:-translate-y-[1px]">
+                      <Camera weight="bold" className="text-base text-[#12464e]" />
                       <span>Use Phone Camera (Native)</span>
                       <input
                         type="file"
@@ -1707,10 +2301,10 @@ export default function App() {
                   </div>
 
                   {/* Printable 25mm ArUco Spatial Calibration Marker Guide (Optional) */}
-                  <div className="mt-3 p-3 rounded-xl bg-teal-50/70 border border-teal-200/80 flex flex-wrap items-center justify-between gap-2.5 text-xs">
-                    <div className="min-w-0 flex-1">
-                      <p className="font-bold text-teal-950">Optional: 25mm ArUco Scale Marker</p>
-                      <p className="text-[11px] text-teal-800 leading-snug mt-0.5">
+                  <div className="spotlight-card mt-3 p-3.5 rounded-2xl bg-[#edf7f6]/75 border border-[#12464e]/15 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+                    <div className="relative z-10 min-w-0 flex-1">
+                      <p className="font-bold text-[#0f3d44]">Optional: 25mm ArUco Scale Marker</p>
+                      <p className="text-[11px] text-slate-600 leading-snug mt-0.5">
                         Place a printed 25mm marker flat beside your foot for calibrated cm² area. No printer? You can still submit an uncalibrated photo.
                       </p>
                     </div>
@@ -1722,7 +2316,6 @@ export default function App() {
                           showNotice('info', 'Allow pop-ups to print the 25mm ArUco calibration sheet at 100% scale.')
                           return
                         }
-                        try { w.opener = null } catch { }
                         // Verified OpenCV DICT_4X4_50 ID 0 6x6 bit matrix rendered as SVG rects (prints solid black even without background-graphics!)
                         const ARUCO_4X4_50_ID0 = [
                           [1, 1, 1, 1, 1, 1],
@@ -1738,10 +2331,15 @@ export default function App() {
                           )
                         ).join('')
                         w.document.open()
-                        w.document.write(`<!doctype html><html><head><title>Heal6 25mm ArUco Marker</title><style>*{-webkit-print-color-adjust:exact;print-color-adjust:exact} body{font-family:system-ui,sans-serif;padding:24px;color:#0f172a} .card{border:1px dashed #64748b;padding:18px;display:inline-flex;flex-direction:column;align-items:center;gap:10px;background:#fff} @media print{.no-print{display:none}}</style></head><body><h2>Heal6 25mm ArUco Calibration Marker (DICT_4X4_50 &middot; ID 0)</h2><p>Print at <strong>100% / Actual Size</strong> (do not &ldquo;Fit to Page&rdquo;) and confirm each side measures <strong>25 mm (2.5 cm)</strong> with a ruler before placing flat next to the foot.</p><div class="card"><svg width="25mm" height="25mm" viewBox="0 0 6 6" shape-rendering="crispEdges"><rect width="6" height="6" fill="#ffffff"/>${rects}</svg><small><strong>25mm &times; 25mm</strong> &middot; DICT_4X4_50 ID 0 &middot; Place flat next to foot</small></div><div class="no-print" style="margin-top:18px"><button onclick="window.print()" style="padding:10px 18px;background:#0d9488;color:#fff;border:0;border-radius:8px;font-weight:700;cursor:pointer">Print 25mm Marker (100% Scale)</button></div></body></html>`)
+                        w.document.write(`<!doctype html><html><head><title>Heal6 25mm ArUco Marker</title><style>*{-webkit-print-color-adjust:exact;print-color-adjust:exact} body{font-family:system-ui,sans-serif;padding:24px;color:#0f172a} .card{border:1px dashed #64748b;padding:18px;display:inline-flex;flex-direction:column;align-items:center;gap:10px;background:#fff} @media print{.no-print{display:none}}</style></head><body><h2>Heal6 25mm ArUco Calibration Marker (DICT_4X4_50 &middot; ID 0)</h2><p>Print at <strong>100% / Actual Size</strong> (do not &ldquo;Fit to Page&rdquo;) and confirm each side measures <strong>25 mm (2.5 cm)</strong> with a ruler before placing flat next to the foot.</p><div class="card"><svg width="25mm" height="25mm" viewBox="0 0 6 6" shape-rendering="crispEdges"><rect width="6" height="6" fill="#ffffff"/>${rects}</svg><small><strong>25mm &times; 25mm</strong> &middot; DICT_4X4_50 ID 0 &middot; Place flat next to foot</small></div><div class="no-print" style="margin-top:18px"><button id="heal6-print-aruco-btn" type="button" style="padding:10px 18px;background:#0d9488;color:#fff;border:0;border-radius:8px;font-weight:700;cursor:pointer">Print 25mm Marker (100% Scale)</button></div></body></html>`)
                         w.document.close()
+                        const printBtn = w.document.getElementById('heal6-print-aruco-btn')
+                        if (printBtn) {
+                          printBtn.addEventListener('click', () => w.print())
+                        }
+                        try { w.opener = null } catch { }
                       }}
-                      className="shrink-0 px-3 py-1.5 rounded-lg bg-white hover:bg-teal-100 text-teal-800 border border-teal-300 font-bold text-[11px] cursor-pointer transition-colors"
+                      className="relative z-10 shrink-0 px-3.5 py-2 rounded-full bg-white hover:bg-[#12464e] hover:text-white text-[#12464e] border border-[#12464e]/25 font-bold text-[11px] cursor-pointer transition-all fluid-pressable"
                     >
                       Print 25mm Marker
                     </button>
@@ -1750,423 +2348,125 @@ export default function App() {
 
                 {/* TOUCH CARDS FOR EXPERT TRIAGE */}
                 <div className="grid grid-cols-1 gap-3">
-                  <div onClick={() => handleCardToggle('isHindfoot')} className={`p-4 rounded-xl border-2 cursor-pointer transition-all flex items-start gap-4 ${formData.isHindfoot ? 'border-teal-500 bg-teal-50' : 'border-slate-100 bg-white hover:border-slate-300'}`}>
-                    <input type="checkbox" readOnly checked={formData.isHindfoot} className="mt-1 w-5 h-5 text-teal-600 rounded pointer-events-none" />
-                    <div>
-                      <p className="text-sm font-bold text-slate-900">Heel/Midfoot Location</p>
-                      <p className="text-xs text-slate-500 mt-0.5">Is the wound on the bottom or back of foot?</p>
+                  <motion.div
+                    whileTap={FLUID_TAP_SUBTLE}
+                    transition={FLUID_SPRING}
+                    onClick={() => handleCardToggle('isHindfoot')}
+                    className={`spotlight-card p-4 rounded-2xl border-2 cursor-pointer transition-all flex items-start gap-4 hover:-translate-y-[1px] ${formData.isHindfoot ? 'border-[#12464e]/55 bg-[#edf7f6]/90 shadow-[0_10px_22px_-14px_rgba(18,70,78,0.28)]' : 'border-slate-200/80 bg-white/90 hover:border-[#12464e]/30'}`}
+                  >
+                    <input type="checkbox" readOnly checked={formData.isHindfoot} className="relative z-10 mt-1 w-5 h-5 accent-[#12464e] rounded pointer-events-none" />
+                    <div className="relative z-10">
+                      <p className="text-sm font-bold text-[#0f3d44]">Heel/Midfoot Location</p>
+                      <p className="text-xs text-slate-500 mt-0.5">Is the wound on the heel or middle arch of your foot? (Leave unchecked if on the toes or front ball of the foot)</p>
                     </div>
-                  </div>
+                  </motion.div>
 
-                  <div onClick={() => handleCardToggle('hasIschemia')} className={`p-4 rounded-xl border-2 cursor-pointer transition-all flex items-start gap-4 ${formData.hasIschemia ? 'border-teal-500 bg-teal-50' : 'border-slate-100 bg-white hover:border-slate-300'}`}>
-                    <input type="checkbox" readOnly checked={formData.hasIschemia} className="mt-1 w-5 h-5 text-teal-600 rounded pointer-events-none" />
-                    <div>
-                      <p className="text-sm font-bold text-slate-900">Foot Circulation Symptoms</p>
+                  <motion.div
+                    whileTap={FLUID_TAP_SUBTLE}
+                    transition={FLUID_SPRING}
+                    onClick={() => handleCardToggle('hasIschemia')}
+                    className={`spotlight-card p-4 rounded-2xl border-2 cursor-pointer transition-all flex items-start gap-4 hover:-translate-y-[1px] ${formData.hasIschemia ? 'border-[#12464e]/55 bg-[#edf7f6]/90 shadow-[0_10px_22px_-14px_rgba(18,70,78,0.28)]' : 'border-slate-200/80 bg-white/90 hover:border-[#12464e]/30'}`}
+                  >
+                    <input type="checkbox" readOnly checked={formData.hasIschemia} className="relative z-10 mt-1 w-5 h-5 accent-[#12464e] rounded pointer-events-none" />
+                    <div className="relative z-10">
+                      <p className="text-sm font-bold text-[#0f3d44]">Foot Circulation Symptoms</p>
                       <p className="text-xs text-slate-500 mt-0.5">Do your feet often feel unusually cold, pale, or ache when walking?</p>
                     </div>
-                  </div>
+                  </motion.div>
 
-                  <div onClick={() => handleCardToggle('hasNeuropathy')} className={`p-4 rounded-xl border-2 cursor-pointer transition-all flex items-start gap-4 ${formData.hasNeuropathy ? 'border-teal-500 bg-teal-50' : 'border-slate-100 bg-white hover:border-slate-300'}`}>
-                    <input type="checkbox" readOnly checked={formData.hasNeuropathy} className="mt-1 w-5 h-5 text-teal-600 rounded pointer-events-none" />
-                    <div>
-                      <p className="text-sm font-bold text-slate-900">Reduced Feeling / Numbness</p>
+                  <motion.div
+                    whileTap={FLUID_TAP_SUBTLE}
+                    transition={FLUID_SPRING}
+                    onClick={() => handleCardToggle('hasNeuropathy')}
+                    className={`spotlight-card p-4 rounded-2xl border-2 cursor-pointer transition-all flex items-start gap-4 hover:-translate-y-[1px] ${formData.hasNeuropathy ? 'border-[#12464e]/55 bg-[#edf7f6]/90 shadow-[0_10px_22px_-14px_rgba(18,70,78,0.28)]' : 'border-slate-200/80 bg-white/90 hover:border-[#12464e]/30'}`}
+                  >
+                    <input type="checkbox" readOnly checked={formData.hasNeuropathy} className="relative z-10 mt-1 w-5 h-5 accent-[#12464e] rounded pointer-events-none" />
+                    <div className="relative z-10">
+                      <p className="text-sm font-bold text-[#0f3d44]">Reduced Feeling / Numbness</p>
                       <p className="text-xs text-slate-500 mt-0.5">Have you noticed numbness, tingling, or reduced feeling in your feet or toes?</p>
                     </div>
-                  </div>
+                  </motion.div>
 
-                  <div onClick={() => handleCardToggle('hasInfection')} className={`p-4 rounded-xl border-2 cursor-pointer transition-all flex items-start gap-4 ${formData.hasInfection ? 'border-amber-500 bg-amber-50' : 'border-slate-100 bg-white hover:border-slate-300'}`}>
-                    <input type="checkbox" readOnly checked={Boolean(formData.hasInfection)} className="mt-1 w-5 h-5 text-amber-600 rounded pointer-events-none" />
-                    <div>
-                      <p className="text-sm font-bold text-slate-900">Signs of Infection (Redness, Warmth, Swelling, or Pus/Odor)</p>
+                  <motion.div
+                    whileTap={FLUID_TAP_SUBTLE}
+                    transition={FLUID_SPRING}
+                    onClick={() => handleCardToggle('hasInfection')}
+                    className={`spotlight-card p-4 rounded-2xl border-2 cursor-pointer transition-all flex items-start gap-4 hover:-translate-y-[1px] ${formData.hasInfection ? 'border-amber-500 bg-amber-50/90 shadow-[0_10px_22px_-14px_rgba(217,119,6,0.24)]' : 'border-slate-200/80 bg-white/90 hover:border-amber-300'}`}
+                  >
+                    <input type="checkbox" readOnly checked={Boolean(formData.hasInfection)} className="relative z-10 mt-1 w-5 h-5 accent-amber-600 rounded pointer-events-none" />
+                    <div className="relative z-10">
+                      <p className="text-sm font-bold text-[#0f3d44]">Signs of Infection (Redness, Warmth, Swelling, or Pus/Odor)</p>
                       <p className="text-xs text-slate-500 mt-0.5">Select if the foot is noticeably red, swollen, warm to touch, or draining pus.</p>
                     </div>
-                  </div>
+                  </motion.div>
 
-                  <div onClick={() => handleCardToggle('isDeep')} className={`p-4 rounded-xl border-2 cursor-pointer transition-all flex items-start gap-4 ${formData.isDeep ? 'border-rose-500 bg-rose-50' : 'border-slate-100 bg-white hover:border-slate-300'}`}>
-                    <input type="checkbox" readOnly checked={formData.isDeep} className="mt-1 w-5 h-5 text-rose-600 rounded pointer-events-none" />
-                    <div>
-                      <p className="text-sm font-bold text-slate-900">Deep Tissue / Tendon Exposure</p>
+                  <motion.div
+                    whileTap={FLUID_TAP_SUBTLE}
+                    transition={FLUID_SPRING}
+                    onClick={() => handleCardToggle('isDeep')}
+                    className={`spotlight-card p-4 rounded-2xl border-2 cursor-pointer transition-all flex items-start gap-4 hover:-translate-y-[1px] ${formData.isDeep ? 'border-rose-500 bg-rose-50/90 shadow-[0_10px_22px_-14px_rgba(225,29,72,0.24)]' : 'border-slate-200/80 bg-white/90 hover:border-rose-300'}`}
+                  >
+                    <input type="checkbox" readOnly checked={formData.isDeep} className="relative z-10 mt-1 w-5 h-5 accent-rose-600 rounded pointer-events-none" />
+                    <div className="relative z-10">
+                      <p className="text-sm font-bold text-[#0f3d44]">Deep Tissue / Tendon Exposure</p>
                       <p className="text-xs text-slate-500 mt-0.5">Does the wound appear deep into muscle, tendon, or bone?</p>
                     </div>
-                  </div>
+                  </motion.div>
                 </div>
               </div>
             </div>
 
-            <div className="mt-8 pt-6 border-t border-slate-100 space-y-4">
-              <label className="flex items-start gap-3 p-4 rounded-2xl bg-teal-50/70 border border-teal-200 cursor-pointer">
+            <div className="mt-8 pt-6 border-t border-[#12464e]/[0.08] space-y-4">
+              <label className="spotlight-card flex items-start gap-3 p-4 rounded-2xl bg-[#edf7f6]/75 border border-[#12464e]/15 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={consentAccepted}
                   onChange={(e) => setConsentAccepted(e.target.checked)}
-                  className="mt-0.5 w-5 h-5 text-teal-600 rounded focus:ring-teal-500 shrink-0"
+                  className="relative z-10 mt-0.5 w-5 h-5 accent-[#12464e] rounded shrink-0"
                 />
-                <span className="text-xs text-slate-700 leading-relaxed font-medium">
-                  <strong className="text-slate-900">Patient Consent &amp; Privacy Notice:</strong> I understand this tool is an AI visual screening aid (not a medical diagnosis) and consent to secure transmission of my foot photograph and clinical intake details to authorized Heal6 clinicians for review.
+                <span className="relative z-10 text-xs text-slate-700 leading-relaxed font-medium">
+                  <strong className="text-[#0f3d44]">Patient Consent &amp; Privacy Notice:</strong> I understand this tool is an AI visual screening aid (not a medical diagnosis) and consent to secure transmission of my foot photograph and clinical intake details to authorized Heal6 clinicians for review.
                 </span>
               </label>
 
               <button
                 type="submit"
                 disabled={!consentAccepted}
-                className="w-full bg-teal-600 disabled:bg-slate-300 disabled:shadow-none disabled:cursor-not-allowed text-white font-bold py-5 rounded-2xl shadow-[0_10px_30px_rgba(13,148,136,0.25)] hover:bg-teal-500 hover:shadow-[0_15px_40px_rgba(13,148,136,0.35)] active:scale-[0.98] transition-all text-lg tracking-wide flex justify-center items-center gap-3 cursor-pointer"
+                className="w-full bg-[#12464e] hover:bg-[#0e373e] disabled:bg-slate-300 disabled:text-slate-500 disabled:shadow-none disabled:cursor-not-allowed text-white font-bold py-4.5 rounded-full shadow-[0_16px_36px_-12px_rgba(18,70,78,0.48),inset_0_1px_0_rgba(255,255,255,0.2)] fluid-pressable hover:-translate-y-[1px] transition-all text-[15.5px] tracking-wide flex justify-center items-center gap-3 cursor-pointer"
               >
-                <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.956 11.956 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" /></svg>
+                <ShieldCheck weight="fill" className={`w-6 h-6 ${consentAccepted ? 'text-[#aceba7]' : 'text-slate-500'}`} />
                 {!isOnline ? 'RUN PRELIMINARY OFFLINE SCREENING' : 'SUBMIT FOOT SCREENING FOR REVIEW'}
               </button>
 
               <div className="pt-2 flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-[11px] font-semibold text-slate-500">
-                <a href="/privacy" onClick={(e) => { e.preventDefault(); openLegalPage('/privacy') }} className="hover:text-teal-700 underline-offset-2 hover:underline">Privacy Policy</a>
+                <a href="/privacy" onClick={(e) => { e.preventDefault(); openLegalPage('/privacy') }} className="hover:text-[#12464e] underline-offset-2 hover:underline fluid-pressable">Privacy Policy</a>
                 <span>•</span>
-                <a href="/terms" onClick={(e) => { e.preventDefault(); openLegalPage('/terms') }} className="hover:text-teal-700 underline-offset-2 hover:underline">Terms of Use</a>
+                <a href="/terms" onClick={(e) => { e.preventDefault(); openLegalPage('/terms') }} className="hover:text-[#12464e] underline-offset-2 hover:underline fluid-pressable">Terms of Use</a>
                 <span>•</span>
-                <a href="/disclaimer" onClick={(e) => { e.preventDefault(); openLegalPage('/disclaimer') }} className="hover:text-teal-700 underline-offset-2 hover:underline">Medical Disclaimer</a>
+                <a href="/disclaimer" onClick={(e) => { e.preventDefault(); openLegalPage('/disclaimer') }} className="hover:text-[#12464e] underline-offset-2 hover:underline fluid-pressable">Medical Disclaimer</a>
                 <span>•</span>
-                <a href="/account-deletion" onClick={(e) => { e.preventDefault(); openLegalPage('/account-deletion') }} className="text-rose-600 hover:text-rose-700 underline-offset-2 hover:underline">Delete My Data</a>
+                <a href="/account-deletion" onClick={(e) => { e.preventDefault(); openLegalPage('/account-deletion') }} className="text-rose-600 hover:text-rose-700 underline-offset-2 hover:underline fluid-pressable">Delete My Data</a>
               </div>
             </div>
           </form>
-        </div>
+        </motion.div>
 
-        {/* Live WebRTC Camera & Auto-Centering Wound Cropper Modal */}
-        {isScannerOpen && (
-          <ScannerCropperModal
-            key={originalImageSrc || imagePreview ? 'crop-mode' : 'camera-mode'}
-            isOpen={isScannerOpen}
-            onClose={() => setIsScannerOpen(false)}
-            initialImageSrc={originalImageSrc || imagePreview}
-            initialFile={imageFile}
-            onConfirmCrop={({ file, originalDataUrl, dataUrl, previewDataUrl, cropData: nextCropData }) => {
-              setImageFile(file)
-              setOriginalImageSrc(originalDataUrl || dataUrl)
-              setCropData(nextCropData || null)
-              setImagePreview(previewDataUrl || dataUrl)
-            }}
-          />
-        )}
+        {/* Live WebRTC Camera & Auto-Centering Wound Cropper Modal (always mounted for exit animation) */}
+        <ScannerCropperModal
+          isOpen={isScannerOpen}
+          onClose={() => setIsScannerOpen(false)}
+          initialImageSrc={originalImageSrc || imagePreview}
+          initialFile={imageFile}
+          onConfirmCrop={({ file, originalDataUrl, dataUrl, previewDataUrl, cropData: nextCropData }) => {
+            setImageFile(file)
+            setOriginalImageSrc(originalDataUrl || dataUrl)
+            setCropData(nextCropData || null)
+            setImagePreview(previewDataUrl || dataUrl)
+          }}
+        />
 
         {/* Recover Walk-In Report / Registered Patient Sign-In Modal */}
-        {isRecoveryModalOpen && (
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="Access Your Screening Reports"
-            className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
-            onClick={() => setIsRecoveryModalOpen(false)}
-          >
-            <div
-              className="bg-white rounded-3xl max-w-md w-full shadow-2xl border border-slate-200 overflow-hidden"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="bg-[#0F594E] px-6 py-4 flex items-center justify-between text-white">
-                <div className="flex items-center gap-2">
-                  <Key weight="bold" className="text-xl text-teal-200" />
-                  <h3 className="font-extrabold text-base">Access Your Screening Reports</h3>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setIsRecoveryModalOpen(false)}
-                  className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
-                >
-                  <X weight="bold" />
-                </button>
-              </div>
-
-              <div className="p-5 space-y-4">
-                <div className="flex bg-slate-100 rounded-xl p-1 gap-1">
-                  <button
-                    type="button"
-                    onClick={() => { setRecoveryTab('code'); setRecoveryError('') }}
-                    className={`flex-1 py-2 rounded-lg text-xs font-bold cursor-pointer ${
-                      recoveryTab === 'code' ? 'bg-white text-teal-700 shadow-xs' : 'text-slate-500'
-                    }`}
-                  >
-                    Walk-In Access Code
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => { setRecoveryTab('account'); setRecoveryError('') }}
-                    className={`flex-1 py-2 rounded-lg text-xs font-bold cursor-pointer flex items-center justify-center gap-1 ${
-                      recoveryTab === 'account' ? 'bg-white text-teal-700 shadow-xs' : 'text-slate-500'
-                    }`}
-                  >
-                    <SignIn weight="bold" />
-                    <span>Mobile App Account</span>
-                  </button>
-                </div>
-
-                {recoveryError && (
-                  <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
-                    {recoveryError}
-                  </div>
-                )}
-                {recoveryInfo && (
-                  <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold">
-                    {recoveryInfo}
-                  </div>
-                )}
-
-                {recoveryTab === 'code' ? (
-                  <form onSubmit={handleLookupWalkinReport} className="space-y-3">
-                    <p className="text-xs text-slate-600 leading-relaxed">
-                      Enter the <strong>Report Number</strong> and <strong>6-character Access Code</strong> shown after your screening to view doctor updates and download your PDF.
-                    </p>
-                    <div>
-                      <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Report Number</label>
-                      <input
-                        type="text"
-                        required
-                        value={lookupReportNo}
-                        onChange={(e) => setLookupReportNo(e.target.value)}
-                        placeholder="H6-20261128-AB12CD"
-                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-mono font-bold text-slate-800 uppercase"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Access Code</label>
-                      <input
-                        type="text"
-                        required
-                        value={lookupCodeInput}
-                        onChange={(e) => setLookupCodeInput(e.target.value)}
-                        placeholder="XXX-XXX"
-                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-mono font-bold text-slate-800 uppercase tracking-widest"
-                      />
-                    </div>
-                    <button
-                      type="submit"
-                      disabled={recoveryBusy}
-                      className="w-full py-3 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
-                    >
-                      {recoveryBusy ? 'Looking up report...' : 'Recover My Screening Report'}
-                    </button>
-                  </form>
-                ) : webAccountUser ? (
-                  <div className="space-y-3">
-                    <div className="flex items-center justify-between text-xs bg-teal-50 border border-teal-200 p-3 rounded-xl">
-                      <span className="font-bold text-teal-900">Signed in as {webAccountUser.email}</span>
-                      <button type="button" onClick={handleWebAccountSignOut} className="text-rose-600 font-bold cursor-pointer">
-                        Sign Out
-                      </button>
-                    </div>
-                    {accountReports.length === 0 ? (
-                      <p className="text-xs text-slate-500 text-center py-4">No screening reports on file yet.</p>
-                    ) : (
-                      <div className="max-h-60 overflow-y-auto space-y-2">
-                        {accountReports.map((rep) => (
-                          <button
-                            key={rep.reportNumber || rep.assessmentId}
-                            type="button"
-                            disabled={loadingReportDetail}
-                            onClick={() => openAccountReportDetail(rep)}
-                            className="w-full text-left p-3 rounded-xl border border-slate-200 hover:border-teal-400 hover:bg-teal-50/40 disabled:opacity-60 transition-colors cursor-pointer flex items-center justify-between gap-2"
-                          >
-                            <div>
-                              <div className="text-xs font-mono font-bold text-slate-900">{rep.reportNumber}</div>
-                              <div className="text-[11px] text-slate-500">
-                                {rep.generatedAt ? new Date(rep.generatedAt).toLocaleDateString() : ''} · {rep.riskLevel || rep.triageLevel}
-                              </div>
-                            </div>
-                            <span className="text-[11px] font-bold text-teal-700">{loadingReportDetail ? 'Loading…' : 'Open →'}</span>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="space-y-3">
-                    <div className="flex gap-1.5 text-[11px] font-bold">
-                      <button
-                        type="button"
-                        onClick={() => { setAccountAuthMode('signin'); setRecoveryError(''); setRecoveryInfo('') }}
-                        className={`px-2.5 py-1 rounded-lg cursor-pointer ${accountAuthMode === 'signin' ? 'bg-teal-100 text-teal-900' : 'text-slate-500 hover:text-slate-700'}`}
-                      >
-                        Sign In
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => { setAccountAuthMode('signup'); setRecoveryError(''); setRecoveryInfo('') }}
-                        className={`px-2.5 py-1 rounded-lg cursor-pointer ${accountAuthMode === 'signup' ? 'bg-teal-100 text-teal-900' : 'text-slate-500 hover:text-slate-700'}`}
-                      >
-                        Create Account
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => { setAccountAuthMode('reset'); setResetStep('request'); setRecoveryError(''); setRecoveryInfo('') }}
-                        className={`px-2.5 py-1 rounded-lg cursor-pointer ${accountAuthMode === 'reset' ? 'bg-teal-100 text-teal-900' : 'text-slate-500 hover:text-slate-700'}`}
-                      >
-                        Reset Password
-                      </button>
-                    </div>
-
-                    {accountAuthMode === 'signin' && (
-                      <form onSubmit={handleWebPatientSignIn} className="space-y-3">
-                        <p className="text-xs text-slate-600 leading-relaxed">
-                          Sign in with your Heal6 patient email and password to view all saved foot screenings, doctor prescriptions, and appointments.
-                        </p>
-                        <div>
-                          <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Email Address</label>
-                          <input
-                            type="email"
-                            required
-                            value={loginEmail}
-                            onChange={(e) => setLoginEmail(e.target.value)}
-                            placeholder="patient@example.com"
-                            className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800"
-                          />
-                        </div>
-                        <div>
-                          <div className="flex items-center justify-between mb-1">
-                            <label className="block text-[11px] font-bold text-slate-500 uppercase">Password</label>
-                            <button
-                              type="button"
-                              onClick={() => { setResetEmail(loginEmail.trim()); setResetStep('request'); setAccountAuthMode('reset'); setRecoveryError(''); setRecoveryInfo('') }}
-                              className="text-[11px] font-bold text-teal-700 hover:underline cursor-pointer"
-                            >
-                              Forgot Password?
-                            </button>
-                          </div>
-                          <input
-                            type="password"
-                            required
-                            value={loginPassword}
-                            onChange={(e) => setLoginPassword(e.target.value)}
-                            placeholder="••••••••"
-                            className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800"
-                          />
-                        </div>
-                        <button
-                          type="submit"
-                          disabled={recoveryBusy}
-                          className="w-full py-3 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
-                        >
-                          {recoveryBusy ? 'Signing in...' : 'Sign In & Load Reports'}
-                        </button>
-                      </form>
-                    )}
-
-                    {accountAuthMode === 'signup' && (
-                      <form onSubmit={handleWebPatientSignUp} className="space-y-2.5">
-                        <div>
-                          <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Full Name</label>
-                          <input
-                            type="text"
-                            required
-                            value={signupName}
-                            onChange={(e) => setSignupName(e.target.value)}
-                            placeholder="Your full name"
-                            className="w-full px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Email Address</label>
-                          <input
-                            type="email"
-                            required
-                            value={signupEmail}
-                            onChange={(e) => setSignupEmail(e.target.value)}
-                            placeholder="patient@example.com"
-                            className="w-full px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800"
-                          />
-                        </div>
-                        <div className="grid grid-cols-2 gap-2">
-                          <div>
-                            <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Password</label>
-                            <input
-                              type="password"
-                              required
-                              value={signupPassword}
-                              onChange={(e) => setSignupPassword(e.target.value)}
-                              placeholder="Min 8 chars"
-                              className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Confirm</label>
-                            <input
-                              type="password"
-                              required
-                              value={signupConfirm}
-                              onChange={(e) => setSignupConfirm(e.target.value)}
-                              placeholder="Repeat"
-                              className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800"
-                            />
-                          </div>
-                        </div>
-                        <label className="flex items-start gap-2 text-[11px] text-slate-600 cursor-pointer pt-1">
-                          <input
-                            type="checkbox"
-                            checked={signupConsent}
-                            onChange={(e) => setSignupConsent(e.target.checked)}
-                            className="mt-0.5 rounded text-teal-600"
-                          />
-                          <span>I consent to Heal6 clinical screening terms and secure medical data storage.</span>
-                        </label>
-                        <button
-                          type="submit"
-                          disabled={recoveryBusy}
-                          className="w-full py-3 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
-                        >
-                          {recoveryBusy ? 'Creating Account...' : 'Create Patient Account'}
-                        </button>
-                      </form>
-                    )}
-
-                    {accountAuthMode === 'reset' && (
-                      <form onSubmit={resetStep === 'request' ? handleWebRequestPasswordReset : handleWebConfirmPasswordReset} className="space-y-2.5">
-                        <div>
-                          <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Registered Email</label>
-                          <input
-                            type="email"
-                            required
-                            disabled={resetStep === 'confirm'}
-                            value={resetEmail}
-                            onChange={(e) => setResetEmail(e.target.value)}
-                            placeholder="patient@example.com"
-                            className="w-full px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800"
-                          />
-                        </div>
-                        {resetStep === 'confirm' && (
-                          <>
-                            <div>
-                              <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">6-Digit Reset Code</label>
-                              <input
-                                type="text"
-                                required
-                                value={resetCode}
-                                onChange={(e) => setResetCode(e.target.value)}
-                                placeholder="Enter 6-digit code"
-                                className="w-full px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs font-mono font-bold tracking-widest text-slate-800"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">New Password (Min 8 chars)</label>
-                              <input
-                                type="password"
-                                required
-                                value={resetNewPass}
-                                onChange={(e) => setResetNewPass(e.target.value)}
-                                placeholder="New password"
-                                className="w-full px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800"
-                              />
-                            </div>
-                          </>
-                        )}
-                        <button
-                          type="submit"
-                          disabled={recoveryBusy}
-                          className="w-full py-3 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
-                        >
-                          {recoveryBusy ? 'Submitting...' : (resetStep === 'request' ? 'Send Reset Code' : 'Update Password')}
-                        </button>
-                      </form>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
+        {recoveryModal}
       </div>
     )
   }
@@ -2176,25 +2476,42 @@ export default function App() {
   // ==========================================
   if (appState === 'analyzing') {
     return (
-      <div className="min-h-screen bg-[#050507] flex flex-col items-center justify-center p-6 text-center">
-        <div className="animate-spin rounded-full h-16 w-16 border-t-4 border-b-4 border-teal-500 mb-6 shadow-[0_0_20px_#14b8a6]"></div>
-        <h2 className="text-2xl font-semibold text-white tracking-wide">Analyzing Your Foot Photo...</h2>
-        <p className="text-teal-400 mt-3 opacity-90 text-sm font-mono max-w-md">{analyzingStatus}</p>
-        {isOnline && (
-          <button
-            type="button"
-            onClick={() => {
-              if (submitAbortRef.current) {
-                submitAbortRef.current.abort()
-              } else {
-                setAppState('intake')
-              }
-            }}
-            className="mt-6 px-4 py-2 rounded-xl border border-slate-700 text-slate-300 hover:text-white hover:border-slate-500 text-xs font-bold transition-colors cursor-pointer"
-          >
-            Cancel Upload
-          </button>
-        )}
+      <div className="min-h-screen fluid-canvas relative overflow-hidden flex flex-col items-center justify-center p-6 text-center">
+        <CustomCursor />
+        <div className="ambient-light-ray" aria-hidden="true" />
+        <motion.div
+          initial={{ opacity: 0, scale: 0.96, y: 12 }}
+          animate={{ opacity: 1, scale: 1, y: 0 }}
+          transition={FLUID_SPRING}
+          className="relative z-10 glass-panel-luxury spotlight-card rounded-[28px] p-10 max-w-md w-full flex flex-col items-center"
+        >
+          <div className="relative w-20 h-20 mb-6 flex items-center justify-center">
+            <div className="absolute inset-0 rounded-full border-2 border-[#12464e]/15 border-t-[#12464e] animate-orbit-slow" />
+            <div className="absolute inset-2.5 rounded-full border-2 border-[#aceba7]/35 border-b-[#aceba7] animate-orbit-reverse" />
+            <div className="w-8 h-8 rounded-full bg-[#12464e] text-[#aceba7] flex items-center justify-center shadow-[0_6px_18px_-6px_rgba(18,70,78,0.55)]">
+              <ShieldCheck weight="fill" className="text-lg" />
+            </div>
+          </div>
+          <h2 className="text-xl font-extrabold text-[#0f3d44] tracking-[-0.02em]">Analyzing Your Foot Photo...</h2>
+          <p className="mt-3 px-3.5 py-1.5 rounded-full bg-[#edf7f6] border border-[#12464e]/12 text-[#12464e] text-xs font-mono font-semibold max-w-sm">
+            {analyzingStatus}
+          </p>
+          {isOnline && (
+            <button
+              type="button"
+              onClick={() => {
+                if (submitAbortRef.current) {
+                  submitAbortRef.current.abort()
+                } else {
+                  setAppState('intake')
+                }
+              }}
+              className="mt-6 px-5 py-2.5 rounded-full bg-white/95 hover:bg-white border border-slate-200/90 text-slate-700 hover:text-[#0f3d44] text-xs font-bold shadow-[0_4px_12px_-6px_rgba(15,42,54,0.14)] fluid-pressable transition-all cursor-pointer"
+            >
+              Cancel Upload
+            </button>
+          )}
+        </motion.div>
       </div>
     )
   }
@@ -2203,7 +2520,9 @@ export default function App() {
   // VIEW 3: DYNAMIC REPORT
   // ==========================================
   return (
-    <>
+    <div className="relative overflow-x-hidden min-h-screen">
+      <CustomCursor />
+      <div className="ambient-light-ray no-print" aria-hidden="true" />
       <TopActionBar
         onOpenReverify={() => setIsReverifyOpen(true)}
         onRefreshStatus={handleManualStatusRefresh}
@@ -2216,19 +2535,18 @@ export default function App() {
         pdfUrl={aiReport?.pdfUrl || aiReport?.pdf_url}
         onDownloadPdf={handleDownloadOfficialPdf}
         webAccountUser={webAccountUser}
-        onOpenMyReports={() => {
-          setRecoveryTab('account')
+        onOpenMyReports={handleOpenMyReports}
+        onOpenRecover={() => {
+          setRecoveryTab('code')
+          setRecoveryError('')
           setIsRecoveryModalOpen(true)
-          if (webAccountUser) {
-            fetchAuthenticatedReports().then(setAccountReports).catch(() => {})
-          }
         }}
         onSignOut={handleWebAccountSignOut}
       />
 
       {inlineNotice && (
-        <div className="max-w-5xl mx-auto px-4 pt-4 no-print">
-          <div className={`p-3 rounded-xl border text-xs font-bold flex items-center justify-between gap-2 ${
+        <div className="relative z-10 max-w-5xl mx-auto px-4 pt-4 no-print">
+          <div className={`p-3.5 rounded-2xl border text-xs font-bold flex items-center justify-between gap-2 ${
             inlineNotice.type === 'error'
               ? 'bg-rose-50 border-rose-300 text-rose-800'
               : inlineNotice.type === 'success'
@@ -2236,7 +2554,7 @@ export default function App() {
               : 'bg-sky-50 border-sky-300 text-sky-900'
           }`}>
             <span>{inlineNotice.text}</span>
-            <button type="button" onClick={() => setInlineNotice(null)} className="p-1 cursor-pointer">
+            <button type="button" onClick={() => setInlineNotice(null)} className="p-1 cursor-pointer fluid-pressable">
               <X weight="bold" />
             </button>
           </div>
@@ -2245,17 +2563,17 @@ export default function App() {
 
       {/* Save Your Walk-In Report Access Code Banner */}
       {patientData.lookupCode && !patientData.isOfflineEdge && (
-        <div className="max-w-5xl mx-auto px-4 pt-4 no-print">
-          <div className="p-4 rounded-2xl bg-teal-50 border-2 border-teal-200 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-start gap-3">
-              <div className="w-9 h-9 rounded-xl bg-teal-600 text-white flex items-center justify-center shrink-0">
+        <div className="relative z-10 max-w-5xl mx-auto px-4 pt-4 no-print">
+          <div className="spotlight-card p-4 rounded-[24px] bg-[#edf7f6]/90 backdrop-blur-xl border border-[#12464e]/18 shadow-[0_12px_28px_-16px_rgba(18,70,78,0.24)] flex flex-wrap items-center justify-between gap-3">
+            <div className="relative z-10 flex items-start gap-3">
+              <div className="w-10 h-10 rounded-2xl bg-[#12464e] text-[#aceba7] flex items-center justify-center shrink-0 shadow-[0_6px_14px_-6px_rgba(18,70,78,0.5)]">
                 <Key weight="bold" className="text-lg" />
               </div>
-              <div className="text-xs text-teal-950">
+              <div className="text-xs text-[#0f3d44]">
                 <strong className="font-extrabold block text-sm">Save Your Report Recovery Code</strong>
-                <span className="text-teal-800">
-                  Use Report <strong className="font-mono">{patientData.reportId}</strong> and Access Code{' '}
-                  <strong className="font-mono bg-white px-2 py-0.5 rounded border border-teal-300 tracking-widest">{patientData.lookupCode}</strong>{' '}
+                <span className="text-slate-600">
+                  Use Report <strong className="font-mono text-[#0f3d44] fluid-metric">{patientData.reportId}</strong> and Access Code{' '}
+                  <strong className="font-mono bg-white px-2 py-0.5 rounded-lg border border-[#12464e]/25 text-[#12464e] tracking-widest fluid-metric">{patientData.lookupCode}</strong>{' '}
                   anytime to check doctor review updates or re-download your PDF.
                 </span>
               </div>
@@ -2268,16 +2586,21 @@ export default function App() {
                 setCopiedCode(true)
                 setTimeout(() => setCopiedCode(false), 2500)
               }}
-              className="px-3.5 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0"
+              className="relative z-10 px-4 py-2.5 rounded-full bg-[#12464e] hover:bg-[#0e373e] text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0 fluid-pressable shadow-[0_8px_18px_-8px_rgba(18,70,78,0.45)] transition-all"
             >
-              {copiedCode ? <Check weight="bold" /> : <Copy weight="bold" />}
+              {copiedCode ? <Check weight="bold" className="text-[#aceba7]" /> : <Copy weight="bold" className="text-[#aceba7]" />}
               <span>{copiedCode ? 'Copied!' : 'Copy Details'}</span>
             </button>
           </div>
         </div>
       )}
 
-      <div className="report-paper animate-fade-in">
+      <motion.div
+        initial={{ opacity: 0, y: 14 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={FLUID_SPRING}
+        className="report-paper relative z-10 mx-3 md:mx-6 xl:mx-auto"
+      >
         <div className="top-accent" style={{ backgroundColor: patientData.triageColor }}></div>
 
         <PatientHeader data={patientData} />
@@ -2290,16 +2613,16 @@ export default function App() {
               return (
                 <div
                   key={ref.referralCode || ref.id}
-                  className={`p-4 rounded-2xl border-2 flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-3 ${
-                    isStat ? 'bg-rose-50 border-rose-400 text-rose-950' : 'bg-amber-50 border-amber-400 text-amber-950'
+                  className={`spotlight-card p-4.5 rounded-[24px] border flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-3 shadow-[0_12px_28px_-16px_rgba(15,42,54,0.2)] ${
+                    isStat ? 'bg-rose-50/95 border-rose-300 text-rose-950' : 'bg-amber-50/95 border-amber-300 text-amber-950'
                   }`}
                 >
-                  <div className="space-y-1">
+                  <div className="relative z-10 space-y-1.5">
                     <div className="flex items-center gap-2 flex-wrap">
-                      <span className={`text-[11px] font-extrabold uppercase px-2.5 py-0.5 rounded-full ${isStat ? 'bg-rose-600 text-white' : 'bg-amber-600 text-white'}`}>
+                      <MetricBadge tone={isStat ? 'critical' : 'moderate'} dot pulse={isStat}>
                         Specialist Directive · {String(ref.priority || 'EXPEDITED').toUpperCase()}
-                      </span>
-                      <span className="text-[11px] font-mono font-bold opacity-75">{ref.referralCode}</span>
+                      </MetricBadge>
+                      <span className="text-[11px] font-mono font-bold opacity-75 fluid-metric">{ref.referralCode}</span>
                     </div>
                     <p className="text-sm font-extrabold">{ref.departmentLabel}</p>
                     <p className="text-xs opacity-80">
@@ -2309,7 +2632,7 @@ export default function App() {
                   </div>
                   <button
                     onClick={() => setIsScheduleOpen(true)}
-                    className={`shrink-0 px-4 py-2.5 rounded-xl text-xs font-extrabold text-white shadow cursor-pointer ${
+                    className={`relative z-10 shrink-0 px-4 py-2.5 rounded-full text-xs font-extrabold text-white shadow cursor-pointer fluid-pressable transition-all ${
                       isStat ? 'bg-rose-600 hover:bg-rose-700' : 'bg-amber-600 hover:bg-amber-700'
                     }`}
                   >
@@ -2347,11 +2670,12 @@ export default function App() {
             currentArea={patientData.currentArea}
             healingEstimateText={patientData.healingEstimate}
             status={patientData.currentPhase}
+            queuedWithoutEdgeAi={patientData.queuedWithoutEdgeAi}
           />
         </div>
 
         <ReportFooter data={patientData} onOpenLegal={openLegalPage} />
-      </div>
+      </motion.div>
 
       <ScheduleModal
         isOpen={isScheduleOpen}
@@ -2406,78 +2730,96 @@ export default function App() {
         reportNumber={patientData.reportId}
       />
       <ToolkitModal isOpen={isToolkitOpen} onClose={() => setIsToolkitOpen(false)} data={patientData} />
+      {recoveryModal}
 
       {/* Confirmation before wiping active screening report */}
-      {confirmNewScanOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Start a New Foot Screening"
-          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 no-print"
-          onClick={() => setConfirmNewScanOpen(false)}
-        >
-          <div
-            className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <h3 className="text-base font-extrabold text-slate-900">Start a New Foot Screening?</h3>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              Returning to the Intake Portal will close this report view.
-              {patientData.lookupCode ? (
-                <>
-                  {' '}Make sure you saved Report <strong className="font-mono text-slate-900">{patientData.reportId}</strong> and Access Code{' '}
-                  <strong className="font-mono text-teal-700">{patientData.lookupCode}</strong> so you can reopen it later.
-                </>
-              ) : null}
-            </p>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setConfirmNewScanOpen(false)}
-                className="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer"
-              >
-                Stay on Report
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setConfirmNewScanOpen(false)
-                  clearActiveWebReportState()
-                  sessionStorage.removeItem('heal6_web_patient_id')
-                  if (!webAccountUser) {
-                    setPatientSessionToken(null)
-                  }
-                  setAiReport(null)
-                  setVascularReferrals([])
-                  setAppointmentsList([])
-                  setConfirmedAppointment(null)
-                  setReportMetadata({ id: '', date: '' })
-                  setFormData({
-                    name: "",
-                    age: "",
-                    gender: "Male",
-                    diabetesType: "Type 2 Diabetes",
-                    isHindfoot: false,
-                    hasIschemia: false,
-                    hasNeuropathy: false,
-                    hasInfection: false,
-                    isDeep: false,
-                  })
-                  setConsentAccepted(false)
-                  setAppState('intake')
-                  setImageFile(null)
-                  setOriginalImageSrc(null)
-                  setCropData(null)
-                  setImagePreview(null)
-                }}
-                className="px-4 py-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold cursor-pointer"
-              >
-                Start New Screening
-              </button>
+      <FluidModal
+        isOpen={Boolean(confirmNewScanOpen)}
+        onClose={() => setConfirmNewScanOpen(false)}
+        maxWidthClass="max-w-md"
+        ariaLabel="Start a New Foot Screening"
+        backdropClassName="no-print"
+        panelClassName="rounded-[28px] bg-white/95 backdrop-blur-2xl border border-white/85 shadow-[0_36px_90px_-20px_rgba(12,38,48,0.34),0_6px_20px_-6px_rgba(12,38,48,0.12),inset_0_1.5px_0_rgba(255,255,255,0.96)] text-slate-900"
+      >
+        {/* Deep Teal Signature Header (matched to Doctor Portal screenshots) */}
+        <div className="bg-[#12464e] px-6 py-4 flex items-center justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-2xl bg-white/12 border border-white/15 text-[#aceba7] flex items-center justify-center shrink-0">
+              <ShieldCheck weight="fill" className="text-lg" />
             </div>
+            <h3 className="text-[15.5px] font-extrabold text-white tracking-[-0.015em]">Start a New Foot Screening?</h3>
+          </div>
+          <button
+            type="button"
+            onClick={() => setConfirmNewScanOpen(false)}
+            aria-label="Close modal"
+            className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center text-white/85 hover:text-white fluid-pressable cursor-pointer shrink-0"
+          >
+            <X weight="bold" className="text-sm" />
+          </button>
+        </div>
+
+        <div className="p-6 space-y-5 bg-gradient-to-b from-[#f8fcfb] via-[#fbfefd] to-white">
+          <p className="text-xs text-slate-600 leading-relaxed">
+            Returning to the Intake Portal will close this report view.
+            {patientData.lookupCode ? (
+              <>
+                {' '}Make sure you saved Report <strong className="font-mono text-[#0f3d44] fluid-metric">{patientData.reportId}</strong> and Access Code{' '}
+                <strong className="font-mono text-[#12464e] fluid-metric">{patientData.lookupCode}</strong> so you can reopen it later.
+              </>
+            ) : null}
+          </p>
+          <div className="flex justify-end gap-2.5 pt-2 border-t border-slate-100">
+            <button
+              type="button"
+              onClick={() => setConfirmNewScanOpen(false)}
+              className="px-4 py-2.5 rounded-full bg-white hover:bg-slate-50 border border-slate-200/90 text-slate-700 text-xs font-bold fluid-pressable transition-all cursor-pointer"
+            >
+              Stay on Report
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setConfirmNewScanOpen(false)
+                clearActiveWebReportState()
+                sessionStorage.removeItem('heal6_web_patient_id')
+                if (!webAccountUser) {
+                  setPatientSessionToken(null)
+                }
+                setAiReport(null)
+                setVascularReferrals([])
+                setAppointmentsList([])
+                setConfirmedAppointment(null)
+                setReportMetadata({ id: '', date: '' })
+                setFormData({
+                  name: "",
+                  age: "",
+                  gender: "Male",
+                  diabetesType: "Type 2 Diabetes",
+                  hba1c: "",
+                  isHindfoot: false,
+                  hasIschemia: false,
+                  hasNeuropathy: false,
+                  hasInfection: false,
+                  isDeep: false,
+                })
+                if (webAccountUser) {
+                  prefilledAccountRef.current = null
+                }
+                setConsentAccepted(false)
+                setAppState('intake')
+                setImageFile(null)
+                setOriginalImageSrc(null)
+                setCropData(null)
+                setImagePreview(null)
+              }}
+              className="px-5 py-2.5 rounded-full bg-[#12464e] hover:bg-[#0e373e] text-white text-xs font-bold shadow-[0_10px_22px_-10px_rgba(18,70,78,0.5)] fluid-pressable transition-all cursor-pointer"
+            >
+              Start New Screening
+            </button>
           </div>
         </div>
-      )}
-    </>
+      </FluidModal>
+    </div>
   )
 }

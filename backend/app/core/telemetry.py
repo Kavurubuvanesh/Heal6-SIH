@@ -6,17 +6,21 @@ Phase 14: Enterprise APM & Prometheus Instrumentation
 import time
 import os
 import re
+import threading
 import psutil
 from typing import Dict, Any, List
 import numpy as np
 
+_UUID_SEGMENT_RE = re.compile(r'/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?=/|$)')
 _DYNAMIC_SEGMENT_RE = re.compile(r'/(?:DFU|PAT|PT|H6|REP|ASMT|NODE)-[A-Za-z0-9_\-]+|/\d+(?=/|$)')
+_MAX_TRACKED_ENDPOINTS = 200
 
 
 class ClinicalObservabilityRegistry:
-    """Enterprise APM and Prometheus Metrics Collector"""
+    """Thread-safe Enterprise APM and Prometheus Metrics Collector"""
 
     def __init__(self):
+        self._lock = threading.Lock()
         self.start_time = time.time()
         self.request_counts: Dict[str, int] = {}
         self.error_counts: Dict[str, int] = {}
@@ -42,23 +46,33 @@ class ClinicalObservabilityRegistry:
         except Exception:
             return 0
 
-    def record_request(self, path: str, method: str, duration_sec: float, status_code: int = 200):
-        normalized_path = _DYNAMIC_SEGMENT_RE.sub("/{id}", path)
-        key = f"{method} {normalized_path}"
-        self.request_counts[key] = self.request_counts.get(key, 0) + 1
-        if status_code >= 400:
-            self.error_counts[key] = self.error_counts.get(key, 0) + 1
+    @staticmethod
+    def _normalize_path(path: str) -> str:
+        clean = _UUID_SEGMENT_RE.sub("/{id}", str(path or "/"))
+        clean = _DYNAMIC_SEGMENT_RE.sub("/{id}", clean)
+        return clean
 
-        self.latency_samples.append(duration_sec)
-        if len(self.latency_samples) > 2000:
-            self.latency_samples.pop(0)
+    def record_request(self, path: str, method: str, duration_sec: float, status_code: int = 200):
+        normalized_path = self._normalize_path(path)
+        key = f"{method} {normalized_path}"
+        with self._lock:
+            if key not in self.request_counts and len(self.request_counts) >= _MAX_TRACKED_ENDPOINTS:
+                key = f"{method} /__other__"
+            self.request_counts[key] = self.request_counts.get(key, 0) + 1
+            if status_code >= 400:
+                self.error_counts[key] = self.error_counts.get(key, 0) + 1
+
+            self.latency_samples.append(duration_sec)
+            if len(self.latency_samples) > 2000:
+                self.latency_samples.pop(0)
 
     def record_tensor_latency(self, model_name: str, duration_sec: float):
-        if model_name not in self.tensor_latencies:
-            self.tensor_latencies[model_name] = []
-        self.tensor_latencies[model_name].append(duration_sec)
-        if len(self.tensor_latencies[model_name]) > 500:
-            self.tensor_latencies[model_name].pop(0)
+        with self._lock:
+            if model_name not in self.tensor_latencies:
+                self.tensor_latencies[model_name] = []
+            self.tensor_latencies[model_name].append(duration_sec)
+            if len(self.tensor_latencies[model_name]) > 500:
+                self.tensor_latencies[model_name].pop(0)
 
     def get_percentiles(self, samples: List[float]) -> Dict[str, float]:
         if not samples:
@@ -72,25 +86,28 @@ class ClinicalObservabilityRegistry:
         }
 
     def get_apm_telemetry_summary(self) -> Dict[str, Any]:
-        total_requests = sum(self.request_counts.values())
-        total_errors = sum(self.error_counts.values())
+        with self._lock:
+            total_requests = sum(self.request_counts.values())
+            total_errors = sum(self.error_counts.values())
+            latency_copy = list(self.latency_samples)
+            tensor_copy = {stage: list(samples) for stage, samples in self.tensor_latencies.items()}
+
         error_rate = (total_errors / max(total_requests, 1)) * 100.0
+        percentiles = self.get_percentiles(latency_copy)
 
-        percentiles = self.get_percentiles(self.latency_samples)
-
+        ram_measured = True
         try:
             ram_mb = round(self._process.memory_info().rss / (1024 * 1024), 1)
             cpu_pct = round(self._process.cpu_percent(interval=None), 1)
         except Exception:
-            ram_mb = 184.5
-            cpu_pct = 4.2
+            ram_mb = 0.0
+            cpu_pct = 0.0
+            ram_measured = False
 
         uptime_sec = round(time.time() - self.start_time, 0)
         active_ws = self._get_live_stream_count()
 
-        stage_breakdown = {}
-        for stage, samples in self.tensor_latencies.items():
-            stage_breakdown[stage] = self.get_percentiles(samples)
+        stage_breakdown = {stage: self.get_percentiles(samples) for stage, samples in tensor_copy.items()}
 
         return {
             "uptime_seconds": int(uptime_sec),
@@ -103,22 +120,35 @@ class ClinicalObservabilityRegistry:
             "resource_telemetry": {
                 "process_ram_mb": ram_mb,
                 "process_cpu_percent": cpu_pct,
-                "onnx_wasm_leak_bytes": 0,
+                "ram_measurement_available": ram_measured,
                 "active_websocket_subscribers": active_ws
             }
         }
 
     def export_prometheus_text(self) -> str:
         active_ws = self._get_live_stream_count()
+        with self._lock:
+            counts_snapshot = list(self.request_counts.items())
+            latency_copy = list(self.latency_samples)
+            conv_samples = list(self.tensor_latencies.get("convnext_gatekeeper", []))
+            unet_samples = list(self.tensor_latencies.get("unet_tissue_segmentation", []))
+
         lines = [
             "# HELP heal6_http_requests_total Total number of HTTP requests processed",
             "# TYPE heal6_http_requests_total counter"
         ]
-        for endpoint, count in self.request_counts.items():
+        for endpoint, count in counts_snapshot:
             safe_ep = endpoint.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "")
             lines.append(f'heal6_http_requests_total{{endpoint="{safe_ep}"}} {count}')
 
-        p95 = self.get_percentiles(self.latency_samples)["p95_ms"]
+        # Prefer genuine ML inference stage latencies when recorded; fall back to request latencies on fresh boot
+        n_ml = min(len(conv_samples), len(unet_samples))
+        if n_ml > 0:
+            combined_ml = [conv_samples[-i] + unet_samples[-i] for i in range(1, n_ml + 1)]
+            p95 = self.get_percentiles(combined_ml)["p95_ms"]
+        else:
+            p95 = self.get_percentiles(latency_copy)["p95_ms"]
+
         lines.extend([
             "",
             "# HELP heal6_inference_p95_milliseconds 95th percentile ML inference latency in ms",

@@ -131,7 +131,7 @@ export default function LandingPage({ onEnterWorkstation, onOpenLegal }) {
   }
 
   return (
-    <div className="min-h-screen bg-[#f4f8f5] dark:bg-[#0e120f] text-slate-800 dark:text-slate-100 selection:bg-[#aceba7]/30 selection:text-[#12464e] dark:selection:text-[#aceba7] overflow-x-hidden font-sans relative transition-colors duration-300">
+    <div className="min-h-screen fluid-canvas text-slate-800 selection:bg-[#aceba7]/30 selection:text-[#12464e] overflow-x-hidden font-sans relative transition-colors duration-300">
       {/* Full-bleed ambient lighting glow layers & Volumetric Light Rays (Screenshot 1 & 3 inspired) */}
       <div className="fixed inset-0 pointer-events-none overflow-hidden -z-0">
         <div className="ambient-light-ray opacity-70" />
@@ -145,9 +145,9 @@ export default function LandingPage({ onEnterWorkstation, onOpenLegal }) {
         <div className="absolute bottom-10 left-1/2 -translate-x-1/2 w-[1000px] h-[600px] bg-[#12464e]/[0.06] dark:bg-[#aceba7]/[0.02] rounded-full blur-[160px]" />
       </div>
 
-      {/* 1. TOP NAVIGATION WITH MOTION TRANSITIONS */}
-      <header className="fixed top-0 inset-x-0 z-40 bg-white/80 dark:bg-[#0e120f]/85 backdrop-blur-2xl border-b border-[#12464e]/10 dark:border-[#223229] shadow-xs dark:shadow-2xs transition-all duration-300">
-        <div className="max-w-[1440px] mx-auto px-6 sm:px-10 lg:px-12 h-20 flex items-center justify-between gap-6">
+      {/* 1. TOP NAVIGATION — Floating Frosted Liquid Glass Capsule */}
+      <header className="fixed top-3 inset-x-3 sm:inset-x-6 z-40 max-w-[1400px] mx-auto rounded-full fluid-glass-elevated transition-all duration-300">
+        <div className="px-5 sm:px-7 h-16 sm:h-[68px] flex items-center justify-between gap-6">
           {/* Brand Logo */}
           <div className="flex items-center shrink-0">
             <Heal6Logo size="normal" />
@@ -281,7 +281,7 @@ export default function LandingPage({ onEnterWorkstation, onOpenLegal }) {
                 whileHover={{ scale: 1.03 }}
                 whileTap={{ scale: 0.98 }}
                 onClick={(e) => scrollToSection(e, 'technology')}
-                className="px-5 py-2.5 rounded-full text-xs font-bold text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:border-[#0d9488] dark:hover:border-teal-400 hover:text-[#0d9488] dark:hover:text-teal-400 transition-all cursor-pointer bg-white/60 dark:bg-[#0c1524]/85 backdrop-blur-xl/60"
+                className="px-5 py-2.5 rounded-full text-xs font-bold text-[#12464e] fluid-glass fluid-pressable hover:border-[#0d9488] hover:text-[#0d9488] cursor-pointer"
               >
                 View Architecture
               </motion.button>
@@ -295,17 +295,17 @@ export default function LandingPage({ onEnterWorkstation, onOpenLegal }) {
               }}
               className="flex flex-wrap items-center gap-2 pt-1"
             >
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold bg-white/80 dark:bg-[#0c1524]/85 backdrop-blur-xl/80 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 shadow-xs backdrop-blur-xs">
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold fluid-glass text-slate-700">
                 <span>🩺</span>
                 <span>IWGDF 2023 Compliant</span>
               </span>
 
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold bg-white/80 dark:bg-[#0c1524]/85 backdrop-blur-xl/80 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 shadow-xs backdrop-blur-xs">
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold fluid-glass text-slate-700">
                 <span>🔬</span>
                 <span>ConvNeXt + UNet++ Screening Aid</span>
               </span>
 
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold bg-white/80 dark:bg-[#0c1524]/85 backdrop-blur-xl/80 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 shadow-xs backdrop-blur-xs">
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold fluid-glass text-slate-700">
                 <span>⚡</span>
                 <span>Automated Screening Aid</span>
               </span>
@@ -416,7 +416,7 @@ export default function LandingPage({ onEnterWorkstation, onOpenLegal }) {
           whileInView="visible"
           viewport={{ once: true, amount: 0.3 }}
           variants={containerVariants}
-          className="grid grid-cols-2 md:grid-cols-4 gap-4 p-5 mt-6 rounded-3xl bg-white/80 dark:bg-[#0c1524]/85 backdrop-blur-xl/70 border border-slate-200/90 dark:border-slate-800 backdrop-blur-xl shadow-md shadow-slate-200/60 dark:shadow-none divide-y md:divide-y-0 md:divide-x divide-slate-200/80 dark:divide-slate-800 w-full transition-all duration-300"
+          className="grid grid-cols-2 md:grid-cols-4 gap-4 p-5 mt-6 rounded-[24px] fluid-glass-elevated md:divide-x divide-slate-200/80 w-full transition-all duration-300"
         >
           <motion.div variants={itemVariants} className="flex flex-col p-2 sm:px-4">
             <span className="text-[11px] font-bold uppercase text-slate-500 dark:text-slate-400">Clinical AI Engine</span>
@@ -811,7 +811,7 @@ export default function LandingPage({ onEnterWorkstation, onOpenLegal }) {
       </section>
 
       {/* 3. TECHNOLOGY PILLARS WITH SCROLL IN-VIEW MOTION */}
-      <section id="technology" className="py-20 relative overflow-hidden bg-slate-50/80 dark:bg-[#0c1524]/85 backdrop-blur-xl/40 border-t border-b border-slate-200/80 dark:border-slate-800 transition-colors duration-300">
+      <section id="technology" className="py-20 relative overflow-hidden fluid-canvas border-t border-b border-white/60 transition-colors duration-300">
         <div className="max-w-[1440px] mx-auto px-6 sm:px-10 lg:px-14 relative z-10">
           <motion.div
             initial={{ opacity: 0, y: 30 }}
@@ -1131,7 +1131,7 @@ export default function LandingPage({ onEnterWorkstation, onOpenLegal }) {
       </section>
 
       {/* 5. CLINICAL EVIDENCE & VALIDATION SECTION */}
-      <section id="evidence" className="py-20 bg-slate-50/80 dark:bg-[#0c1524]/85 backdrop-blur-xl/40 border-b border-slate-200/80 dark:border-slate-800 transition-colors duration-300">
+      <section id="evidence" className="py-20 fluid-canvas border-b border-white/60 transition-colors duration-300">
         <div className="max-w-[1440px] mx-auto px-6 sm:px-10 lg:px-14">
           <motion.div
             initial={{ opacity: 0, y: 30 }}

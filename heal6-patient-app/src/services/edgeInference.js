@@ -138,7 +138,7 @@ export async function initializeEdgeModels(onProgress = null) {
   return loadingPromise
 }
 
-async function preprocessImageToTensor(ort, imageSource) {
+async function preprocessImageToTensor(ort, imageSource, cropData = null) {
   return new Promise((resolve, reject) => {
     const img = new Image()
     img.crossOrigin = 'anonymous'
@@ -146,31 +146,75 @@ async function preprocessImageToTensor(ort, imageSource) {
 
     img.onload = () => {
       if (objectUrl) URL.revokeObjectURL(objectUrl)
+      const fullWidth = img.naturalWidth || img.width
+      const fullHeight = img.naturalHeight || img.height
+
+      let sx = 0
+      let sy = 0
+      let sw = fullWidth
+      let sh = fullHeight
+      if (cropData && Number(cropData.width) > 20 && Number(cropData.height) > 20) {
+        const srcW = Number(cropData.sourceWidth || cropData.source_width || fullWidth) || fullWidth
+        const srcH = Number(cropData.sourceHeight || cropData.source_height || fullHeight) || fullHeight
+        const scaleX = fullWidth / Math.max(1, srcW)
+        const scaleY = fullHeight / Math.max(1, srcH)
+        const cx = Math.max(0, Math.round(Number(cropData.x || 0) * scaleX))
+        const cy = Math.max(0, Math.round(Number(cropData.y || 0) * scaleY))
+        const cw = Math.round(Number(cropData.width || 0) * scaleX)
+        const ch = Math.round(Number(cropData.height || 0) * scaleY)
+        const cx2 = Math.min(fullWidth, cx + cw)
+        const cy2 = Math.min(fullHeight, cy + ch)
+        if (cx2 - cx > 20 && cy2 - cy > 20) {
+          sx = cx
+          sy = cy
+          sw = cx2 - cx
+          sh = cy2 - cy
+        }
+      }
+
       const canvas = document.createElement('canvas')
       canvas.width = IMAGE_SIZE
       canvas.height = IMAGE_SIZE
       const ctx = canvas.getContext('2d')
-      ctx.drawImage(img, 0, 0, IMAGE_SIZE, IMAGE_SIZE)
+      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, IMAGE_SIZE, IMAGE_SIZE)
 
       const imgData = ctx.getImageData(0, 0, IMAGE_SIZE, IMAGE_SIZE).data
       const float32Data = new Float32Array(3 * IMAGE_SIZE * IMAGE_SIZE)
 
-      for (let i = 0; i < IMAGE_SIZE * IMAGE_SIZE; i++) {
-        const r = imgData[i * 4] / 255.0
-        const g = imgData[i * 4 + 1] / 255.0
-        const b = imgData[i * 4 + 2] / 255.0
+      // Basic pre-inference photo sanity gate (reject completely blank, pitched-dark, or clipped white photos)
+      const nPx = IMAGE_SIZE * IMAGE_SIZE
+      let sumLuma = 0
+      let sumSqLuma = 0
+      for (let i = 0; i < nPx; i++) {
+        const rr = imgData[i * 4]
+        const gg = imgData[i * 4 + 1]
+        const bb = imgData[i * 4 + 2]
+        const luma = 0.299 * rr + 0.587 * gg + 0.114 * bb
+        sumLuma += luma
+        sumSqLuma += luma * luma
 
+        const r = rr / 255.0
+        const g = gg / 255.0
+        const b = bb / 255.0
         float32Data[i] = (r - IMAGENET_MEAN[0]) / IMAGENET_STD[0]
-        float32Data[IMAGE_SIZE * IMAGE_SIZE + i] = (g - IMAGENET_MEAN[1]) / IMAGENET_STD[1]
-        float32Data[2 * IMAGE_SIZE * IMAGE_SIZE + i] = (b - IMAGENET_MEAN[2]) / IMAGENET_STD[2]
+        float32Data[nPx + i] = (g - IMAGENET_MEAN[1]) / IMAGENET_STD[1]
+        float32Data[2 * nPx + i] = (b - IMAGENET_MEAN[2]) / IMAGENET_STD[2]
+      }
+      const meanLuma = sumLuma / nPx
+      const stdLuma = Math.sqrt(Math.max(0, sumSqLuma / nPx - meanLuma * meanLuma))
+      if (meanLuma < 12.0 || meanLuma > 252.0 || stdLuma < 7.5) {
+        reject(new Error('Photo is too dark, overexposed, or blank/uniform to screen safely. Please retake in even lighting.'))
+        return
       }
 
       const tensor = new ort.Tensor('float32', float32Data, [1, 3, IMAGE_SIZE, IMAGE_SIZE])
       resolve({
         tensor,
         rgbPixels224: imgData,
-        originalWidth: img.naturalWidth || img.width,
-        originalHeight: img.naturalHeight || img.height
+        originalWidth: sw,
+        originalHeight: sh,
+        fullWidth,
+        fullHeight
       })
     }
 
@@ -198,21 +242,47 @@ function postprocessMask(outputTensor, rgbPixels224, originalWidth, originalHeig
   const ctx = maskCanvas.getContext('2d')
   const imgData = ctx.createImageData(IMAGE_SIZE, IMAGE_SIZE)
 
+  const nPx = IMAGE_SIZE * IMAGE_SIZE
+  const woundMaskFlags = new Uint8Array(nPx)
+  const surroundLumas = []
   let woundPixels224 = 0
+
+  for (let i = 0; i < nPx; i++) {
+    const val = 1.0 / (1.0 + Math.exp(-data[i]))
+    if (val > 0.5) {
+      woundMaskFlags[i] = 1
+      woundPixels224++
+    } else if (rgbPixels224 && (i % 4 === 0)) {
+      const r = rgbPixels224[i * 4]
+      const g = rgbPixels224[i * 4 + 1]
+      const b = rgbPixels224[i * 4 + 2]
+      const luma = 0.299 * r + 0.587 * g + 0.114 * b
+      if (luma >= 20 && luma <= 240 && r >= b - 10) {
+        surroundLumas.push(luma)
+      }
+    }
+  }
+
+  // Fitzpatrick I-VI relative skin-tone normalization for necrotic threshold
+  let refSkinLuma = 145
+  if (surroundLumas.length >= 25) {
+    surroundLumas.sort((a, b) => a - b)
+    refSkinLuma = surroundLumas[Math.floor(surroundLumas.length / 2)]
+  }
+  const necroticLumaCutoff = Math.min(82, refSkinLuma * 0.60)
+
   let granPx = 0
   let sloughPx = 0
   let necroticPx = 0
 
-  for (let i = 0; i < IMAGE_SIZE * IMAGE_SIZE; i++) {
-    const val = 1.0 / (1.0 + Math.exp(-data[i]))
-    if (val > 0.5) {
-      woundPixels224++
+  for (let i = 0; i < nPx; i++) {
+    if (woundMaskFlags[i]) {
       const r = rgbPixels224 ? rgbPixels224[i * 4] : 180
       const g = rgbPixels224 ? rgbPixels224[i * 4 + 1] : 90
       const b = rgbPixels224 ? rgbPixels224[i * 4 + 2] : 90
       const luma = 0.299 * r + 0.587 * g + 0.114 * b
 
-      if (luma < 85 && r - g < 28) {
+      if (luma < necroticLumaCutoff && r - g < 26) {
         necroticPx++
         imgData.data[i * 4] = 136
         imgData.data[i * 4 + 1] = 19
@@ -267,6 +337,7 @@ function postprocessMask(outputTensor, rgbPixels224, originalWidth, originalHeig
 
 export async function runEdgeInference({
   imageSource,
+  cropData = null,
   isHindfoot = false,
   hasIschemia = false,
   hasNeuropathy = false,
@@ -276,13 +347,14 @@ export async function runEdgeInference({
   patientAge = null,
   patientGender = 'Male',
   diabetesType = 'Type 2 DM',
+  hba1c = '',
   patientId = null,
   locationLabel = null,
   onProgress = null
 }) {
   const startTime = performance.now()
   const { ort, convnextSession: convnext, unetSession: unet } = await initializeEdgeModels(onProgress)
-  const { tensor, rgbPixels224, originalWidth, originalHeight } = await preprocessImageToTensor(ort, imageSource)
+  const { tensor, rgbPixels224, originalWidth, originalHeight, fullWidth, fullHeight } = await preprocessImageToTensor(ort, imageSource, cropData)
 
   let convnextResults = null
   let unetResults = null
@@ -291,7 +363,10 @@ export async function runEdgeInference({
     // 1. ConvNeXt Ulcer Gatekeeper
     convnextResults = await convnext.run({ input: tensor })
     const convnextOutputKey = convnextResults.logits ? 'logits' : Object.keys(convnextResults)[0]
-    const logits = convnextResults[convnextOutputKey]?.data || new Float32Array([1.5, -0.5])
+    const logits = convnextResults[convnextOutputKey]?.data
+    if (!logits || logits.length < 2) {
+      throw new Error('On-device classifier returned invalid output tensor.')
+    }
 
     const maxLogit = Math.max(logits[0], logits[1])
     const exp0 = Math.exp(logits[0] - maxLogit)
@@ -305,6 +380,9 @@ export async function runEdgeInference({
     unetResults = await unet.run({ input: tensor })
     const unetOutputKey = Object.keys(unetResults)[0]
     const maskOutputTensor = unetResults[unetOutputKey]
+    if (!maskOutputTensor?.data) {
+      throw new Error('On-device segmentation model returned invalid output tensor.')
+    }
     const { maskBase64, totalWoundPixels, woundPixels224, tissueBreakdown: segTissue } = postprocessMask(
       maskOutputTensor,
       rgbPixels224,
@@ -312,8 +390,9 @@ export async function runEdgeInference({
       originalHeight
     )
 
-    // 3. Resolution-normalized calibration matching backend get_fallback_pixels_per_cm (fixes 12MP ~39x area overestimation!)
-    const maxDim = Math.max(Number(originalWidth) || 640, Number(originalHeight) || 640)
+    // 3. Resolution-normalized calibration anchored to FULL uncropped frame dimensions
+    // so zoomed/cropped reticles do not inflate wound area!
+    const maxDim = Math.max(Number(fullWidth || originalWidth) || 640, Number(fullHeight || originalHeight) || 640)
     const calibrationFactor = Math.round(42.0 * Math.max(1.0, maxDim / 640.0) * 10) / 10
     const isAuthenticWound = (isUlcer || isDeep) && woundPixels224 >= 25
     const rawEdgeArea = totalWoundPixels / (calibrationFactor * calibrationFactor)
@@ -329,24 +408,23 @@ export async function runEdgeInference({
     const ulcerProbabilityPercent = Math.round(probUlcer * 1000) / 10
     const necroticPct = Number(tissueBreakdown.necrotic || 0)
     const sloughPct = Number(tissueBreakdown.slough || 0)
-    const biofilmSignal = Math.min(92.0, Math.round((necroticPct * 0.85 + sloughPct * 0.55) * 10) / 10)
-    const infectionRiskPercent =
-      !isAuthenticWound && !hasInfection
-        ? 0.0
-        : hasInfection
-          ? Math.max(78.5, biofilmSignal)
-          : biofilmSignal
+    const biofilmSignal = isAuthenticWound
+      ? Math.min(92.0, Math.round((necroticPct * 0.85 + sloughPct * 0.55) * 10) / 10)
+      : 0.0
+    const infectionRiskPercent = biofilmSignal
 
-    // 4. Deterministic IWGDF SINBAD Scoring (0 to 6) aligned with backend thresholds
+    // 4. Deterministic IWGDF SINBAD Scoring (0 to 6) aligned with backend clinical_triage rules:
+    // - Bacterial=1 only when clinical infection symptoms reported (never auto-scored from dry eschar alone)
+    // - Area=0 when uncalibrated (offline edge has no 25mm ArUco calibration)
     const site = isAuthenticWound && isHindfoot ? 1 : 0
     const ischemia = hasIschemia ? 1 : 0
     const neuropathy = hasNeuropathy ? 1 : 0
-    const bacterial = (hasInfection || (isAuthenticWound && (necroticPct >= 30.0 || infectionRiskPercent >= 60.0))) ? 1 : 0
-    const area = isAuthenticWound && woundAreaCm2 >= 1.0 ? 1 : 0
+    const bacterial = hasInfection ? 1 : 0
+    const area = 0
     const depth = isAuthenticWound && isDeep ? 1 : 0
     const calculatedSinbad = site + ischemia + neuropathy + bacterial + area + depth
 
-    const isHighRisk = calculatedSinbad >= 4 || (isAuthenticWound && (necroticPct >= 30.0 || woundAreaCm2 >= 5.0))
+    const isHighRisk = calculatedSinbad >= 4 || (isAuthenticWound && necroticPct >= 30.0)
     const isModerateRisk = !isHighRisk && (calculatedSinbad >= 2 || isAuthenticWound)
 
     let triageLevel = 'LOW RISK'
@@ -380,7 +458,8 @@ export async function runEdgeInference({
       patientAge: Number.isFinite(parsedAgeNum) && parsedAgeNum > 0 ? parsedAgeNum : null,
       patientGender,
       diabetesType,
-      hba1c: 'Not recorded',
+      hba1c: hba1c || 'Not recorded',
+      hasInfection: Boolean(hasInfection),
       locationLabel: locationLabel || (isHindfoot ? 'Plantar Hindfoot / Midfoot' : 'Plantar Forefoot'),
       calculatedSinbad,
       sinbad_score: calculatedSinbad,

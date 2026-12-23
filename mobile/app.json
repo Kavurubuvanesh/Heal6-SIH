@@ -4,13 +4,13 @@
     "slug": "heal6",
     "version": "2.0.0",
     "orientation": "portrait",
-    "scheme": "heal6",
+    "scheme": ["heal6", "com.heal6.app"],
     "userInterfaceStyle": "light",
     "icon": "./assets/icon.png",
     "splash": {
       "image": "./assets/splash-icon.png",
       "resizeMode": "contain",
-      "backgroundColor": "#F5FBFD"
+      "backgroundColor": "#DFEEF4"
     },
     "assetBundlePatterns": [
       "assets/**/*.png",
@@ -91,13 +91,24 @@
       "usesCleartextTraffic": false,
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
-        "backgroundColor": "#F5FBFD"
+        "backgroundColor": "#DFEEF4"
       },
       "permissions": [
         "CAMERA",
         "ACCESS_FINE_LOCATION",
         "ACCESS_COARSE_LOCATION",
         "POST_NOTIFICATIONS"
+      ],
+      "intentFilters": [
+        {
+          "action": "VIEW",
+          "autoVerify": false,
+          "data": [
+            { "scheme": "com.heal6.app", "pathPrefix": "/oauthredirect" },
+            { "scheme": "heal6", "pathPrefix": "/oauthredirect" }
+          ],
+          "category": ["BROWSABLE", "DEFAULT"]
+        }
       ]
     },
     "web": {
@@ -130,7 +141,7 @@
       [
         "expo-notifications",
         {
-          "color": "#0D9488"
+          "color": "#12464E"
         }
       ]
     ]

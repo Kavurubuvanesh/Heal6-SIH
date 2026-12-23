@@ -1,6 +1,13 @@
 // Heal6 Frontend API Client for FastAPI backend integration with graceful local fallback
 
 const getApiBaseUrl = () => {
+  const runtimeUrl =
+    (typeof window !== 'undefined' && window.__HEAL6_CONFIG__?.apiUrl
+      ? String(window.__HEAL6_CONFIG__.apiUrl).trim().replace(/\/+$/, '')
+      : '')
+  if (runtimeUrl) {
+    return runtimeUrl
+  }
   const envUrl = (import.meta.env.VITE_API_URL ?? '').trim().replace(/\/+$/, '')
   if (envUrl) {
     return envUrl
@@ -27,7 +34,7 @@ export function notifyAuthExpired(reason = 'Your clinical session expired. Pleas
 }
 
 export async function extractApiError(response, fallback) {
-  if (response.status === 401) {
+  if (response.status === 401 && getAuthToken()) {
     notifyAuthExpired()
   }
   try {
@@ -116,6 +123,7 @@ export async function fetchPatientQueue(params = {}) {
     if (params.risk) qs.set('risk', params.risk)
     if (params.verified !== undefined && params.verified !== null) qs.set('verified', String(params.verified))
     if (params.reverifyOnly) qs.set('reverify_only', 'true')
+    if (params.sortBy) qs.set('sort_by', params.sortBy)
     if (params.limit) qs.set('limit', String(params.limit))
     if (params.offset) qs.set('offset', String(params.offset))
     const queryStr = qs.toString()
@@ -126,10 +134,12 @@ export async function fetchPatientQueue(params = {}) {
       const msg = await extractApiError(response, `Server returned ${response.status}`)
       throw new Error(msg)
     }
+    const headerTotal = parseInt(response.headers.get('X-Total-Count') || '', 10)
     const data = await response.json()
     return {
       success: true,
       data,
+      totalCount: Number.isFinite(headerTotal) ? headerTotal : (Array.isArray(data) ? data.length : 0),
       isLiveBackend: true
     }
   } catch (error) {
@@ -137,27 +147,45 @@ export async function fetchPatientQueue(params = {}) {
     return {
       success: false,
       error: error.message,
+      totalCount: 0,
       isLiveBackend: false
     }
   }
 }
 
 /**
- * Fetch clinic appointments for the physician optionally filtered by date
+ * Fetch clinic appointments for the physician with optional date, status, search & pagination
  */
-export async function fetchDoctorAppointments(date = null) {
+export async function fetchDoctorAppointments(dateOrParams = null) {
   try {
-    const url = date ? `${API_BASE_URL}/api/v1/appointments/doctor?date=${encodeURIComponent(date)}` : `${API_BASE_URL}/api/v1/appointments/doctor`
+    const params =
+      dateOrParams && typeof dateOrParams === 'object'
+        ? dateOrParams
+        : { date: dateOrParams }
+    const qs = new URLSearchParams()
+    if (params.date) qs.set('date', params.date)
+    if (params.status && params.status !== 'ALL') qs.set('status', params.status)
+    if (params.search) qs.set('search', params.search)
+    if (params.limit) qs.set('limit', String(params.limit))
+    if (params.offset) qs.set('offset', String(params.offset))
+    const qStr = qs.toString()
+    const url = `${API_BASE_URL}/api/v1/appointments/doctor${qStr ? `?${qStr}` : ''}`
     const response = await fetchWithTimeout(url, { headers: getAuthHeaders() }, 15000)
     if (!response.ok) {
-      if (response.status === 401) notifyAuthExpired()
-      return { success: false, data: [] }
+      if (response.status === 401 && getAuthToken()) notifyAuthExpired()
+      return { success: false, data: [], totalCount: 0 }
     }
+    const headerTotal = parseInt(response.headers.get('X-Total-Count') || '', 10)
     const data = await response.json()
-    return { success: true, data: Array.isArray(data) ? data : [] }
+    const rows = Array.isArray(data) ? data : []
+    return {
+      success: true,
+      data: rows,
+      totalCount: Number.isFinite(headerTotal) ? headerTotal : rows.length
+    }
   } catch (err) {
     console.warn('[Heal6 API] Could not fetch doctor appointments:', err)
-    return { success: false, data: [] }
+    return { success: false, data: [], totalCount: 0 }
   }
 }
 
@@ -316,31 +344,45 @@ export async function fetchDoctorProfile() {
 }
 
 export async function requestDoctorPasswordReset(email) {
-  const response = await fetch(`${API_BASE_URL}/api/v1/auth/password-reset-request`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email })
-  })
-  if (!response.ok) {
-    const msg = await extractApiError(response, `HTTP ${response.status}`)
-    return { success: false, error: msg }
+  try {
+    const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/auth/password-reset-request`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email })
+    }, 15000)
+    if (!response.ok) {
+      const msg = await extractApiError(response, `HTTP ${response.status}`)
+      return { success: false, error: msg }
+    }
+    const data = await response.json()
+    return { success: true, data }
+  } catch (err) {
+    return {
+      success: false,
+      error: err?.message || 'Unable to reach clinical server. Check your connection and try again.'
+    }
   }
-  const data = await response.json()
-  return { success: true, data }
 }
 
 export async function confirmDoctorPasswordReset(email, code, newPassword) {
-  const response = await fetch(`${API_BASE_URL}/api/v1/auth/password-reset-confirm`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email, code, new_password: newPassword })
-  })
-  if (!response.ok) {
-    const msg = await extractApiError(response, `HTTP ${response.status}`)
-    return { success: false, error: msg }
+  try {
+    const response = await fetchWithTimeout(`${API_BASE_URL}/api/v1/auth/password-reset-confirm`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, code, new_password: newPassword })
+    }, 15000)
+    if (!response.ok) {
+      const msg = await extractApiError(response, `HTTP ${response.status}`)
+      return { success: false, error: msg }
+    }
+    const data = await response.json()
+    return { success: true, data }
+  } catch (err) {
+    return {
+      success: false,
+      error: err?.message || 'Unable to reach clinical server. Check your connection and try again.'
+    }
   }
-  const data = await response.json()
-  return { success: true, data }
 }
 
 export async function fetchPatientById(patientId) {
@@ -560,7 +602,7 @@ export async function generateClinicalScribeNote(patientData) {
       patient_name: patientData.name || 'Anonymous Patient',
       age: patientData.age != null && Number(patientData.age) > 0 ? Number(patientData.age) : null,
       gender: patientData.gender || 'Unknown',
-      diabetes_type: patientData.diabetesType || patientData.diabetes_type || 'Type 2 DM',
+      diabetes_type: patientData.diabetesType || patientData.diabetes_type || 'Not recorded',
       hba1c: patientData.hba1c || 'Not recorded',
       wound_location: patientData.locationLabel || patientData.wound_location || 'Plantar Foot',
       wound_area_cm2: Number(patientData.woundAreaCm2 ?? patientData.area_cm2 ?? 0),
@@ -571,6 +613,7 @@ export async function generateClinicalScribeNote(patientData) {
       infection_risk_percent: Number(patientData.infectionRiskPercent ?? patientData.infection_risk ?? 0),
       calculatedSinbad: patientData.calculatedSinbad != null ? Number(patientData.calculatedSinbad) : undefined,
       bacterialScore: patientData.bacterialScore != null ? Number(patientData.bacterialScore) : undefined,
+      areaScore: patientData.areaScore != null ? Number(patientData.areaScore) : undefined,
       is_deep: patientData.depthScore === 1 || Boolean(patientData.isDeep),
       has_neuropathy: patientData.neuropathyScore === 1 || Boolean(patientData.hasNeuropathy),
       has_ischemia: patientData.ischemiaScore === 1 || Boolean(patientData.hasIschemia),
@@ -662,115 +705,114 @@ export async function fetchGuidelineCatalog() {
 }
 
 /**
- * Phase 10: Fetch Federated Learning Coordinator Status & Privacy Metrics (Research Simulation Sandbox)
+ * Full Clinic-Wide Population Epidemiology Summary (computed across all records in DB, never capped at 100)
  */
-export async function fetchFederatedStatus() {
+export async function fetchClinicAnalyticsSummary({ includeArchived = false, slice = 'all', etiology = 'all' } = {}) {
   try {
-    const response = await fetch(`${API_BASE_URL}/api/v1/federated/status`, { headers: getAuthHeaders() })
+    const qs = new URLSearchParams()
+    if (includeArchived) qs.set('include_archived', 'true')
+    if (slice) qs.set('slice', slice)
+    if (etiology) qs.set('etiology', etiology)
+    const response = await fetchWithTimeout(
+      `${API_BASE_URL}/api/v1/patients/analytics/summary?${qs.toString()}`,
+      { headers: getAuthHeaders() },
+      20000
+    )
     if (!response.ok) {
-      const msg = await extractApiError(response, `Federated sandbox unavailable (HTTP ${response.status})`)
-      throw new Error(msg)
+      const msg = await extractApiError(response, `Analytics summary unavailable (HTTP ${response.status})`)
+      return { success: false, error: msg, data: null }
     }
     const data = await response.json()
-    return { success: true, data, isLiveBackend: true }
+    return { success: true, data }
   } catch (error) {
-    console.warn('[Heal6 Federated] Status fetch failed:', error)
-    return {
-      success: false,
-      error: error?.message || 'Federated simulation sandbox is unavailable or disabled in production.',
-      data: null,
-      isLiveBackend: false
-    }
+    return { success: false, error: error?.message || 'Could not load clinic analytics summary.', data: null }
   }
 }
 
 /**
- * Phase 10: Fetch Registered Multi-Center Clinical Nodes (Research Simulation Sandbox)
+ * Clinician Patient Demographics Edit, Chart Merge, and Permanent Delete
  */
-export async function fetchFederatedNodes() {
-  try {
-    const response = await fetch(`${API_BASE_URL}/api/v1/federated/nodes`, { headers: getAuthHeaders() })
-    if (!response.ok) {
-      const msg = await extractApiError(response, `Federated nodes unavailable (HTTP ${response.status})`)
-      throw new Error(msg)
-    }
-    const data = await response.json()
-    return { success: true, data: data.nodes || [], isLiveBackend: true }
-  } catch (error) {
-    return {
-      success: false,
-      error: error?.message || 'Federated simulation sandbox is unavailable or disabled in production.',
-      data: [],
-      isLiveBackend: false
-    }
+export async function updatePatientDemographics(patientId, payload) {
+  const response = await fetchWithTimeout(
+    `${API_BASE_URL}/api/v1/patients/${encodeURIComponent(patientId)}`,
+    {
+      method: 'PATCH',
+      headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload)
+    },
+    20000
+  )
+  if (!response.ok) {
+    const msg = await extractApiError(response, `Could not update patient profile (HTTP ${response.status})`)
+    throw new Error(msg)
   }
+  return await response.json()
 }
 
-/**
- * Phase 10: Trigger Global FedAvg Communication Round (Research Simulation Sandbox)
- */
-export async function initiateFederatedRound() {
-  try {
-    const response = await fetch(`${API_BASE_URL}/api/v1/federated/round/initiate`, {
+export async function deletePatientChart(patientId) {
+  const response = await fetchWithTimeout(
+    `${API_BASE_URL}/api/v1/patients/${encodeURIComponent(patientId)}?confirm=true`,
+    {
+      method: 'DELETE',
+      headers: getAuthHeaders()
+    },
+    20000
+  )
+  if (!response.ok) {
+    const msg = await extractApiError(response, `Could not delete patient chart (HTTP ${response.status})`)
+    throw new Error(msg)
+  }
+  return await response.json()
+}
+
+export async function mergePatientCharts(targetPatientId, sourcePatientId) {
+  const response = await fetchWithTimeout(
+    `${API_BASE_URL}/api/v1/patients/${encodeURIComponent(targetPatientId)}/merge`,
+    {
       method: 'POST',
-      headers: getAuthHeaders({ 'Content-Type': 'application/json' })
-    })
-    if (!response.ok) {
-      const msg = await extractApiError(response, `Federated round failed (HTTP ${response.status})`)
-      throw new Error(msg)
-    }
-    const data = await response.json()
-    return { success: true, data: data.data, isLiveBackend: true }
-  } catch (error) {
-    console.warn('[Heal6 Federated] Initiate round failed:', error)
-    return {
-      success: false,
-      error: error?.message || 'Federated simulation sandbox is unavailable or disabled in production.',
-      data: null,
-      isLiveBackend: false
-    }
+      headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ sourcePatientId })
+    },
+    20000
+  )
+  if (!response.ok) {
+    const msg = await extractApiError(response, `Could not merge patient charts (HTTP ${response.status})`)
+    throw new Error(msg)
   }
+  return await response.json()
 }
 
 /**
- * Phase 10: Fetch Multi-Round Model Convergence Trajectory (Research Simulation Sandbox)
+ * Clinic Admin Staff & RBAC Management
  */
-export async function fetchFederatedTrajectory() {
-  try {
-    const response = await fetch(`${API_BASE_URL}/api/v1/federated/trajectory`, { headers: getAuthHeaders() })
-    if (!response.ok) {
-      const msg = await extractApiError(response, `Federated trajectory unavailable (HTTP ${response.status})`)
-      throw new Error(msg)
-    }
-    const data = await response.json()
-    return { success: true, data: data.trajectory || [], isLiveBackend: true }
-  } catch (error) {
-    return {
-      success: false,
-      error: error?.message || 'Federated simulation sandbox is unavailable or disabled in production.',
-      data: [],
-      isLiveBackend: false
-    }
+export async function fetchClinicStaff() {
+  const response = await fetchWithTimeout(
+    `${API_BASE_URL}/api/v1/auth/clinic-staff`,
+    { headers: getAuthHeaders() },
+    15000
+  )
+  if (!response.ok) {
+    const msg = await extractApiError(response, `Could not load clinic staff (HTTP ${response.status})`)
+    throw new Error(msg)
   }
+  return await response.json()
 }
 
-/**
- * Phase 10: Reset Federated Simulation (Research Simulation Sandbox)
- */
-export async function resetFederatedSimulation() {
-  try {
-    const response = await fetch(`${API_BASE_URL}/api/v1/federated/reset`, { method: 'POST', headers: getAuthHeaders() })
-    if (!response.ok) {
-      const msg = await extractApiError(response, `Federated reset failed (HTTP ${response.status})`)
-      throw new Error(msg)
-    }
-    return { success: true }
-  } catch (error) {
-    return {
-      success: false,
-      error: error?.message || 'Federated simulation sandbox is unavailable or disabled in production.'
-    }
+export async function updateClinicStaffMember(email, payload) {
+  const response = await fetchWithTimeout(
+    `${API_BASE_URL}/api/v1/auth/clinic-staff/${encodeURIComponent(email)}`,
+    {
+      method: 'PATCH',
+      headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload)
+    },
+    15000
+  )
+  if (!response.ok) {
+    const msg = await extractApiError(response, `Could not update staff member (HTTP ${response.status})`)
+    throw new Error(msg)
   }
+  return await response.json()
 }
 
 /**

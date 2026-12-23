@@ -8,6 +8,7 @@ Provides:
 """
 
 import hmac
+import logging
 import os
 import uuid
 import bcrypt
@@ -18,6 +19,8 @@ from fastapi import HTTPException, Header, status, Depends
 from fastapi.concurrency import run_in_threadpool
 from fastapi.security import OAuth2PasswordBearer
 from app.core.config import settings
+
+logger = logging.getLogger("heal6.security")
 
 oauth2_scheme = OAuth2PasswordBearer(
     tokenUrl=f"{settings.API_V1_STR}/auth/login",
@@ -106,8 +109,17 @@ def revoke_token_sync(token: Optional[str], actor_type: str = "unknown", actor_i
         return False
 
 
+def _is_missing_table_error(exc: Exception) -> bool:
+    msg = str(exc or "").lower()
+    return (
+        "no such table" in msg
+        or "does not exist" in msg
+        or "undefinedtable" in msg
+    )
+
+
 def is_token_jti_revoked_sync(payload: Optional[Dict[str, Any]]) -> bool:
-    """Checks whether a decoded JWT's jti appears in the shared revoked_tokens denylist."""
+    """Checks whether a decoded JWT's jti appears in the shared revoked_tokens denylist (fails CLOSED on DB errors)."""
     if not payload:
         return True
     jti = str(payload.get("jti") or "").strip()
@@ -117,8 +129,11 @@ def is_token_jti_revoked_sync(payload: Optional[Dict[str, Any]]) -> bool:
         from app.db.patient_db import fetchone
         row = fetchone("SELECT 1 FROM revoked_tokens WHERE jti = ? LIMIT 1", (jti,))
         return row is not None
-    except Exception:
-        return False
+    except Exception as exc:
+        if _is_missing_table_error(exc):
+            return False
+        logger.warning("Revocation denylist check failed; failing closed: %s", exc)
+        return True
 
 
 def is_issued_before_cutoff(payload: Dict[str, Any], invalidated_before_iso: Optional[str]) -> bool:
@@ -181,7 +196,7 @@ def verify_media_token(token: Optional[str], report_number: str, purpose: Option
     payload = decode_access_token(token)
     if not payload or payload.get("typ") != "media":
         return False
-    if payload.get("rep") != report_number:
+    if str(payload.get("rep") or "").strip().upper() != str(report_number or "").strip().upper():
         return False
     if purpose and payload.get("purpose") not in (purpose, "media"):
         return False
@@ -193,7 +208,7 @@ def verify_media_token(token: Optional[str], report_number: str, purpose: Option
     try:
         from app.db.patient_db import fetchone
         rep_row = fetchone(
-            "SELECT user_id FROM mobile_reports WHERE report_number = ? LIMIT 1",
+            "SELECT user_id FROM mobile_reports WHERE UPPER(report_number) = UPPER(?) LIMIT 1",
             (report_number,),
         )
         if not rep_row:
@@ -239,6 +254,9 @@ def _bootstrap_staff_registry() -> None:
                 "email": "dr.sharma@heal6.health",
                 "password_hash": hash_password(seed_pw),
                 "role": "Consultant Endocrinologist & DFU Specialist",
+                "clinic_id": "default-clinic",
+                "clinic_role": "clinic_admin",
+                "is_active": True,
                 "department": "Endocrinology & Diabetic Foot Unit (Suite B)",
                 "license": "MED-IND-2018-84920",
                 "facility": "Heal6 Podiatric & Limb Preservation Center",
@@ -258,6 +276,9 @@ def _bootstrap_staff_registry() -> None:
                 "email": "dr.sharma@heal6.health",
                 "password_hash": hash_password(dev_sharma_pw),
                 "role": "Consultant Endocrinologist & DFU Specialist",
+                "clinic_id": "default-clinic",
+                "clinic_role": "clinic_admin",
+                "is_active": True,
                 "department": "Endocrinology & Diabetic Foot Unit (Suite B)",
                 "license": "MED-IND-2018-84920",
                 "facility": "Heal6 Podiatric & Limb Preservation Center",
@@ -270,6 +291,9 @@ def _bootstrap_staff_registry() -> None:
                 "email": "dr.chen@heal6.health",
                 "password_hash": hash_password(dev_chen_pw),
                 "role": "Chief of Vascular Surgery & Limb Salvage",
+                "clinic_id": "default-clinic",
+                "clinic_role": "attending",
+                "is_active": True,
                 "department": "Vascular Surgery & Limb Salvage Team",
                 "license": "MED-IND-2014-49281",
                 "facility": "Heal6 Podiatric & Limb Preservation Center",
@@ -282,6 +306,9 @@ def _bootstrap_staff_registry() -> None:
                 "email": "dr.alvarez@heal6.health",
                 "password_hash": hash_password(dev_alvarez_pw),
                 "role": "Senior Podiatric Surgeon",
+                "clinic_id": "default-clinic",
+                "clinic_role": "attending",
+                "is_active": True,
                 "department": "Podiatric Surgical Clinic (Terminal 04)",
                 "license": "MED-IND-2016-72819",
                 "facility": "Heal6 Podiatric & Limb Preservation Center",
@@ -295,8 +322,37 @@ def _bootstrap_staff_registry() -> None:
 _bootstrap_staff_registry()
 
 
+def ensure_seeded_staff_in_db_sync() -> None:
+    """Ensures seeded staff accounts exist in `users` so password resets & RBAC work consistently."""
+    try:
+        from app.db.patient_db import execute
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for email_key, doc in list(VERIFIED_STAFF_REGISTRY.items()):
+            execute(
+                """INSERT OR IGNORE INTO users(
+                       email, name, password_hash, auth_provider, role, department, license, facility,
+                       clinic_id, clinic_role, is_active, created_at
+                   ) VALUES(?, ?, ?, 'doctor', ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    email_key,
+                    doc.get("name") or email_key,
+                    doc.get("password_hash") or "",
+                    doc.get("role") or "Attending Podiatric & DFU Specialist",
+                    doc.get("department") or "Endocrinology & Diabetic Foot Unit",
+                    doc.get("license") or "",
+                    doc.get("facility") or "Heal6 Podiatric & Limb Preservation Center",
+                    doc.get("clinic_id") or "default-clinic",
+                    doc.get("clinic_role") or "attending",
+                    1 if doc.get("is_active", True) else 0,
+                    now_iso,
+                ),
+            )
+    except Exception as exc:
+        logger.debug("Seeded staff DB sync skipped: %s", exc)
+
+
 def _sync_registered_doctor_from_db(email: str) -> Optional[Dict[str, Any]]:
-    """Loads a custom-registered doctor (including persisted department/license/facility) from DB into memory."""
+    """Loads a custom-registered doctor (including persisted RBAC/department/license/facility) from DB into memory."""
     try:
         from app.db.patient_db import fetchone
         row = fetchone(
@@ -310,6 +366,9 @@ def _sync_registered_doctor_from_db(email: str) -> Optional[Dict[str, Any]]:
                 "email": str(rdict.get("email") or email).lower(),
                 "password_hash": rdict.get("password_hash") or "",
                 "role": (rdict.get("role") or "").strip() or "Attending Podiatric & DFU Specialist",
+                "clinic_id": (rdict.get("clinic_id") or "").strip() or "default-clinic",
+                "clinic_role": (rdict.get("clinic_role") or "").strip() or "attending",
+                "is_active": bool(int(rdict.get("is_active", 1) if rdict.get("is_active") is not None else 1)),
                 "department": (rdict.get("department") or "").strip() or "Endocrinology & Diabetic Foot Unit",
                 "license": (rdict.get("license") or "").strip() or f"MED-IND-2026-{10000 + int(rdict['id'])}",
                 "facility": (rdict.get("facility") or "").strip() or "Heal6 Podiatric & Limb Preservation Center",
@@ -323,7 +382,7 @@ def _sync_registered_doctor_from_db(email: str) -> Optional[Dict[str, Any]]:
 
 
 def resolve_doctor_from_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
-    """Synchronously validates a doctor JWT (including revocation & password-reset invalidation) and returns profile."""
+    """Synchronously validates a doctor JWT (including revocation, deactivation & password-reset invalidation) and returns profile."""
     if not token:
         return None
     payload = decode_access_token(token)
@@ -343,20 +402,36 @@ def resolve_doctor_from_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
     if doctor is None:
         return None
 
-    # Check account-wide invalidation cutoff (e.g. after clinician password reset across multi-worker DB)
-    inv_before = doctor.get("tokens_invalidated_before") or ""
-    if not inv_before:
-        try:
-            from app.db.patient_db import fetchone
-            u_row = fetchone(
-                "SELECT tokens_invalidated_before FROM users WHERE LOWER(email) = ? AND auth_provider = 'doctor' LIMIT 1",
-                (email_key,),
-            )
-            if u_row and u_row["tokens_invalidated_before"]:
-                inv_before = str(u_row["tokens_invalidated_before"])
-                doctor["tokens_invalidated_before"] = inv_before
-        except Exception:
-            pass
+    # Always check DB tokens_invalidated_before, password_hash, clinic_id, clinic_role & is_active
+    # so 2nd+ password resets, role changes, and staff deactivations take effect immediately across all workers.
+    inv_before = str(doctor.get("tokens_invalidated_before") or "").strip()
+    try:
+        from app.db.patient_db import fetchone
+        u_row = fetchone(
+            "SELECT tokens_invalidated_before, password_hash, clinic_id, clinic_role, is_active FROM users WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) AND auth_provider = 'doctor' LIMIT 1",
+            (email_key,),
+        )
+        if u_row is not None:
+            rdict = dict(u_row)
+            db_inv = str(rdict.get("tokens_invalidated_before") or "").strip()
+            inv_before = db_inv
+            doctor["tokens_invalidated_before"] = db_inv
+            if rdict.get("password_hash"):
+                doctor["password_hash"] = rdict["password_hash"]
+            if rdict.get("clinic_id"):
+                doctor["clinic_id"] = str(rdict["clinic_id"]).strip() or "default-clinic"
+            if rdict.get("clinic_role"):
+                doctor["clinic_role"] = str(rdict["clinic_role"]).strip() or "attending"
+            is_act = bool(int(rdict["is_active"])) if rdict.get("is_active") is not None else True
+            doctor["is_active"] = is_act
+            if not is_act:
+                return None
+    except Exception as exc:
+        if not _is_missing_table_error(exc):
+            logger.warning("Doctor invalidation check failed; failing closed: %s", exc)
+            return None
+    if not doctor.get("is_active", True):
+        return None
     if inv_before and is_issued_before_cutoff(payload, inv_before):
         return None
 
@@ -364,6 +439,9 @@ def resolve_doctor_from_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
         "name": doctor["name"],
         "email": doctor["email"],
         "role": doctor["role"],
+        "clinic_id": doctor.get("clinic_id") or payload.get("clinic_id") or "default-clinic",
+        "clinic_role": doctor.get("clinic_role") or payload.get("clinic_role") or "attending",
+        "is_active": bool(doctor.get("is_active", True)),
         "department": payload.get("department", doctor["department"]),
         "license": payload.get("license", doctor["license"]),
         "facility": doctor["facility"]
@@ -397,6 +475,22 @@ async def get_current_doctor(token: Optional[str] = Depends(oauth2_scheme)) -> D
 
 async def get_optional_doctor(token: Optional[str] = Depends(oauth2_scheme)) -> Optional[Dict[str, Any]]:
     return await run_in_threadpool(resolve_doctor_from_token, token)
+
+
+def require_doctor_roles(*allowed_roles: str):
+    """FastAPI dependency enforcing fine-grained clinician RBAC (clinic_admin | attending | triage_nurse)."""
+    allowed_set = set(allowed_roles)
+
+    async def _guard(doctor: Dict[str, Any] = Depends(get_current_doctor)) -> Dict[str, Any]:
+        c_role = str(doctor.get("clinic_role") or "attending").strip()
+        if c_role not in allowed_set:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Action requires clinician role ({', '.join(sorted(allowed_set))}); your role is '{c_role}'.",
+            )
+        return doctor
+
+    return _guard
 
 
 def verify_patient_ownership_sync(user_id: int, patient_id: str) -> bool:
@@ -468,13 +562,39 @@ def assert_patient_identifier_claimable_sync(user_id: int, patient_identifier: s
             "SELECT 1 FROM patients WHERE LOWER(TRIM(id)) = ? LIMIT 1",
             (target,),
         )
-    except Exception:
-        existing_clinic_patient = None
+    except Exception as exc:
+        if _is_missing_table_error(exc):
+            existing_clinic_patient = None
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Database temporarily unavailable while verifying patient identifier ownership.",
+            )
 
     if existing_clinic_patient:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied: this patient record already exists under another patient or clinic intake.",
+        )
+
+    other_appt = fetchone(
+        "SELECT 1 FROM appointments WHERE LOWER(TRIM(patient_identifier)) = ? AND (user_id IS NULL OR user_id != ?) LIMIT 1",
+        (target, user_id),
+    )
+    if other_appt:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: this patient identifier is linked to another patient's appointment.",
+        )
+
+    existing_ref = fetchone(
+        "SELECT 1 FROM vascular_referrals WHERE LOWER(TRIM(patient_id)) = ? LIMIT 1",
+        (target,),
+    )
+    if existing_ref:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: this patient identifier already has clinic referral records.",
         )
 
 

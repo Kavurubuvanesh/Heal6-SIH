@@ -1,6 +1,8 @@
 import React from 'react';
-import { StyleSheet, Text, TouchableOpacity, View, ViewStyle, StyleProp, ActivityIndicator } from 'react-native';
+import { StyleSheet, Text, View, ViewStyle, StyleProp, ActivityIndicator } from 'react-native';
 import { Colors } from '../../constants/colors';
+import { FluidPressable } from '../fluid';
+import { FluidColors, FluidRadii, FluidShadows, FluidTypography } from '../../theme/fluidTokens';
 
 interface Heal6ButtonProps {
   title: string;
@@ -25,7 +27,8 @@ export const Heal6Button: React.FC<Heal6ButtonProps> = ({
   const isDisabled = disabled || loading;
 
   return (
-    <TouchableOpacity
+    <FluidPressable
+      haptic={!isDisabled}
       style={[
         styles.base,
         isOutline ? styles.outline : styles.primary,
@@ -34,7 +37,8 @@ export const Heal6Button: React.FC<Heal6ButtonProps> = ({
       ]}
       onPress={onPress}
       disabled={isDisabled}
-      activeOpacity={0.8}
+      accessibilityRole="button"
+      accessibilityLabel={title}
     >
       <View style={styles.content}>
         {loading ? (
@@ -42,29 +46,48 @@ export const Heal6Button: React.FC<Heal6ButtonProps> = ({
         ) : (
           <>
             {icon}
-            <Text style={[styles.text, isOutline ? styles.outlineText : styles.primaryText, icon ? { marginLeft: 8 } : undefined]}>
+            <Text
+              numberOfLines={1}
+              adjustsFontSizeToFit
+              minimumFontScale={0.85}
+              style={[
+                styles.text,
+                { flexShrink: 1 },
+                isOutline ? styles.outlineText : styles.primaryText,
+                icon ? { marginLeft: 8 } : undefined,
+              ]}
+            >
               {title}
             </Text>
           </>
         )}
       </View>
-    </TouchableOpacity>
+    </FluidPressable>
   );
 };
 
 const styles = StyleSheet.create({
   base: {
-    height: 50,
-    borderRadius: 10,
+    minHeight: 50,
+    borderRadius: FluidRadii.buttonLg,
     justifyContent: 'center',
     alignItems: 'center',
+    paddingVertical: 13,
     paddingHorizontal: 16,
   },
-  primary: { backgroundColor: Colors.primaryTeal },
-  outline: { backgroundColor: 'transparent', borderWidth: 1.5, borderColor: Colors.primaryTeal },
-  disabled: { opacity: 0.5 },
+  primary: {
+    backgroundColor: Colors.primaryTeal,
+    ...FluidShadows.buttonPrimary,
+  },
+  outline: {
+    backgroundColor: FluidColors.buttonSurface,
+    borderWidth: 1.25,
+    borderColor: 'rgba(18, 70, 78, 0.24)',
+    elevation: 0,
+  },
+  disabled: { opacity: 0.52, shadowOpacity: 0, elevation: 0 },
   content: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center' },
-  text: { fontSize: 15, fontWeight: '700' },
+  text: { fontSize: 15, fontWeight: '800', letterSpacing: -0.15, ...FluidTypography.base },
   primaryText: { color: Colors.white },
-  outlineText: { color: Colors.primaryTeal },
+  outlineText: { color: Colors.primaryDark },
 });

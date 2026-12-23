@@ -142,9 +142,49 @@ class SlidingWindowRateLimiter:
                     return False, max(1, ttl)
                 return True, 0
             except Exception:
+                try:
+                    await r_client.aclose()
+                except Exception:
+                    pass
                 self._async_redis = None
                 self._async_redis_retry_after = time.monotonic() + 30.0
         return self._check_memory(key, limit, window_seconds)
+
+    def _is_limited_memory(self, key: str, limit: int, window_seconds: int) -> Tuple[bool, int]:
+        """Read-only sliding-window check that never increments or appends a hit."""
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            q = self._buckets.get(key)
+            if not q:
+                return False, 0
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if len(q) >= limit:
+                retry_after = max(1, int(window_seconds - (now - q[0])))
+                return True, retry_after
+            return False, 0
+
+    async def is_limited_async(self, key: str, limit: int, window_seconds: int) -> Tuple[bool, int]:
+        """Read-only lockout check before verifying secrets (never increments the counter)."""
+        r_client = self._get_async_redis()
+        if r_client is not None:
+            try:
+                win_bucket = int(time.time() // max(1, window_seconds))
+                r_key = f"heal6:rl:{key}:{win_bucket}"
+                raw_cnt = await r_client.get(r_key)
+                if raw_cnt is not None and int(raw_cnt) >= limit:
+                    ttl = int(await r_client.ttl(r_key) or window_seconds)
+                    return True, max(1, ttl)
+                return False, 0
+            except Exception:
+                try:
+                    await r_client.aclose()
+                except Exception:
+                    pass
+                self._async_redis = None
+                self._async_redis_retry_after = time.monotonic() + 30.0
+        return self._is_limited_memory(key, limit, window_seconds)
 
     def reset(self):
         with self._lock:

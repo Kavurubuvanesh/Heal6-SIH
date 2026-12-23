@@ -85,13 +85,24 @@ def _fragmentation_gate(mask_array=None) -> Tuple[bool, str]:
     return True, "ok"
 
 
-def _necrotic_sanity_gate(open_cv_bgr, tissue_breakdown: Dict[str, float], mask_array=None) -> Tuple[bool, str]:
+def _necrotic_sanity_gate(open_cv_bgr, tissue_breakdown: Dict[str, float], mask_array=None, class_map=None) -> Tuple[bool, str]:
     necrotic_pct = float(tissue_breakdown.get('necrotic', 0.0))
     if necrotic_pct < 25.0 or open_cv_bgr is None:
         return True, "ok"
     try:
         lab = cv2.cvtColor(open_cv_bgr, cv2.COLOR_BGR2Lab).astype(np.float32)
         L_channel = lab[:, :, 0] / 2.55  # True [0, 100] CIE L*
+
+        # Prefer inspecting Class 3 (necrotic) pixels specifically so bright slough doesn't dilute true focal eschar
+        if class_map is not None and class_map.shape[:2] == L_channel.shape[:2] and int(np.sum(class_map == 3)) >= 10:
+            nec_vals = L_channel[class_map == 3]
+            nec_l_star = float(np.percentile(nec_vals, 25))
+            if nec_l_star > NECROTIC_MAX_L_STAR:
+                return False, (
+                    f"Necrotic region too bright (25th-pct L*={nec_l_star:.1f} > {NECROTIC_MAX_L_STAR}) "
+                    "for necrotic eschar -- likely bright skin mis-classified."
+                )
+            return True, "ok"
 
         if mask_array is not None and mask_array.shape[:2] == L_channel.shape[:2] and np.any(mask_array > 0):
             mean_l_star = float(np.mean(L_channel[mask_array > 0]))
@@ -111,27 +122,32 @@ def _necrotic_sanity_gate(open_cv_bgr, tissue_breakdown: Dict[str, float], mask_
 def _periwound_skin_gamut_gate(open_cv_bgr, mask_array=None) -> Tuple[bool, str]:
     """
     Fitzpatrick I-VI inclusive check: rejects obvious non-biological backgrounds
-    (bright blue/cyan/green objects, screens, grass, blue cloth) in the periwound ring.
-    Human skin tones across Fitzpatrick I-VI have R >= B - 12 and R >= G - 10 in sRGB/BGR.
+    (saturated blue/cyan/green objects, screens, grass) in the periwound ring while
+    preserving neutral sterile gauze and cool-lit dark skin tones.
     """
     if open_cv_bgr is None:
         return True, "skipped"
     try:
         bgr_512 = cv2.resize(open_cv_bgr, (CANONICAL_DIM, CANONICAL_DIM), interpolation=cv2.INTER_AREA)
+        hsv_512 = cv2.cvtColor(bgr_512, cv2.COLOR_BGR2HSV)
         if mask_array is not None and np.any(mask_array > 0):
             bin_512 = _normalize_mask_512(mask_array)
             dilated = cv2.dilate(bin_512, np.ones((31, 31), np.uint8), iterations=1)
             ring = cv2.bitwise_xor(dilated, bin_512)
-            sample = bgr_512[ring > 0] if np.any(ring > 0) else bgr_512.reshape(-1, 3)
+            mask_ring = ring > 0
+            sample = bgr_512[mask_ring] if np.any(mask_ring) else bgr_512.reshape(-1, 3)
+            sample_sat = hsv_512[:, :, 1][mask_ring] if np.any(mask_ring) else hsv_512[:, :, 1].reshape(-1)
         else:
             sample = bgr_512.reshape(-1, 3)
+            sample_sat = hsv_512[:, :, 1].reshape(-1)
 
         if len(sample) < 30:
             return True, "ok"
         b = sample[:, 0].astype(np.int16)
         g = sample[:, 1].astype(np.int16)
         r = sample[:, 2].astype(np.int16)
-        non_skin_frac = float(np.mean((b > r + 18) | (g > r + 15)))
+        # Only flag genuinely saturated non-skin hues (avoids vetoing dark cool-lit skin or white gauze)
+        non_skin_frac = float(np.mean((sample_sat >= 45) & ((b > r + 22) | (g > r + 18))))
         if non_skin_frac > 0.75:
             return False, (
                 f"Periwound background ({non_skin_frac:.0%} non-skin chromaticity) does not match "
@@ -174,10 +190,12 @@ def verify_ulcer_authenticity(
     open_cv_bgr=None,
     mask_array=None,
     has_ulcer_clinical_override: bool = False,
+    class_map=None,
 ) -> Tuple[bool, str]:
     mask_pixels = int(seg.get('mask_pixel_count', 0))
     tissue_breakdown = seg.get('tissue_breakdown', {})
     effective_mask = mask_array if mask_array is not None else seg.get('raw_mask_np')
+    effective_class_map = class_map if class_map is not None else seg.get('pred_classes_full_np')
 
     # Never allow an unverified checkbox override to bypass physical/biological morphology gates
     ok, reason = _spatial_cohesion_gate(mask_pixels, tissue_breakdown, effective_mask)
@@ -192,7 +210,7 @@ def verify_ulcer_authenticity(
     if not ok:
         return False, reason
 
-    ok, reason = _necrotic_sanity_gate(open_cv_bgr, tissue_breakdown, effective_mask)
+    ok, reason = _necrotic_sanity_gate(open_cv_bgr, tissue_breakdown, effective_mask, effective_class_map)
     if not ok:
         return False, reason
 
@@ -201,7 +219,12 @@ def verify_ulcer_authenticity(
         return False, reason
 
     if not convnext_is_ulcer:
-        if has_ulcer_clinical_override and mask_pixels >= 400:
+        canonical_px = (
+            int(np.sum(_normalize_mask_512(effective_mask) > 0))
+            if effective_mask is not None
+            else mask_pixels
+        )
+        if has_ulcer_clinical_override and canonical_px >= MIN_WOUND_PIXELS_512:
             return True, "clinician_override_morphology_verified"
         return False, (
             "ConvNeXt classifier predicts Normal (Healthy skin). "

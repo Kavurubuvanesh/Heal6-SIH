@@ -1,4 +1,5 @@
 import copy
+import html
 import re
 import uuid
 from datetime import datetime, timezone
@@ -125,7 +126,20 @@ def build_fhir_bundle(
     # -------------------------------------------------------------
     # 1. FHIR Patient Resource
     # -------------------------------------------------------------
+    raw_dm_type = str(getattr(patient, "diabetes_type", "") or "").strip()
     raw_hba1c_ext = str(getattr(patient, "hba1c", "") or "").strip()
+    patient_extensions = []
+    if raw_dm_type and raw_dm_type.lower() not in ("not recorded", "n/a", "unknown", "none"):
+        patient_extensions.append({
+            "url": f"{SYSTEM_HEAL6}/diabetes-type",
+            "valueString": raw_dm_type
+        })
+    if raw_hba1c_ext and raw_hba1c_ext.lower() not in ("not recorded", "n/a", "unknown", "none"):
+        patient_extensions.append({
+            "url": f"{SYSTEM_HEAL6}/hba1c",
+            "valueString": raw_hba1c_ext
+        })
+
     fhir_patient = {
         "resourceType": "Patient",
         "id": patient_fhir_id,
@@ -146,20 +160,7 @@ def build_fhir_bundle(
             }
         ],
         "gender": (patient.gender or "unknown").lower() if (patient.gender or "unknown").lower() in ("male", "female", "other", "unknown") else "unknown",
-        "extension": [
-            {
-                "url": f"{SYSTEM_HEAL6}/diabetes-type",
-                "valueString": patient.diabetes_type or "Type 2 DM"
-            },
-            *(
-                [{
-                    "url": f"{SYSTEM_HEAL6}/hba1c",
-                    "valueString": raw_hba1c_ext
-                }]
-                if raw_hba1c_ext and raw_hba1c_ext.lower() not in ("not recorded", "n/a", "unknown", "none")
-                else []
-            ),
-        ]
+        **({"extension": patient_extensions} if patient_extensions else {}),
     }
     entries.append({"fullUrl": patient_ref, "resource": fhir_patient})
 
@@ -176,15 +177,33 @@ def build_fhir_bundle(
             int(assessment.area_score or 0) == 1
             or int(assessment.depth_score or 0) == 1
             or int(assessment.site_score or 0) == 1
+            or int(assessment.bacterial_score or 0) == 1
         )
     )
-    has_active_ulcer = bool(float(assessment.wound_area_cm2 or 0.0) > 0.0) or has_verified_ulcer_flag
+    action_plan = assessment.action_plan if isinstance(assessment.action_plan, dict) else {}
+    doctor_cleared = bool(is_verified and action_plan.get("doctorClearedUlcer"))
+    doctor_confirmed_override = bool(is_verified and action_plan.get("doctorConfirmedUlcerOverride"))
+    has_active_ulcer = (
+        False
+        if doctor_cleared
+        else (bool(float(assessment.wound_area_cm2 or 0.0) > 0.0) or has_verified_ulcer_flag or doctor_confirmed_override)
+    )
+
+    # Distinguish Midfoot vs Heel/Hindfoot SNOMED bodySite
+    loc_lower = str(getattr(assessment, "location_label", "") or "").lower()
+    is_midfoot_only = ("midfoot" in loc_lower) and ("heel" not in loc_lower) and ("hindfoot" not in loc_lower)
+    if is_midfoot_only:
+        resolved_site_snomed = SNOMED_FOREFOOT
+    elif int(assessment.site_score or 0) == 1:
+        resolved_site_snomed = SNOMED_HINDFOOT
+    else:
+        resolved_site_snomed = SNOMED_FOREFOOT
 
     # -------------------------------------------------------------
     # 2. FHIR Condition Resource (ONLY when an active ulcer is present; provisional until doctor signs off)
     # -------------------------------------------------------------
     if has_active_ulcer:
-        body_site = SNOMED_HINDFOOT if assessment.site_score == 1 else SNOMED_FOREFOOT
+        body_site = resolved_site_snomed
         fhir_condition = {
             "resourceType": "Condition",
             "id": condition_id,
@@ -253,7 +272,7 @@ def build_fhir_bundle(
         "subject": {"reference": patient_ref},
         "effectiveDateTime": assess_time_iso,
         "valueQuantity": {
-            "value": round(assessment.wound_area_cm2, 2),
+            "value": round(float(assessment.wound_area_cm2 or 0.0), 2),
             "unit": "cm2",
             "system": SYSTEM_UCUM,
             "code": "cm2"
@@ -262,7 +281,7 @@ def build_fhir_bundle(
             {
                 "code": {"text": "ArUco Optical Scale ({pixels}/cm)" if assessment.aruco_detected else "Estimated Scale ({pixels}/cm — Uncalibrated)"},
                 "valueQuantity": {
-                    "value": round(assessment.aruco_calibration, 1),
+                    "value": round(float(assessment.aruco_calibration or 42.0), 1),
                     "unit": "{pixels}/cm",
                     "system": SYSTEM_UCUM,
                     "code": "{pixels}/cm"
@@ -302,13 +321,13 @@ def build_fhir_bundle(
             {
                 "code": {
                     "coding": [{
-                        "system": (SNOMED_HINDFOOT if assessment.site_score == 1 else SNOMED_FOREFOOT)["system"],
-                        "code": (SNOMED_HINDFOOT if assessment.site_score == 1 else SNOMED_FOREFOOT)["code"],
-                        "display": (SNOMED_HINDFOOT if assessment.site_score == 1 else SNOMED_FOREFOOT)["display"],
+                        "system": resolved_site_snomed["system"],
+                        "code": resolved_site_snomed["code"],
+                        "display": resolved_site_snomed["display"],
                     }],
                     "text": "Site (Hindfoot=1, Forefoot=0)",
                 },
-                "valueInteger": assessment.site_score,
+                "valueInteger": int(assessment.site_score or 0),
             },
             {
                 "code": {
@@ -319,7 +338,7 @@ def build_fhir_bundle(
                     }],
                     "text": "Ischemia (Reduced=1, Normal=0)",
                 },
-                "valueInteger": assessment.ischemia_score,
+                "valueInteger": int(assessment.ischemia_score or 0),
             },
             {
                 "code": {
@@ -330,7 +349,7 @@ def build_fhir_bundle(
                     }],
                     "text": "Neuropathy (Loss=1, Intact=0)",
                 },
-                "valueInteger": assessment.neuropathy_score,
+                "valueInteger": int(assessment.neuropathy_score or 0),
             },
             {
                 "code": {
@@ -341,9 +360,9 @@ def build_fhir_bundle(
                     }],
                     "text": "Bacterial Infection (Present=1, None=0)",
                 },
-                "valueInteger": assessment.bacterial_score,
+                "valueInteger": int(assessment.bacterial_score or 0),
             },
-            {"code": {"text": "Area >= 1cm2 (Yes=1, No=0)"}, "valueInteger": assessment.area_score},
+            {"code": {"text": "Area >= 1cm2 (Yes=1, No=0)"}, "valueInteger": int(assessment.area_score or 0)},
             {
                 "code": {
                     "coding": [{
@@ -353,89 +372,84 @@ def build_fhir_bundle(
                     }],
                     "text": "Depth to Bone/Capsule (Yes=1, No=0)",
                 },
-                "valueInteger": assessment.depth_score,
+                "valueInteger": int(assessment.depth_score or 0),
             },
         ]
     }
     entries.append({"fullUrl": sinbad_obs_ref, "resource": fhir_sinbad_obs})
 
     # -------------------------------------------------------------
-    # 5. Observation: Granulation Tissue % (Heal6 Tissue Metric)
+    # 5-7. Wound Bed Tissue Composition Observations (emit ONLY for active ulcers, never intact skin)
     # -------------------------------------------------------------
-    fhir_gran_obs = {
-        "resourceType": "Observation",
-        "id": tissue_gran_id,
-        "status": obs_status,
-        "category": _OBS_CATEGORY_EXAM,
-        "code": {
-            "coding": [{
-                "system": LOINC_GRANULATION_PERCENT["system"],
-                "code": LOINC_GRANULATION_PERCENT["code"],
-                "display": LOINC_GRANULATION_PERCENT["display"]
-            }]
-        },
-        "subject": {"reference": patient_ref},
-        "effectiveDateTime": assess_time_iso,
-        "valueQuantity": {
-            "value": round(assessment.tissue_granulation_percent, 1),
-            "unit": "%",
-            "system": SYSTEM_UCUM,
-            "code": "%"
+    if has_active_ulcer:
+        fhir_gran_obs = {
+            "resourceType": "Observation",
+            "id": tissue_gran_id,
+            "status": obs_status,
+            "category": _OBS_CATEGORY_EXAM,
+            "code": {
+                "coding": [{
+                    "system": LOINC_GRANULATION_PERCENT["system"],
+                    "code": LOINC_GRANULATION_PERCENT["code"],
+                    "display": LOINC_GRANULATION_PERCENT["display"]
+                }]
+            },
+            "subject": {"reference": patient_ref},
+            "effectiveDateTime": assess_time_iso,
+            "valueQuantity": {
+                "value": round(float(assessment.tissue_granulation_percent or 0.0), 1),
+                "unit": "%",
+                "system": SYSTEM_UCUM,
+                "code": "%"
+            }
         }
-    }
-    entries.append({"fullUrl": tissue_gran_ref, "resource": fhir_gran_obs})
+        entries.append({"fullUrl": tissue_gran_ref, "resource": fhir_gran_obs})
 
-    # -------------------------------------------------------------
-    # 6. Observation: Slough Tissue %
-    # -------------------------------------------------------------
-    fhir_slough_obs = {
-        "resourceType": "Observation",
-        "id": tissue_slough_id,
-        "status": obs_status,
-        "category": _OBS_CATEGORY_EXAM,
-        "code": {
-            "coding": [{
-                "system": LOINC_SLOUGH_PERCENT["system"],
-                "code": LOINC_SLOUGH_PERCENT["code"],
-                "display": LOINC_SLOUGH_PERCENT["display"]
-            }]
-        },
-        "subject": {"reference": patient_ref},
-        "effectiveDateTime": assess_time_iso,
-        "valueQuantity": {
-            "value": round(assessment.tissue_slough_percent, 1),
-            "unit": "%",
-            "system": SYSTEM_UCUM,
-            "code": "%"
+        fhir_slough_obs = {
+            "resourceType": "Observation",
+            "id": tissue_slough_id,
+            "status": obs_status,
+            "category": _OBS_CATEGORY_EXAM,
+            "code": {
+                "coding": [{
+                    "system": LOINC_SLOUGH_PERCENT["system"],
+                    "code": LOINC_SLOUGH_PERCENT["code"],
+                    "display": LOINC_SLOUGH_PERCENT["display"]
+                }]
+            },
+            "subject": {"reference": patient_ref},
+            "effectiveDateTime": assess_time_iso,
+            "valueQuantity": {
+                "value": round(float(assessment.tissue_slough_percent or 0.0), 1),
+                "unit": "%",
+                "system": SYSTEM_UCUM,
+                "code": "%"
+            }
         }
-    }
-    entries.append({"fullUrl": tissue_slough_ref, "resource": fhir_slough_obs})
+        entries.append({"fullUrl": tissue_slough_ref, "resource": fhir_slough_obs})
 
-    # -------------------------------------------------------------
-    # 7. Observation: Necrotic Tissue %
-    # -------------------------------------------------------------
-    fhir_necro_obs = {
-        "resourceType": "Observation",
-        "id": tissue_necro_id,
-        "status": obs_status,
-        "category": _OBS_CATEGORY_EXAM,
-        "code": {
-            "coding": [{
-                "system": LOINC_NECROTIC_PERCENT["system"],
-                "code": LOINC_NECROTIC_PERCENT["code"],
-                "display": LOINC_NECROTIC_PERCENT["display"]
-            }]
-        },
-        "subject": {"reference": patient_ref},
-        "effectiveDateTime": assess_time_iso,
-        "valueQuantity": {
-            "value": round(assessment.tissue_necrotic_percent, 1),
-            "unit": "%",
-            "system": SYSTEM_UCUM,
-            "code": "%"
+        fhir_necro_obs = {
+            "resourceType": "Observation",
+            "id": tissue_necro_id,
+            "status": obs_status,
+            "category": _OBS_CATEGORY_EXAM,
+            "code": {
+                "coding": [{
+                    "system": LOINC_NECROTIC_PERCENT["system"],
+                    "code": LOINC_NECROTIC_PERCENT["code"],
+                    "display": LOINC_NECROTIC_PERCENT["display"]
+                }]
+            },
+            "subject": {"reference": patient_ref},
+            "effectiveDateTime": assess_time_iso,
+            "valueQuantity": {
+                "value": round(float(assessment.tissue_necrotic_percent or 0.0), 1),
+                "unit": "%",
+                "system": SYSTEM_UCUM,
+                "code": "%"
+            }
         }
-    }
-    entries.append({"fullUrl": tissue_necro_ref, "resource": fhir_necro_obs})
+        entries.append({"fullUrl": tissue_necro_ref, "resource": fhir_necro_obs})
 
     # -------------------------------------------------------------
     # 8. Observation: Visual Ulcer / Infection Screening Signal
@@ -456,7 +470,7 @@ def build_fhir_bundle(
         "subject": {"reference": patient_ref},
         "effectiveDateTime": assess_time_iso,
         "valueQuantity": {
-            "value": round(assessment.infection_risk_percent, 1),
+            "value": round(float(assessment.infection_risk_percent or 0.0), 1),
             "unit": "%",
             "system": SYSTEM_UCUM,
             "code": "%"
@@ -470,9 +484,15 @@ def build_fhir_bundle(
     result_refs = [
         {"reference": area_obs_ref, "display": "Wound Area"},
         {"reference": sinbad_obs_ref, "display": "SINBAD Clinical Score"},
-        {"reference": tissue_gran_ref, "display": "Granulation Tissue %"},
-        {"reference": tissue_slough_ref, "display": "Slough Tissue %"},
-        {"reference": tissue_necro_ref, "display": "Necrotic Tissue %"},
+        *(
+            [
+                {"reference": tissue_gran_ref, "display": "Granulation Tissue %"},
+                {"reference": tissue_slough_ref, "display": "Slough Tissue %"},
+                {"reference": tissue_necro_ref, "display": "Necrotic Tissue %"},
+            ]
+            if has_active_ulcer
+            else []
+        ),
         {"reference": infection_obs_ref, "display": "Visual Ulcer / Infection Screening Signal"},
     ]
 
@@ -500,13 +520,16 @@ def build_fhir_bundle(
                 }]
             },
             "subject": {"reference": patient_ref},
-            "effectiveDateTime": assess_time_iso,
+            "issued": assess_time_iso,
             "valueQuantity": {
                 "value": hba1c_val,
                 "unit": "%",
                 "system": SYSTEM_UCUM,
                 "code": "%"
-            }
+            },
+            "note": [{
+                "text": "Chart-recorded / patient-reported baseline HbA1c; laboratory draw timestamp not measured by Heal6."
+            }],
         }
         entries.append({"fullUrl": hba1c_obs_ref, "resource": fhir_hba1c_obs})
         result_refs.append({"reference": hba1c_obs_ref, "display": "Hemoglobin A1c"})
@@ -641,10 +664,20 @@ def build_fhir_bundle(
     # -------------------------------------------------------------
     presented_form = []
     if assessment.mask_image:
+        mask_str = str(assessment.mask_image)
+        is_jpeg = mask_str.startswith("data:image/jpeg") or mask_str.startswith("data:image/jpg")
+        seg_arch = ""
+        if isinstance(assessment.action_plan, dict):
+            seg_arch = str(assessment.action_plan.get("segmentationModel") or "")
+        mask_title = (
+            "Attention U-Net + CIELAB Semantic Tissue Segmentation Mask"
+            if seg_arch == "attention_unet"
+            else "PyTorch UNet++ Semantic Tissue Segmentation Mask"
+        )
         presented_form.append({
-            "contentType": "image/png",
-            "data": assessment.mask_image.replace("data:image/png;base64,", "").replace("data:image/jpeg;base64,", ""),
-            "title": "PyTorch UNet++ Semantic Tissue Segmentation Mask"
+            "contentType": "image/jpeg" if is_jpeg else "image/png",
+            "data": mask_str.replace("data:image/png;base64,", "").replace("data:image/jpeg;base64,", "").replace("data:image/jpg;base64,", ""),
+            "title": mask_title
         })
 
     conclusion_text = (
@@ -652,6 +685,8 @@ def build_fhir_bundle(
         f"Status: {'Physician Verified' if is_verified else 'Preliminary AI Screening — Not a Standalone Diagnosis'}. "
         f"Estimated Healing Time: {assessment.healing_estimate_weeks}."
     )
+    if has_active_ulcer and not bool(assessment.aruco_detected):
+        conclusion_text += " Uncalibrated surface area estimate (no 25mm ArUco fiducial marker detected; confirm physically)."
     if assessment.action_plan and isinstance(assessment.action_plan, dict):
         headline = assessment.action_plan.get("headline", "")
         if headline:
@@ -664,8 +699,8 @@ def build_fhir_bundle(
         "category": [{
             "coding": [{
                 "system": "http://terminology.hl7.org/CodeSystem/v2-0074",
-                "code": "RAD",
-                "display": "Radiology / Imaging Telemetry"
+                "code": "OTH",
+                "display": "Other (Clinical Wound Assessment)"
             }]
         }],
         "code": {
@@ -709,6 +744,10 @@ def build_fhir_bundle(
         "resourceType": "Composition",
         "id": composition_id,
         "status": obs_status,
+        "text": {
+            "status": "generated",
+            "div": f'<div xmlns="http://www.w3.org/1999/xhtml">{html.escape(conclusion_text)}</div>'
+        },
         "type": {
             "coding": [{
                 "system": LOINC_WOUND_NOTE["system"],
@@ -718,7 +757,7 @@ def build_fhir_bundle(
             "text": "Heal6 Diabetic Foot Ulcer Clinical Assessment Document"
         },
         "subject": {"reference": patient_ref, "display": full_name},
-        "date": now_iso,
+        "date": assess_time_iso,
         "author": performers,
         "title": f"Heal6 DFU Assessment — {patient.id}",
         "section": sections

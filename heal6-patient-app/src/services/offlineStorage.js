@@ -8,6 +8,10 @@ const DB_NAME = 'Heal6EdgeDB'
 const DB_VERSION = 1
 const STORE_NAME = 'pending_assessments'
 
+function normalizeOwnerKey(ownerKey) {
+  return String(ownerKey || 'walkin').trim().toLowerCase() || 'walkin'
+}
+
 /**
  * Opens or initializes the IndexedDB database.
  */
@@ -32,7 +36,7 @@ function openDB() {
 /**
  * Saves an edge-inferred clinical assessment locally in IndexedDB.
  */
-export async function saveOfflineAssessment(assessmentData, imageFileOrBlob = null, cropData = null) {
+export async function saveOfflineAssessment(assessmentData, imageFileOrBlob = null, cropData = null, ownerKey = 'walkin') {
   const db = await openDB()
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, 'readwrite')
@@ -40,6 +44,7 @@ export async function saveOfflineAssessment(assessmentData, imageFileOrBlob = nu
 
     const record = {
       id: assessmentData.id || `EDGE-${Date.now()}`,
+      ownerKey: normalizeOwnerKey(ownerKey),
       sync_status: 'PENDING_SYNC',
       created_at: new Date().toISOString(),
       assessment: assessmentData,
@@ -61,7 +66,7 @@ let isSyncInFlight = false
 /**
  * Retrieves all pending unsynced assessments using the sync_status index.
  */
-export async function getPendingAssessments() {
+export async function getPendingAssessments(ownerKey = null) {
   const db = await openDB()
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, 'readonly')
@@ -70,7 +75,13 @@ export async function getPendingAssessments() {
     const request = idx.getAll('PENDING_SYNC')
 
     request.onsuccess = () => {
-      resolve(request.result || [])
+      const all = request.result || []
+      if (ownerKey === null || ownerKey === undefined) {
+        resolve(all)
+        return
+      }
+      const targetOwner = normalizeOwnerKey(ownerKey)
+      resolve(all.filter((r) => normalizeOwnerKey(r.ownerKey) === targetOwner))
     }
     request.onerror = (e) => reject(e.target.error)
   })
@@ -79,8 +90,8 @@ export async function getPendingAssessments() {
 /**
  * Returns count of pending offline records awaiting cloud sync.
  */
-export async function getPendingSyncCount() {
-  const pending = await getPendingAssessments()
+export async function getPendingSyncCount(ownerKey = null) {
+  const pending = await getPendingAssessments(ownerKey)
   return pending.length
 }
 
@@ -125,11 +136,12 @@ export async function purgeSyncedOfflineRecords() {
 /**
  * Synchronizes all pending offline assessments to the FastAPI backend.
  */
-export async function syncPendingAssessmentsToCloud(apiUploadFn) {
+export async function syncPendingAssessmentsToCloud(apiUploadFn, ownerKeyOrGetter = null) {
   if (isSyncInFlight) return { count: 0, synced: 0, skipped: true }
   isSyncInFlight = true
   try {
-    const pending = await getPendingAssessments()
+    const activeOwner = typeof ownerKeyOrGetter === 'function' ? ownerKeyOrGetter() : ownerKeyOrGetter
+    const pending = await getPendingAssessments(activeOwner)
     if (pending.length === 0) return { count: 0, synced: 0 }
 
     console.log(`🔄 [Heal6 Sync] Attempting to synchronize ${pending.length} offline assessments to cloud...`)
@@ -144,11 +156,14 @@ export async function syncPendingAssessmentsToCloud(apiUploadFn) {
           isHindfoot: a.radarData?.[0]?.value > 0 || a.siteScore === 1,
           hasIschemia: a.radarData?.[1]?.value > 0 || a.ischemiaScore === 1,
           hasNeuropathy: a.radarData?.[2]?.value > 0 || a.neuropathyScore === 1,
+          hasInfection: Boolean(a.hasInfection || a.infectionScore === 1 || a.bacterialScore === 1 || a.sinbadBreakdown?.infectionScore === 1),
           isDeep: a.radarData?.[5]?.value > 0 || a.depthScore === 1,
           name: a.patientName || a.name,
           age: a.patientAge || a.age,
           gender: a.patientGender || a.gender,
           diabetesType: a.diabetesType,
+          hba1c: a.hba1c || '',
+          consentAccepted: Boolean(a.consentAccepted ?? true),
           id: a.id,
           patientId: a.id,
           locationLabel: a.locationLabel,
@@ -195,13 +210,44 @@ export async function clearAllOfflineAssessments() {
 }
 
 /**
+ * Removes any pending offline assessments belonging to a different patient/walk-in owner
+ * so switching accounts on a shared browser/tablet never cross-uploads another patient's PHI.
+ */
+export async function clearOfflineAssessmentsForOtherOwners(activeOwnerKey) {
+  if (typeof indexedDB === 'undefined') return 0
+  const targetOwner = normalizeOwnerKey(activeOwnerKey)
+  try {
+    const db = await openDB()
+    return await new Promise((resolve) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite')
+      const store = tx.objectStore(STORE_NAME)
+      const req = store.getAll()
+      req.onsuccess = () => {
+        const rows = req.result || []
+        let removed = 0
+        rows.forEach((row) => {
+          if (normalizeOwnerKey(row.ownerKey) !== targetOwner) {
+            store.delete(row.id)
+            removed++
+          }
+        })
+        resolve(removed)
+      }
+      req.onerror = () => resolve(0)
+    })
+  } catch {
+    return 0
+  }
+}
+
+/**
  * Registers automatic background synchronization when the browser reconnects to internet.
  * Returns an unregister cleanup function.
  */
-export function registerAutoSync(apiUploadFn, onSyncComplete = null) {
+export function registerAutoSync(apiUploadFn, onSyncComplete = null, ownerKeyOrGetter = null) {
   const onOnline = async () => {
     console.log('🌐 [Heal6 Network] Online connection restored! Triggering cloud synchronization...')
-    const result = await syncPendingAssessmentsToCloud(apiUploadFn)
+    const result = await syncPendingAssessmentsToCloud(apiUploadFn, ownerKeyOrGetter)
     if (onSyncComplete) onSyncComplete(result)
   }
   window.addEventListener('online', onOnline)

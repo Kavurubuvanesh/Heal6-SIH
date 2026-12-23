@@ -42,13 +42,14 @@ class ScribeNoteRequest(BaseModel):
     is_deep: Optional[bool] = None
     bacterialScore: Optional[int] = None
     has_infection: Optional[bool] = None
+    areaScore: Optional[int] = None
     woundAreaCm2: Optional[float] = None
     wound_area_cm2: Optional[float] = None
     infectionRiskPercent: Optional[float] = None
     infection_risk_percent: Optional[float] = None
     maxDepthMm: Optional[float] = None
     max_depth_mm: Optional[float] = None
-    meanDepthMm: Optional[float] = 1.8
+    meanDepthMm: Optional[float] = None
     woundVolumeCm3: Optional[float] = None
     crater_volume_mm3: Optional[float] = None
     arucoCalibration: Optional[float] = 42.0
@@ -85,13 +86,15 @@ async def generate_scribe_note(payload: ScribeNoteRequest):
             bacterial_score = None
 
         is_intact = float(area_cm2) <= 0.0
+        aruco_det = raw.get("arucoDetected") if raw.get("arucoDetected") is not None else raw.get("aruco_detected")
         if is_intact:
             max_depth = 0.0
             mean_depth = 0.0
             vol_cm3 = 0.0
             site_score = 0
             depth_score = 0
-            bacterial_score = 0
+            if bacterial_score is None:
+                bacterial_score = 0
         else:
             max_depth = raw.get("maxDepthMm") if raw.get("maxDepthMm") is not None else (raw.get("max_depth_mm") if raw.get("max_depth_mm") is not None else 0.0)
             mean_depth = raw.get("meanDepthMm") if raw.get("meanDepthMm") is not None else 0.0
@@ -100,10 +103,17 @@ async def generate_scribe_note(payload: ScribeNoteRequest):
                 vol_mm3 = raw.get("crater_volume_mm3")
                 vol_cm3 = round(float(vol_mm3) / 1000.0, 3) if vol_mm3 is not None else 0.0
 
+        if raw.get("areaScore") is not None:
+            area_score = int(raw.get("areaScore"))
+        elif aruco_det is False:
+            area_score = 0
+        else:
+            area_score = 1 if (not is_intact and float(area_cm2) >= 1.0) else 0
+
         calc_sinbad = raw.get("calculatedSinbad")
         if calc_sinbad is None:
             eff_bact = bacterial_score if bacterial_score is not None else (1 if float(inf_risk) >= 60.0 and not is_intact else 0)
-            calc_sinbad = site_score + ischemia_score + neuropathy_score + depth_score + (1 if float(area_cm2) >= 1.0 else 0) + eff_bact
+            calc_sinbad = site_score + ischemia_score + neuropathy_score + depth_score + area_score + eff_bact
 
         patient_dict = {
             "id": payload.patient_id or "DFU-SAMPLE",
@@ -119,13 +129,14 @@ async def generate_scribe_note(payload: ScribeNoteRequest):
             "neuropathyScore": neuropathy_score,
             "depthScore": depth_score,
             "bacterialScore": bacterial_score,
+            "areaScore": area_score,
             "woundAreaCm2": float(area_cm2),
             "infectionRiskPercent": float(inf_risk),
             "maxDepthMm": float(max_depth),
             "meanDepthMm": float(mean_depth),
             "woundVolumeCm3": float(vol_cm3),
             "arucoCalibration": float(raw.get("arucoCalibration") or 42.0),
-            "arucoDetected": raw.get("arucoDetected") if raw.get("arucoDetected") is not None else raw.get("aruco_detected"),
+            "arucoDetected": aruco_det,
             "tissueBreakdown": raw.get("tissueBreakdown")
         }
 

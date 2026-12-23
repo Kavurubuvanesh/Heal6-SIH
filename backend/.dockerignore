@@ -40,6 +40,7 @@ storage/reports/*
 !storage/reports/.gitkeep
 storage/*.log
 app/ml_engine/weights/*.onnx
+**/wound_segment_attention_unet.pth
 app/Dockerfile
 proxy_8001.py
 tests/

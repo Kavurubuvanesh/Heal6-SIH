@@ -44,7 +44,7 @@ IWGDF_GUIDELINES_CORPUS = [
         "id": "IWGDF-2023-OFF-01",
         "section": "Offloading Interventions",
         "title": "First-Line Pressure Offloading (Total Contact Casting)",
-        "recommendation": "For non-ischemic, non-infected plantar neuroischemic or neuropathic forefoot and midfoot ulcers, the gold-standard first-line offloading intervention is a non-removable knee-high device (Total Contact Cast [TCC] or non-removable knee-high walker). This provides continuous plantar shear reduction and accelerates epithelial closure rate by 2.4-fold.",
+        "recommendation": "For non-ischemic, non-infected plantar neuroischemic or neuropathic forefoot and midfoot ulcers, the gold-standard first-line offloading intervention is a non-removable knee-high device (Total Contact Cast [TCC] or non-removable knee-high walker), reducing plantar shear stress and significantly improving healing outcomes.",
         "grade": "Strong Recommendation",
         "evidence": "High-quality evidence",
         "keywords": ["offloading", "tcc", "total contact cast", "plantar", "pressure", "neuropathy", "forefoot", "midfoot"]
@@ -80,7 +80,7 @@ IWGDF_GUIDELINES_CORPUS = [
         "id": "IWGDF-2023-WBP-02",
         "section": "Wound Bed Preparation",
         "title": "Therapeutic Dressing Selection Matrix",
-        "recommendation": "Select dressings primarily based on exudate management, periwound skin protection, and tissue composition. Use hydrofiber or alginate silver antimicrobial dressings for moderate-to-heavy exudative slough wounds. For non-infected granular wounds, transition to secondary polyurethane foam or collagen-matrix sheets to optimize moist healing balance.",
+        "recommendation": "Select dressings primarily based on exudate management, comfort, periwound skin protection, and cost. Routine silver or antimicrobial dressings are not recommended purely to accelerate healing of non-infected ulcers; for draining beds choose absorbent alginate/hydrofiber or non-adherent moisture-retentive polyurethane foam dressings.",
         "grade": "Conditional Recommendation",
         "evidence": "Moderate-quality evidence",
         "keywords": ["dressing", "silver", "alginate", "hydrofiber", "collagen", "foam", "exudate", "moisture"]
@@ -208,9 +208,8 @@ def generate_autonomous_clinical_note(patient_data: Dict[str, Any]) -> Dict[str,
     hba1c = patient_data.get("hba1c") or "Not recorded"
     location = patient_data.get("locationLabel") or patient_data.get("wound_location") or "Plantar Foot (site to confirm)"
 
-    sinbad_score = int(patient_data.get("calculatedSinbad", 3))
-    infection_risk = float(patient_data.get("infectionRiskPercent", 0.0))
     wound_area = float(patient_data.get("woundAreaCm2", 0.0))
+    infection_risk = float(patient_data.get("infectionRiskPercent", 0.0))
     max_depth_mm = float(patient_data.get("maxDepthMm", 0.0))
     volume_cm3 = float(patient_data.get("woundVolumeCm3", 0.0))
 
@@ -224,12 +223,30 @@ def generate_autonomous_clinical_note(patient_data: Dict[str, Any]) -> Dict[str,
 
     is_intact_skin = wound_area <= 0.0
     raw_bacterial_score = patient_data.get("bacterialScore")
-    if is_intact_skin:
-        has_bacterial_infection = False
-    elif raw_bacterial_score is not None:
+    if raw_bacterial_score is not None:
         has_bacterial_infection = int(raw_bacterial_score) == 1
+    elif is_intact_skin:
+        has_bacterial_infection = False
     else:
         has_bacterial_infection = infection_risk >= 60.0
+
+    if patient_data.get("areaScore") is not None:
+        area_score = int(patient_data["areaScore"])
+    elif patient_data.get("arucoDetected") is False:
+        area_score = 0
+    else:
+        area_score = 1 if (not is_intact_skin and wound_area >= 1.0) else 0
+    if patient_data.get("calculatedSinbad") is not None:
+        sinbad_score = int(patient_data["calculatedSinbad"])
+    else:
+        sinbad_score = (
+            (1 if (is_hindfoot and not is_intact_skin) else 0)
+            + (1 if has_ischemia else 0)
+            + (1 if has_neuropathy else 0)
+            + (1 if has_bacterial_infection else 0)
+            + (1 if area_score == 1 else 0)
+            + (1 if (is_deep and not is_intact_skin) else 0)
+        )
 
     raw_tissue = patient_data.get("tissueBreakdown")
     has_tissue_breakdown = isinstance(raw_tissue, dict) and len(raw_tissue) > 0
@@ -248,7 +265,7 @@ def generate_autonomous_clinical_note(patient_data: Dict[str, Any]) -> Dict[str,
             f"{'ischemia pad pulse abi' if has_ischemia else ''} "
             f"{'bacterial infection sepsis antimicrobial' if has_bacterial_infection else 'clean'} "
             f"{'debridement slough necrotic' if tissue_breakdown.get('slough', 0) > 25 or tissue_breakdown.get('necrotic', 0) > 10 else ''} "
-            f"{'offloading tcc total contact cast' if not has_ischemia and not is_deep else 'removable walker'}"
+            f"{'offloading tcc total contact cast' if (not has_ischemia and not is_deep and not has_bacterial_infection) else 'OFF-02 removable walker'}"
         )
 
     relevant_guidelines = retriever.retrieve(query_context, top_k=4)
@@ -301,10 +318,15 @@ def generate_autonomous_clinical_note(patient_data: Dict[str, Any]) -> Dict[str,
             else "Superficial flagged (0 pt)"
         )
     )
+    area_pt_note = (
+        "1 pt [>=1cm²]"
+        if area_score == 1
+        else ("0 pt [Uncalibrated — confirm physically]" if (not is_intact_skin and patient_data.get("arucoDetected") is False) else "0 pt")
+    )
     objective_text = (
         f"1. Wound Planimetry & Clinical Inputs (Screening Decision Support):\n"
         f"   - Anatomical Site: {location} (SINBAD Site: {'1 pt [Hindfoot/Midfoot]' if is_hindfoot else '0 pt [Forefoot]'}).\n"
-        f"   - Surface Area: {wound_area:.2f} cm² ({aruco_note}; SINBAD Area: {'1 pt [>=1cm²]' if wound_area >= 1.0 else '0 pt'}).\n"
+        f"   - Surface Area: {wound_area:.2f} cm² ({aruco_note}; SINBAD Area: {area_pt_note}).\n"
         f"   - Estimated Depth / Volume (2D Visual Heuristic — NOT hardware depth): ~{max_depth_mm:.1f} mm max, ~{volume_cm3:.3f} cm³.\n"
         f"   - Bedside Exam (Clinician to confirm): Depth={depth_note}; "
         f"Pulses={'Ischemia flagged — confirm Doppler/ABI' if has_ischemia else 'Not flagged — confirm pedal pulses'}; "
@@ -368,10 +390,10 @@ def generate_autonomous_clinical_note(patient_data: Dict[str, Any]) -> Dict[str,
             f"1. Surgical & Wound Bed Preparation [IWGDF-2023-WBP-01]:\n"
             f"   - {debridement_line}\n"
             f"   - {'Obtain deep soft tissue and bone biopsy specimens for microbiology culture (strictly avoiding superficial swab).' if is_deep else ('Perform sterile blunt Probe-to-Bone exam given 2D visual depth alert [IWGDF-2023-PTB-01] and cleanse with sterile wound wash.' if depth_visual_alert else 'Cleanse with physiological sterile wound wash.')}\n\n"
-            f"2. Advanced Topical Dressing Protocol [IWGDF-2023-WBP-02]:\n"
-            f"   - {'Apply hydrofiber silver antimicrobial dressing with secondary absorbent polyurethane foam changed every 48 hours.' if has_bacterial_infection else 'Apply non-adherent collagen matrix sheet with moisture-retentive secondary foam dressing changed twice weekly.'}\n\n"
+            f"2. Wound Dressing & Exudate Protocol [IWGDF-2023-WBP-02]:\n"
+            f"   - {'Apply absorbent moist wound dressing with secondary polyurethane foam; consider topical antimicrobial dressing only per physician discretion alongside systemic therapy for confirmed infection.' if has_bacterial_infection else 'Apply non-adherent moisture-retentive secondary foam dressing based on exudate volume (routine silver/antimicrobial dressings are not indicated for non-infected DFUs per IWGDF 2023).'}\n\n"
             f"3. Biomechanical Offloading Strategy [IWGDF-2023-OFF-01 / OFF-02]:\n"
-            f"   - {'Prescribe non-removable Total Contact Cast (TCC) or fiberglass walker to eliminate plantar peak shear stresses.' if not has_ischemia and not is_deep else 'Due to vascular/deep tissue concerns, prescribe a removable knee-high pneumatic offloading walker with custom molded metatarsal relief insoles.'}\n\n"
+            f"   - {'Prescribe non-removable Total Contact Cast (TCC) or fiberglass walker to eliminate plantar peak shear stresses.' if (not has_ischemia and not is_deep and not has_bacterial_infection) else 'Due to active infection, ischemia, or deep tissue concerns, non-removable TCC is contraindicated — prescribe a removable knee-high pneumatic offloading walker with custom molded metatarsal relief insoles [IWGDF-2023-OFF-02].'}\n\n"
             f"4. Multidisciplinary & Antimicrobial Considerations [IWGDF-2023-INF-02 / PAD-01]:\n"
             f"   - {'Clinical infection suspected: verify bedside IWGDF infection criteria, drug allergies, and renal function (eGFR) before selecting targeted oral or parenteral empiric antimicrobial therapy (prefer deep tissue culture prior to antibiotics).' if (has_bacterial_infection or is_deep) else 'Do not initiate systemic antibiotics unless clinical signs of infection are confirmed on exam.'}\n"
             f"   - {'Urgent Vascular Surgery Consult recommended for lower extremity arterial Doppler / ABI within 24-48h.' if has_ischemia else 'Routine vascular surveillance per attending physician.'}\n"
@@ -398,8 +420,8 @@ def generate_autonomous_clinical_note(patient_data: Dict[str, Any]) -> Dict[str,
         )
         offloading_str = (
             "Consider non-removable knee-high offloading device (e.g. TCC/walker) per IWGDF 2023"
-            if (not has_ischemia and not is_deep)
-            else "Consider removable knee-high offloading walker with custom relief insole (pending vascular/deep-tissue review)"
+            if (not has_ischemia and not is_deep and not has_bacterial_infection)
+            else "Consider removable knee-high offloading walker with custom relief insole (non-removable TCC contraindicated with infection/ischemia/deep ulcer per IWGDF-2023-OFF-02)"
         )
         followup_str = f"{7 if sinbad_score >= 3 else 14} days for repeat wound planimetry"
 
@@ -434,7 +456,7 @@ def generate_autonomous_clinical_note(patient_data: Dict[str, Any]) -> Dict[str,
             "offloading": offloading_str,
             "antibiotic": meds_list[0],
             "consult": "Urgent Vascular Surgery" if has_ischemia else "Urgent Podiatric Surgery" if is_deep else "Routine Podiatric Care",
-            "follow_up_days": 7 if sinbad_score >= 3 else 14
+            "follow_up_days": 30 if is_intact_skin else (7 if sinbad_score >= 3 else 14)
         }
     }
 
@@ -446,17 +468,36 @@ def query_clinical_guidelines_rag(query: str, patient_context: Optional[Dict[str
     retriever = get_rag_retriever()
     q_lower = (query or "").lower()
 
-    allergy_flag = any(tok in q_lower for tok in ("penicillin", "allergy", "allergic", "beta-lactam", "beta lactam", "anaphylax"))
-    renal_flag = any(tok in q_lower for tok in ("egfr", "renal", "kidney", "creatinine", "ckd", "dialysis"))
+    allergy_flag = any(
+        tok in q_lower
+        for tok in (
+            "penicillin", "allergy", "allergic", "beta-lactam", "beta lactam", "anaphylax",
+            "amoxicillin", "clavulanate", "sulfa", "sulfamethoxazole", "vancomycin", "cephalosporin",
+        )
+    )
+    renal_flag = any(tok in q_lower for tok in ("egfr", "renal", "kidney", "creatinine", "ckd", "dialysis", "aki", "esrd"))
     charcot_flag = any(tok in q_lower for tok in ("charcot", "neuroarthropathy", "rocker bottom"))
+    sepsis_flag = any(tok in q_lower for tok in ("sepsis", "septic", "gangrene", "necrotizing", "hypotension", "rigors"))
+    anticoag_flag = any(
+        tok in q_lower
+        for tok in ("anticoagulant", "warfarin", "apixaban", "rivaroxaban", "heparin", "clopidogrel", "bleeding")
+    )
     safety_warnings = []
     if allergy_flag:
         safety_warnings.append(
-            "ALLERGY GUARDRAIL: Penicillin / beta-lactam allergy mentioned — avoid piperacillin-tazobactam or amoxicillin-clavulanate; confirm non-beta-lactam alternatives with Infectious Disease / Pharmacy."
+            "ALLERGY GUARDRAIL: Antimicrobial hypersensitivity / allergy mentioned — avoid cross-reactive beta-lactams, sulfa, or implicated agents; confirm safe alternatives with Infectious Disease / Pharmacy."
         )
     if renal_flag:
         safety_warnings.append(
-            "RENAL GUARDRAIL: Impaired renal function / eGFR mentioned — this deterministic lookup does NOT compute renal dose adjustments; verify antimicrobial dosing with Pharmacy."
+            "RENAL GUARDRAIL: Impaired renal function / creatinine / eGFR mentioned — this deterministic lookup does NOT compute renal dose adjustments; verify antimicrobial dosing with Pharmacy."
+        )
+    if sepsis_flag:
+        safety_warnings.append(
+            "SEPSIS / LIMB-THREATENING EMERGENCY GUARDRAIL: Systemic sepsis, gangrene, or necrotizing infection suspected — escalate immediately for emergency resuscitation, IV broad-spectrum antimicrobials, and surgical consultation."
+        )
+    if anticoag_flag:
+        safety_warnings.append(
+            "ANTICOAGULATION GUARDRAIL: Anticoagulant / bleeding risk mentioned — assess INR/coagulation status before sharp debridement or deep tissue biopsy."
         )
     if charcot_flag:
         safety_warnings.append(

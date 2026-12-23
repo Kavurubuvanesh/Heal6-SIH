@@ -10,6 +10,11 @@ from typing import Optional, Dict, Any
 import base64
 
 from app.core.security import get_current_doctor, require_research_simulations_enabled
+from app.core.upload_safety import (
+    InvalidImageUploadError,
+    read_upload_bounded,
+    validate_and_sanitize_image_bytes,
+)
 from app.ml_engine.thermal_gan import thermal_ischemia_engine
 from app.api.routes_sinbad import _ML_PIPELINE_LOCK
 
@@ -23,9 +28,10 @@ router = APIRouter(
 
 
 def _run_thermal_locked(image_bytes: bytes, baseline_temp_c: float):
+    _, clean_bytes = validate_and_sanitize_image_bytes(image_bytes, max_dim=1600, jpeg_quality=90)
     with _ML_PIPELINE_LOCK:
         return thermal_ischemia_engine.predict_thermal_telemetry(
-            image_bytes=image_bytes,
+            image_bytes=clean_bytes,
             baseline_temp_c=baseline_temp_c,
         )
 
@@ -33,6 +39,7 @@ def _run_thermal_locked(image_bytes: bytes, baseline_temp_c: float):
 class ThermalBase64Request(BaseModel):
     image_base64: str = Field(..., description="Base64 encoded RGB foot photograph")
     baseline_temp_c: float = Field(31.8, description="Contralateral limb baseline reference in Celsius")
+
 
 @router.post("/predict")
 async def predict_thermal_heatmap(
@@ -48,20 +55,19 @@ async def predict_thermal_heatmap(
     if not (file.content_type or "").startswith("image/"):
         raise HTTPException(status_code=400, detail="Invalid file type. Upload a JPEG or PNG image.")
     try:
-        image_bytes = await file.read()
-        if not image_bytes:
-            raise HTTPException(status_code=400, detail="Uploaded image file is empty.")
-        if len(image_bytes) > MAX_THERMAL_UPLOAD_BYTES:
-            raise HTTPException(status_code=413, detail="Uploaded image exceeds the 20 MB size limit.")
+        image_bytes = await read_upload_bounded(file, MAX_THERMAL_UPLOAD_BYTES)
         results = await run_in_threadpool(_run_thermal_locked, image_bytes, baseline_temp_c)
         return {
             "success": True,
             "data": results
         }
+    except InvalidImageUploadError as img_err:
+        raise HTTPException(status_code=400, detail=str(img_err))
     except HTTPException:
         raise
     except Exception:
         raise HTTPException(status_code=500, detail="Thermal analysis processing failed.")
+
 
 @router.post("/predict-base64")
 async def predict_thermal_base64(request: ThermalBase64Request):
@@ -87,6 +93,8 @@ async def predict_thermal_base64(request: ThermalBase64Request):
             "success": True,
             "data": results
         }
+    except InvalidImageUploadError as img_err:
+        raise HTTPException(status_code=400, detail=str(img_err))
     except HTTPException:
         raise
     except Exception:

@@ -5,6 +5,8 @@ import {
   AppState,
   AppStateStatus,
   FlatList,
+  Platform,
+  RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
@@ -19,6 +21,8 @@ import { useIsFocused } from '@react-navigation/native';
 import type { BottomTabScreenProps } from '@react-navigation/bottom-tabs';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { Colors } from '../constants/colors';
+import { AmbientCanvas, FluidPressable, FluidTabs } from '../components/fluid';
+import { FLUID_TAB_BAR_CLEARANCE, FluidColors, FluidRadii, FluidShadows, FluidTypography, useReducedMotion } from '../theme/fluidTokens';
 import { MainTabParamList, RootStackParamList, ROUTES } from '../navigation/routes';
 import { ScreeningService } from '../api/screeningService';
 import { OfflineStorage } from '../services/offlineStorage';
@@ -73,15 +77,15 @@ function computeHealingVelocity(reports: SinbadResponse[]): {
 
   if (overallDeltaSinbad < -1 || overallDeltaArea < -0.5) {
     velocityLabel = 'Healing · Wound Regressing';
-    velocityColor = '#10B981';
+    velocityColor = '#059669';
     trendIcon = 'trending-down-outline';
   } else if (overallDeltaSinbad > 1 || overallDeltaArea > 0.5) {
     velocityLabel = 'Progressing · Needs Attention';
-    velocityColor = '#EF4444';
+    velocityColor = '#DC2626';
     trendIcon = 'trending-up-outline';
   } else {
     velocityLabel = 'Stable · Monitoring Active';
-    velocityColor = '#F59E0B';
+    velocityColor = '#D97706';
     trendIcon = 'analytics-outline';
   }
 
@@ -96,20 +100,21 @@ const SparklineChart: React.FC<{
   label: string;
 }> = ({ values, color, maxVal, label }) => {
   if (values.length === 0) return null;
-  const max = maxVal ?? Math.max(...values.map(Math.abs), 0.01);
+  const recent = values.slice(-5);
+  const max = maxVal ?? Math.max(...recent.map(Math.abs), 0.01);
   const BAR_H = 36;
   return (
     <View style={sparkStyles.wrap}>
-      <Text style={sparkStyles.label}>{label}</Text>
+      <Text style={sparkStyles.label} numberOfLines={1}>{label}</Text>
       <View style={sparkStyles.chartRow}>
-        {values.map((v, i) => {
+        {recent.map((v, i) => {
           const pct = Math.min(Math.abs(v) / max, 1);
           const barH = Math.max(pct * BAR_H, 3);
           const barColor = v < 0 ? '#10B981' : v > 0 ? '#EF4444' : '#94A3B8';
           return (
             <View key={i} style={sparkStyles.barWrap}>
               <View style={[sparkStyles.bar, { height: barH, backgroundColor: barColor }]} />
-              <Text style={sparkStyles.barVal}>{v > 0 ? `+${v.toFixed(1)}` : v.toFixed(1)}</Text>
+              <Text style={sparkStyles.barVal} numberOfLines={1}>{v > 0 ? `+${v.toFixed(1)}` : v.toFixed(1)}</Text>
             </View>
           );
         })}
@@ -119,17 +124,21 @@ const SparklineChart: React.FC<{
 };
 
 const sparkStyles = StyleSheet.create({
-  wrap: { flex: 1, paddingHorizontal: 4 },
-  label: { fontSize: 11, fontWeight: '800', color: '#475569', letterSpacing: 0.5, marginBottom: 6, textTransform: 'uppercase' },
-  chartRow: { flexDirection: 'row', alignItems: 'flex-end', gap: 4, height: 50, justifyContent: 'center' },
-  barWrap: { alignItems: 'center', gap: 2 },
-  bar: { width: 10, borderRadius: 3, minHeight: 3 },
-  barVal: { fontSize: 10.5, fontWeight: '700', color: '#475569' },
+  wrap: { flex: 1, minWidth: 0, paddingHorizontal: 4 },
+  label: { fontSize: 10.5, fontWeight: '800', color: '#475569', letterSpacing: 0.4, marginBottom: 6, textTransform: 'uppercase', ...FluidTypography.base },
+  chartRow: { flexDirection: 'row', alignItems: 'flex-end', gap: 6, height: 52, justifyContent: 'center' },
+  barWrap: { alignItems: 'center', gap: 3, minWidth: 16 },
+  bar: { width: 10, borderRadius: 4, minHeight: 3 },
+  barVal: { fontSize: 10, fontWeight: '700', color: '#0F3D44', ...FluidTypography.tabularNums },
 });
 
 // ── Healing Trajectory Analytics Panel ────────────────────────
 const HealingTrajectoryPanel: React.FC<{ reports: SinbadResponse[] }> = ({ reports }) => {
-  const sorted = [...reports].sort((a, b) => new Date(b.generatedAt).getTime() - new Date(a.generatedAt).getTime());
+  const safeDateMs = (raw?: string) => {
+    const ms = raw ? new Date(raw).getTime() : NaN;
+    return Number.isNaN(ms) ? 0 : ms;
+  };
+  const sorted = [...reports].sort((a, b) => safeDateMs(b.generatedAt) - safeDateMs(a.generatedAt));
   const vel = computeHealingVelocity(sorted);
   const areaValues = sorted.map((r) => r.aiDiagnostics?.calculatedAreaCm2 ?? 0);
   const sinbadValues = sorted.map((r) => r.sinbadBreakdown?.totalScore ?? 0);
@@ -144,22 +153,23 @@ const HealingTrajectoryPanel: React.FC<{ reports: SinbadResponse[] }> = ({ repor
   const oldestSinbad = oldest?.sinbadBreakdown?.totalScore ?? 0;
 
   return (
+    <View style={trajStyles.panelShadow}>
     <LinearGradient
-      colors={['#0F172A', '#1E293B']}
+      colors={['#FFFFFF', '#F3FAF8', '#EBF7F4']}
       start={{ x: 0, y: 0 }}
       end={{ x: 1, y: 1 }}
       style={trajStyles.panel}
     >
       {/* Header */}
       <View style={trajStyles.header}>
-        <View style={trajStyles.headerIcon}>
+        <View style={[trajStyles.headerIcon, { backgroundColor: vel.velocityColor + '16' }]}>
           <Ionicons name={vel.trendIcon} size={16} color={vel.velocityColor} />
         </View>
         <View style={{ flex: 1 }}>
           <Text style={trajStyles.title}>HEALING TRAJECTORY</Text>
           <Text style={[trajStyles.velocityLabel, { color: vel.velocityColor }]}>{vel.velocityLabel}</Text>
         </View>
-        <View style={[trajStyles.badge, { borderColor: vel.velocityColor + '55', backgroundColor: vel.velocityColor + '18' }]}>
+        <View style={[trajStyles.badge, { borderColor: vel.velocityColor + '44', backgroundColor: vel.velocityColor + '14' }]}>
           <Text style={[trajStyles.badgeText, { color: vel.velocityColor }]}>{sorted.length} scans</Text>
         </View>
       </View>
@@ -174,34 +184,44 @@ const HealingTrajectoryPanel: React.FC<{ reports: SinbadResponse[] }> = ({ repor
             <Text style={trajStyles.compareArea}>{oldestArea.toFixed(1)}</Text>
             <Text style={trajStyles.compareAreaUnit}>cm²</Text>
           </View>
-          <Text style={trajStyles.compareDate}>{new Date(oldest.generatedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</Text>
+          <Text style={trajStyles.compareDate}>
+            {(() => {
+              const dt = new Date(oldest.generatedAt);
+              return Number.isNaN(dt.getTime()) ? '—' : dt.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+            })()}
+          </Text>
         </View>
 
         {/* Arrow Bridge */}
         <View style={trajStyles.arrowBridge}>
-          <View style={[trajStyles.arrowLine, { backgroundColor: vel.velocityColor + '44' }]} />
+          <View style={[trajStyles.arrowLine, { backgroundColor: vel.velocityColor + '33' }]} />
           <View style={[trajStyles.arrowCircle, { borderColor: vel.velocityColor }]}>
             <Ionicons name={vel.trendIcon} size={14} color={vel.velocityColor} />
           </View>
           <View style={trajStyles.deltaBadges}>
-            <Text style={[trajStyles.deltaVal, { color: vel.overallDeltaSinbad <= 0 ? '#10B981' : '#EF4444' }]}>
+            <Text style={[trajStyles.deltaVal, { color: vel.overallDeltaSinbad <= 0 ? '#047857' : '#DC2626' }]} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.78}>
               S {vel.overallDeltaSinbad > 0 ? '+' : ''}{vel.overallDeltaSinbad}
             </Text>
-            <Text style={[trajStyles.deltaVal, { color: vel.overallDeltaArea <= 0 ? '#10B981' : '#EF4444' }]}>
+            <Text style={[trajStyles.deltaVal, { color: vel.overallDeltaArea <= 0 ? '#047857' : '#DC2626' }]} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75}>
               A {vel.overallDeltaArea > 0 ? '+' : ''}{vel.overallDeltaArea.toFixed(1)}cm²
             </Text>
           </View>
         </View>
 
-        <View style={[trajStyles.compareCard, { borderColor: vel.velocityColor + '66', backgroundColor: vel.velocityColor + '0D' }]}>
+        <View style={[trajStyles.compareCard, { borderColor: vel.velocityColor + '44', backgroundColor: vel.velocityColor + '0D' }]}>
           <Text style={[trajStyles.compareEpoch, { color: vel.velocityColor }]}>LATEST</Text>
-          <Text style={[trajStyles.compareSinbad, { color: vel.velocityColor }]}>{latestSinbad}<Text style={[trajStyles.compareUnit, { color: vel.velocityColor + 'AA' }]}>/6</Text></Text>
-          <Text style={[trajStyles.compareMetric, { color: vel.velocityColor + 'BB' }]}>SINBAD</Text>
+          <Text style={[trajStyles.compareSinbad, { color: vel.velocityColor }]}>{latestSinbad}<Text style={[trajStyles.compareUnit, { color: vel.velocityColor + 'BB' }]}>/6</Text></Text>
+          <Text style={[trajStyles.compareMetric, { color: vel.velocityColor }]}>SINBAD</Text>
           <View style={trajStyles.compareAreaRow}>
             <Text style={[trajStyles.compareArea, { color: vel.velocityColor }]}>{latestArea.toFixed(1)}</Text>
-            <Text style={[trajStyles.compareAreaUnit, { color: vel.velocityColor + 'AA' }]}>cm²</Text>
+            <Text style={[trajStyles.compareAreaUnit, { color: vel.velocityColor }]}>cm²</Text>
           </View>
-          <Text style={[trajStyles.compareDate, { color: vel.velocityColor + 'AA' }]}>{new Date(latest.generatedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</Text>
+          <Text style={[trajStyles.compareDate, { color: '#475569' }]}>
+            {(() => {
+              const dt = new Date(latest.generatedAt);
+              return Number.isNaN(dt.getTime()) ? '—' : dt.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+            })()}
+          </Text>
         </View>
       </View>
 
@@ -221,31 +241,34 @@ const HealingTrajectoryPanel: React.FC<{ reports: SinbadResponse[] }> = ({ repor
         />
       </View>
     </LinearGradient>
+    </View>
   );
 };
 
 const trajStyles = StyleSheet.create({
-  panel: {
-    borderRadius: 20,
-    padding: 16,
+  panelShadow: {
+    borderRadius: 24,
     marginBottom: 16,
+    backgroundColor: '#FFFFFF',
+    ...FluidShadows.card,
+  },
+  panel: {
+    borderRadius: 24,
+    padding: 18,
     overflow: 'hidden',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 6 },
-    shadowOpacity: 0.25,
-    shadowRadius: 14,
-    elevation: 8,
+    borderWidth: 1.25,
+    borderColor: 'rgba(18, 70, 78, 0.12)',
   },
   header: { flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 16 },
   headerIcon: {
     width: 32,
     height: 32,
     borderRadius: 10,
-    backgroundColor: 'rgba(255,255,255,0.08)',
+    backgroundColor: '#EDF7F6',
     alignItems: 'center',
     justifyContent: 'center',
   },
-  title: { fontSize: 11.5, fontWeight: '800', color: '#CBD5E1', letterSpacing: 0.8 },
+  title: { fontSize: 11.5, fontWeight: '800', color: '#475569', letterSpacing: 0.8 },
   velocityLabel: { fontSize: 13.5, fontWeight: '900', marginTop: 1 },
   badge: {
     paddingHorizontal: 10,
@@ -257,43 +280,43 @@ const trajStyles = StyleSheet.create({
   compareRow: { flexDirection: 'row', alignItems: 'center', gap: 0, marginBottom: 14 },
   compareCard: {
     flex: 1,
-    backgroundColor: 'rgba(255,255,255,0.06)',
+    backgroundColor: '#F4FAF9',
     borderRadius: 14,
     borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.12)',
+    borderColor: 'rgba(18, 70, 78, 0.10)',
     padding: 12,
     alignItems: 'center',
   },
-  compareEpoch: { fontSize: 11, fontWeight: '800', color: '#CBD5E1', letterSpacing: 0.6, marginBottom: 4 },
-  compareSinbad: { fontSize: 28, fontWeight: '900', color: '#F8FAFC', lineHeight: 30 },
+  compareEpoch: { fontSize: 11, fontWeight: '800', color: '#475569', letterSpacing: 0.6, marginBottom: 4 },
+  compareSinbad: { fontSize: 28, fontWeight: '800', color: '#0F3D44', lineHeight: 34, ...FluidTypography.tabularNums },
   compareUnit: { fontSize: 14, color: '#64748B', fontWeight: '600' },
-  compareMetric: { fontSize: 11, color: '#CBD5E1', fontWeight: '700', letterSpacing: 0.4, marginTop: 1 },
+  compareMetric: { fontSize: 11, color: '#475569', fontWeight: '700', letterSpacing: 0.4, marginTop: 1, ...FluidTypography.base },
   compareAreaRow: { flexDirection: 'row', alignItems: 'baseline', gap: 2, marginTop: 6 },
-  compareArea: { fontSize: 18, fontWeight: '900', color: '#CBD5E1' },
-  compareAreaUnit: { fontSize: 11.5, fontWeight: '700', color: '#CBD5E1' },
-  compareDate: { fontSize: 11, color: '#CBD5E1', fontWeight: '600', marginTop: 4 },
-  arrowBridge: { width: 56, alignItems: 'center', justifyContent: 'center', gap: 4 },
+  compareArea: { fontSize: 18, fontWeight: '800', color: '#0F3D44', ...FluidTypography.tabularNums },
+  compareAreaUnit: { fontSize: 11.5, fontWeight: '700', color: '#475569' },
+  compareDate: { fontSize: 11, color: '#475569', fontWeight: '600', marginTop: 4, ...FluidTypography.tabularNums },
+  arrowBridge: { width: 68, alignItems: 'center', justifyContent: 'center', gap: 4, paddingHorizontal: 2 },
   arrowLine: { position: 'absolute', left: 0, right: 0, height: 1 },
   arrowCircle: {
     width: 30,
     height: 30,
     borderRadius: 15,
     borderWidth: 1.5,
-    backgroundColor: '#0F172A',
+    backgroundColor: '#FFFFFF',
     alignItems: 'center',
     justifyContent: 'center',
   },
   deltaBadges: { alignItems: 'center', gap: 2, marginTop: 4 },
-  deltaVal: { fontSize: 11, fontWeight: '900' },
+  deltaVal: { fontSize: 11, fontWeight: '900', ...FluidTypography.tabularNums },
   sparklinesRow: {
     flexDirection: 'row',
-    backgroundColor: 'rgba(255,255,255,0.04)',
+    backgroundColor: '#F4FAF9',
     borderRadius: 12,
     padding: 12,
     borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.08)',
+    borderColor: 'rgba(18, 70, 78, 0.10)',
   },
-  sparkDivider: { width: 1, backgroundColor: 'rgba(255,255,255,0.1)', marginHorizontal: 8 },
+  sparkDivider: { width: 1, backgroundColor: 'rgba(18, 70, 78, 0.10)', marginHorizontal: 8 },
 });
 
 // ── Main Screen ───────────────────────────────────────────────
@@ -310,7 +333,9 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
   const [downloadingPdfId, setDownloadingPdfId] = useState<string | null>(null);
   const [isAppActive, setIsAppActive] = useState(AppState.currentState === 'active');
   const [activeView, setActiveView] = useState<'list' | 'trajectory'>('list');
-  const slideAnim = useRef(new Animated.Value(0)).current;
+  const reducedMotion = useReducedMotion();
+  const viewFade = useRef(new Animated.Value(1)).current;
+  const viewShift = useRef(new Animated.Value(0)).current;
   const reportsEtagRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -335,16 +360,20 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
           const mappedRecords: PatientRecord[] = remote.map((r) => ({
             id: (r as any).assessmentId,
             reportNumber: r.reportNumber,
-            patientIdentifier: (r as any).patientIdentifier || (r as any).patient_id || userIdentifier || '',
+            patientIdentifier: (r as any).patientIdentifier || (r as any).patient_id || '',
             timestamp: r.generatedAt,
             imageUri: (r as any).imageUri || (r as any).originalImage || '',
             clinicalData: (r as any).clinicalData || {},
             screeningResult: r,
             triageStatus: r.triageCategory,
-            location: { latitude: (r as any).latitude, longitude: (r as any).longitude },
+            location: (r as any).location || { latitude: (r as any).latitude ?? null, longitude: (r as any).longitude ?? null },
             syncStatus: 'synced',
           }));
+          setLocalRecords(mappedRecords);
           await OfflineStorage.saveAssessmentsBatch(mappedRecords, userIdentifier);
+          if (remote.length === 0 && local.every((rec) => rec.syncStatus !== 'pending_upload')) {
+            await OfflineStorage.clearUserAssessments(userIdentifier).catch(() => {});
+          }
         } else if (!res.notModified) {
           setReports(local.map((r) => r.screeningResult));
         }
@@ -379,13 +408,18 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
   }, [isFocused, isAppActive, load]);
 
   const switchView = (view: 'list' | 'trajectory') => {
-    Animated.spring(slideAnim, {
-      toValue: view === 'trajectory' ? 1 : 0,
-      useNativeDriver: true,
-      tension: 120,
-      friction: 9,
-    }).start();
     setActiveView(view);
+    if (reducedMotion) {
+      viewFade.setValue(1);
+      viewShift.setValue(0);
+      return;
+    }
+    viewFade.setValue(0.35);
+    viewShift.setValue(6);
+    Animated.parallel([
+      Animated.timing(viewFade, { toValue: 1, duration: 180, useNativeDriver: true }),
+      Animated.timing(viewShift, { toValue: 0, duration: 180, useNativeDriver: true }),
+    ]).start();
   };
 
   const filterPills: { id: 'ALL' | 'LOW' | 'MODERATE' | 'HIGH'; label: string; icon: keyof typeof Ionicons.glyphMap }[] = [
@@ -395,7 +429,11 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
     { id: 'HIGH', label: t.highRiskFilter || 'High Risk', icon: 'warning-outline' },
   ];
 
-  const sorted = [...reports].sort((a, b) => new Date(b.generatedAt).getTime() - new Date(a.generatedAt).getTime());
+  const safeDateMs = (raw?: string) => {
+    const ms = raw ? new Date(raw).getTime() : NaN;
+    return Number.isNaN(ms) ? 0 : ms;
+  };
+  const sorted = [...reports].sort((a, b) => safeDateMs(b.generatedAt) - safeDateMs(a.generatedAt));
 
   const isHighRiskReport = (r: SinbadResponse) => {
     const risk = (r.riskLevel || '').toLowerCase();
@@ -428,12 +466,10 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
   const avgSinbad = totalScans > 0 ? (reports.reduce((a, r) => a + (r.sinbadBreakdown?.totalScore ?? 0), 0) / totalScans).toFixed(1) : '—';
 
   return (
-    <View style={styles.container}>
-      {/* ── Header ── */}
-      <LinearGradient
-        colors={['#FFFFFF', '#F8FAFC']}
-        style={[styles.header, { paddingTop: Math.max(insets.top + 6, 18) }]}
-      >
+    <AmbientCanvas>
+      <View style={[styles.container, { backgroundColor: 'transparent' }]}>
+      {/* ── Header (floats cleanly on AmbientCanvas) ── */}
+      <View style={[styles.header, { paddingTop: Math.max(insets.top + 8, 18) }]}>
         <View style={styles.headerTop}>
           <View style={{ flex: 1, paddingRight: 12 }}>
             <Text style={styles.title}>{t.clinicalReportsTitle || 'Clinical Reports'}</Text>
@@ -441,31 +477,23 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
               {totalScans > 0 ? `${totalScans} screenings · SINBAD avg ${avgSinbad}/6` : 'Every screening generates a unique clinical report'}
             </Text>
           </View>
-          <TouchableOpacity style={styles.refresh} onPress={() => load(false, true)} activeOpacity={0.75}>
+          <FluidPressable haptic style={styles.refresh} onPress={() => load(false, true)}>
             <Ionicons name="refresh" size={19} color={Colors.primaryTeal} />
-          </TouchableOpacity>
+          </FluidPressable>
         </View>
 
-        {/* View Toggle */}
+        {/* View Toggle — Apple Fluid spring-morphing segmented pill */}
         {reports.length >= 2 && (
-          <View style={styles.viewToggle}>
-            <TouchableOpacity
-              style={[styles.toggleBtn, activeView === 'list' && styles.toggleBtnActive]}
-              onPress={() => switchView('list')}
-              activeOpacity={0.75}
-            >
-              <Ionicons name="list-outline" size={15} color={activeView === 'list' ? Colors.white : Colors.textSecondary} />
-              <Text style={[styles.toggleBtnText, activeView === 'list' && styles.toggleBtnTextActive]}>Reports</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={[styles.toggleBtn, activeView === 'trajectory' && styles.toggleBtnActive]}
-              onPress={() => switchView('trajectory')}
-              activeOpacity={0.75}
-            >
-              <Ionicons name="trending-down-outline" size={15} color={activeView === 'trajectory' ? Colors.white : Colors.textSecondary} />
-              <Text style={[styles.toggleBtnText, activeView === 'trajectory' && styles.toggleBtnTextActive]}>Trajectory</Text>
-            </TouchableOpacity>
-          </View>
+          <FluidTabs
+            tone="teal"
+            activeId={activeView}
+            onChange={(v) => switchView(v)}
+            style={{ marginBottom: 10 }}
+            tabs={[
+              { id: 'list', label: 'Reports', icon: 'list-outline' },
+              { id: 'trajectory', label: 'Trajectory', icon: 'trending-down-outline' },
+            ]}
+          />
         )}
 
         {/* Search Input */}
@@ -481,42 +509,62 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
                 style={styles.searchInput}
               />
               {query.length > 0 && (
-                <TouchableOpacity onPress={() => setQuery('')}>
+                <FluidPressable
+                  onPress={() => setQuery('')}
+                  hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                >
                   <Ionicons name="close-circle" size={18} color={Colors.textMuted} />
-                </TouchableOpacity>
+                </FluidPressable>
               )}
             </View>
 
             {/* Filter Pills */}
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.filterRow}>
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              style={styles.filterRow}
+              contentContainerStyle={styles.filterRowContent}
+            >
               {filterPills.map((pill) => {
                 const isActive = selectedFilter === pill.id;
                 return (
-                  <TouchableOpacity
+                  <FluidPressable
                     key={pill.id}
+                    haptic
                     style={[styles.filterPill, isActive && styles.filterPillActive]}
                     onPress={() => setSelectedFilter(pill.id)}
-                    activeOpacity={0.75}
                   >
                     <Ionicons
                       name={pill.icon}
                       size={12}
-                      color={isActive ? Colors.white : Colors.textSecondary}
+                      color={isActive ? Colors.accentMint : Colors.textSecondary}
                     />
                     <Text style={[styles.filterPillText, isActive && styles.filterPillTextActive]}>
                       {pill.label}
                     </Text>
-                  </TouchableOpacity>
+                  </FluidPressable>
                 );
               })}
             </ScrollView>
           </>
         )}
-      </LinearGradient>
+      </View>
 
       {/* ── Content ── */}
+      <Animated.View style={{ flex: 1, opacity: viewFade, transform: [{ translateY: viewShift }] }}>
       {activeView === 'trajectory' ? (
-        <ScrollView contentContainerStyle={[styles.list, { paddingBottom: 40 + insets.bottom }]}>
+        <ScrollView
+          showsVerticalScrollIndicator={false}
+          contentContainerStyle={[styles.list, { paddingBottom: FLUID_TAB_BAR_CLEARANCE + insets.bottom }]}
+          refreshControl={
+            <RefreshControl
+              refreshing={loading}
+              tintColor={Colors.primaryTeal}
+              colors={[Colors.primaryTeal]}
+              onRefresh={() => load(false, true)}
+            />
+          }
+        >
           {/* Stats Summary Cards */}
           <View style={styles.statsRow}>
             <View style={styles.statCard}>
@@ -553,17 +601,30 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
                   <View style={[styles.timelineDot, { backgroundColor: color, shadowColor: color }]} />
                   {index < sorted.length - 1 && <View style={styles.timelineLine} />}
                 </View>
-                <TouchableOpacity
+                <FluidPressable
+                  haptic
+                  scaleTo={0.985}
+                  containerStyle={{ flex: 1, minWidth: 0 }}
                   style={[styles.timelineCard, isLatest && { borderColor: color + '55' }]}
                   onPress={() => {
                     const fullRecord = localRecords.find((r) => (r.reportNumber || r.id) === (item.reportNumber || item.assessmentId));
                     const freshRemoteUri = (item as any)?.originalImage || (item as any)?.croppedImage || '';
                     const localUri = fullRecord?.imageUri || '';
-                    // Prefer fresh signed server URL over stale expired remote URLs cached locally (keep local file:// offline URIs if remote missing)
                     const resolvedUri = freshRemoteUri || (localUri.startsWith('file://') ? localUri : '') || localUri || (item as any)?.imagePath || '';
+                    const resolvedPatientId =
+                      (item as any).patientIdentifier ||
+                      (item as any).patient_id ||
+                      fullRecord?.patientIdentifier ||
+                      '';
                     const recordToPass = fullRecord
-                      ? { ...fullRecord, imageUri: resolvedUri }
-                      : { id: item.assessmentId, reportNumber: item.reportNumber, patientIdentifier: (item as any).patientIdentifier || item.assessmentId, timestamp: item.generatedAt, imageUri: resolvedUri, clinicalData: { site: (item.sinbadBreakdown?.siteScore ? 'midfoot' : 'none') as 'midfoot' | 'none', ischemia: (item.sinbadBreakdown?.ischemiaScore ? 'reduced_or_absent' : 'normal_pulse') as 'reduced_or_absent' | 'normal_pulse', neuropathy: (item.sinbadBreakdown?.neuropathyScore ? 'loss_of_sensation' : 'protective_sensation_intact') as 'loss_of_sensation' | 'protective_sensation_intact', bacterialInfection: (item.sinbadBreakdown?.infectionScore ? 'present' : 'none') as 'present' | 'none', area: (item.sinbadBreakdown?.areaScore ? 'greater_or_equal_1cm' : 'less_than_1cm') as 'greater_or_equal_1cm' | 'less_than_1cm', depth: (item.sinbadBreakdown?.depthScore ? 'deep_ulcer_or_bone' : 'superficial') as 'deep_ulcer_or_bone' | 'superficial' }, screeningResult: item, triageStatus: item.triageCategory || 'LOW_CONCERN', location: null, syncStatus: 'synced' as const };
+                      ? {
+                          ...fullRecord,
+                          imageUri: resolvedUri,
+                          patientIdentifier: resolvedPatientId,
+                          triageStatus: item.triageCategory || fullRecord.triageStatus,
+                          screeningResult: item,
+                        }
+                      : { id: item.assessmentId, reportNumber: item.reportNumber, patientIdentifier: resolvedPatientId, timestamp: item.generatedAt, imageUri: resolvedUri, clinicalData: { site: (item.sinbadBreakdown?.siteScore ? 'midfoot' : 'none') as 'midfoot' | 'none', ischemia: (item.sinbadBreakdown?.ischemiaScore ? 'reduced_or_absent' : 'normal_pulse') as 'reduced_or_absent' | 'normal_pulse', neuropathy: (item.sinbadBreakdown?.neuropathyScore ? 'loss_of_sensation' : 'protective_sensation_intact') as 'loss_of_sensation' | 'protective_sensation_intact', bacterialInfection: (item.sinbadBreakdown?.infectionScore ? 'present' : 'none') as 'present' | 'none', area: (item.sinbadBreakdown?.areaScore ? 'greater_or_equal_1cm' : 'less_than_1cm') as 'greater_or_equal_1cm' | 'less_than_1cm', depth: (item.sinbadBreakdown?.depthScore ? 'deep_ulcer_or_bone' : 'superficial') as 'deep_ulcer_or_bone' | 'superficial' }, screeningResult: item, triageStatus: item.triageCategory || 'LOW_CONCERN', location: null, syncStatus: 'synced' as const };
                     const rootNav = navigation.getParent<NativeStackNavigationProp<RootStackParamList>>();
                     if (rootNav) {
                       rootNav.navigate(ROUTES.RESULT_SUMMARY, { record: recordToPass, response: item });
@@ -571,7 +632,6 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
                       navigation.navigate(ROUTES.SCAN as any, { screen: ROUTES.RESULT_SUMMARY, params: { record: recordToPass, response: item } });
                     }
                   }}
-                  activeOpacity={0.8}
                 >
                   {isLatest && (
                     <View style={[styles.latestBadge, { backgroundColor: color + '18', borderColor: color + '55' }]}>
@@ -579,9 +639,14 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
                     </View>
                   )}
                   <View style={styles.timelineCardRow}>
-                    <View style={{ flex: 1 }}>
-                      <Text style={styles.timelineDate}>{new Date(item.generatedAt).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</Text>
-                      <Text style={styles.timelineReportNo}>{item.reportNumber || item.assessmentId}</Text>
+                    <View style={{ flex: 1, minWidth: 0, paddingRight: 8 }}>
+                      <Text style={styles.timelineDate} numberOfLines={1}>
+                        {(() => {
+                          const dt = new Date(item.generatedAt);
+                          return Number.isNaN(dt.getTime()) ? 'Recent' : dt.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+                        })()}
+                      </Text>
+                      <Text style={styles.timelineReportNo} numberOfLines={1}>{item.reportNumber || item.assessmentId}</Text>
                     </View>
                     <View style={styles.timelineMetrics}>
                       <View style={[styles.scoreCircle, { borderColor: color }]}>
@@ -591,7 +656,7 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
                       <Text style={[styles.timelineArea, { color }]}>{area.toFixed(1)} cm²</Text>
                     </View>
                   </View>
-                </TouchableOpacity>
+                </FluidPressable>
               </View>
             );
           })}
@@ -600,9 +665,20 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
         <FlatList
           data={filtered}
           keyExtractor={(item) => item.reportNumber || item.assessmentId}
-          contentContainerStyle={[styles.list, { paddingBottom: 40 + insets.bottom }]}
-          refreshing={loading}
-          onRefresh={() => load(false, true)}
+          showsVerticalScrollIndicator={false}
+          contentContainerStyle={[styles.list, { paddingBottom: FLUID_TAB_BAR_CLEARANCE + insets.bottom }]}
+          refreshControl={
+            <RefreshControl
+              refreshing={loading}
+              tintColor={Colors.primaryTeal}
+              colors={[Colors.primaryTeal]}
+              onRefresh={() => load(false, true)}
+            />
+          }
+          initialNumToRender={8}
+          maxToRenderPerBatch={8}
+          windowSize={7}
+          removeClippedSubviews={Platform.OS === 'android'}
           ListEmptyComponent={
             <View style={styles.empty}>
               <LinearGradient colors={['#F0FDFA', '#ECFDF5']} style={styles.emptyIconBg}>
@@ -614,14 +690,14 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
               <Text style={styles.emptyText}>
                 {t.noReportsDesc || 'Complete your first foot screening to generate clinical AI reports.'}
               </Text>
-              <TouchableOpacity
+              <FluidPressable
+                haptic
                 style={styles.emptyCta}
                 onPress={() => navigation.navigate(ROUTES.SCAN, { screen: ROUTES.SCANNER_INSTRUCTIONS })}
-                activeOpacity={0.85}
               >
-                <Ionicons name="camera" size={18} color={Colors.white} />
+                <Ionicons name="camera" size={18} color={Colors.accentMint} />
                 <Text style={styles.emptyCtaText}>{t.startNewScan || 'Start Foot Scan'}</Text>
-              </TouchableOpacity>
+              </FluidPressable>
             </View>
           }
           renderItem={({ item, index }) => {
@@ -633,15 +709,27 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
             const borderCol = isLow ? '#A7F3D0' : isMod ? '#FDE68A' : '#FECACA';
             const score = item.sinbadBreakdown?.totalScore ?? 0;
             const rawArea = item.aiDiagnostics?.calculatedAreaCm2 ?? 0;
-            const areaDisplay = rawArea > 0 ? `${rawArea.toFixed(1)} cm²` : isLow ? '0.0 cm² (Intact)' : '0.0 cm²';
+            const docConfirmed = Boolean((item.aiDiagnostics as any)?.doctorConfirmedUlcerOverride);
+            const docCleared = Boolean((item.aiDiagnostics as any)?.doctorClearedUlcer);
+            const areaDisplay = docCleared
+              ? '0.0 cm²'
+              : docConfirmed && rawArea === 0
+              ? 'Exam Req.'
+              : `${rawArea.toFixed(1)} cm²`;
             const rawConfidence = item.aiDiagnostics?.convnextConfidence;
-            const isZeroWound = rawArea === 0 || !item.aiDiagnostics?.woundDetected;
+            const isZeroWound = docCleared ? true : docConfirmed ? false : (rawArea === 0 || !item.aiDiagnostics?.woundDetected);
             const confDisplay =
               typeof rawConfidence === 'number' && rawConfidence > 0
-                ? isZeroWound
-                  ? `${rawConfidence}% Healthy`
-                  : `${rawConfidence}% Ulcer`
+                ? `${rawConfidence}%`
                 : 'N/A';
+            const confSub =
+              typeof rawConfidence === 'number' && rawConfidence > 0
+                ? docConfirmed
+                  ? 'MD Override'
+                  : isZeroWound
+                  ? 'Intact'
+                  : 'Ulcer'
+                : '—';
             const reportId = item.reportNumber || item.assessmentId || '';
             const isLocal = reportId.includes('LOCAL') || reportId.includes('local');
             // Always locate this report inside the FULL chronologically-sorted list so filter pills never skew Latest or Δ!
@@ -658,16 +746,17 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
             const scoreDelta = prevScore !== null ? score - prevScore : null;
 
             return (
-              <View style={[styles.reportCard, isLatest && { borderColor: color + '55', shadowColor: color, shadowOpacity: 0.08, shadowRadius: 10, elevation: 3 }]}>
+              <View style={[styles.reportCardShadow, isLatest && { borderColor: color + '55' }]}>
+              <View style={[styles.reportCard, isLatest && { borderColor: color + '55' }]}>
                 {isLatest && (
-                  <LinearGradient colors={[color + '18', 'transparent']} style={StyleSheet.absoluteFill} />
+                  <LinearGradient colors={[color + '14', 'transparent']} style={StyleSheet.absoluteFill} />
                 )}
 
                 {/* Top Row */}
                 <View style={styles.reportTop}>
-                  <View style={{ flex: 1, paddingRight: 8 }}>
+                  <View style={{ flex: 1, minWidth: 0, paddingRight: 8 }}>
                     <View style={styles.reportNoRow}>
-                      <Text style={styles.reportNo}>{reportId}</Text>
+                      <Text style={styles.reportNo} numberOfLines={1}>{reportId}</Text>
                       {isLatest && <View style={[styles.latestPill, { backgroundColor: color + '20', borderColor: color + '55' }]}><Text style={[styles.latestPillText, { color }]}>Latest</Text></View>}
                     </View>
                     <View style={styles.reportMetaRow}>
@@ -677,19 +766,24 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
                           {isLocal ? 'Offline' : 'Synced'}
                         </Text>
                       </View>
-                      <Text style={styles.reportDate}>{new Date(item.generatedAt).toLocaleString(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' })}</Text>
+                      <Text style={styles.reportDate} numberOfLines={1}>
+                        {(() => {
+                          const dt = new Date(item.generatedAt);
+                          return Number.isNaN(dt.getTime()) ? 'Recent' : dt.toLocaleString(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+                        })()}
+                      </Text>
                     </View>
                   </View>
                   <View style={[styles.riskBadge, { backgroundColor: bg, borderColor: borderCol }]}>
                     <Ionicons name={isLow ? 'checkmark-circle' : isMod ? 'alert-circle' : 'warning'} size={12} color={color} />
-                    <Text style={[styles.riskText, { color }]}>{risk}</Text>
+                    <Text style={[styles.riskText, { color }]} numberOfLines={1}>{risk}</Text>
                   </View>
                 </View>
 
                 {/* Metrics Bar */}
                 <View style={styles.metricsBar}>
                   <View style={styles.metricCell}>
-                    <Text style={styles.metricLabel}>SINBAD</Text>
+                    <Text style={styles.metricLabel} numberOfLines={1}>SINBAD</Text>
                     <View style={styles.metricValRow}>
                       <Text style={[styles.metricValue, { color }]}>{score}</Text>
                       <Text style={styles.metricUnit}>/6</Text>
@@ -704,13 +798,14 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
                   </View>
                   <View style={styles.metricDivider} />
                   <View style={styles.metricCell}>
-                    <Text style={styles.metricLabel}>{t.woundAreaLabel || 'WOUND AREA'}</Text>
-                    <Text style={styles.metricValue}>{areaDisplay}</Text>
+                    <Text style={styles.metricLabel} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8}>AREA</Text>
+                    <Text style={styles.metricValue} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.78}>{areaDisplay}</Text>
                   </View>
                   <View style={styles.metricDivider} />
                   <View style={styles.metricCell}>
-                    <Text style={styles.metricLabel}>AI CONFIDENCE</Text>
-                    <Text style={styles.metricValue}>{confDisplay}</Text>
+                    <Text style={styles.metricLabel} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.78}>AI CONF.</Text>
+                    <Text style={styles.metricValue} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.78}>{confDisplay}</Text>
+                    <Text style={styles.metricSub} numberOfLines={1}>{confSub}</Text>
                   </View>
                 </View>
 
@@ -731,16 +826,29 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
 
                 {/* Actions */}
                 <View style={styles.actions}>
-                  <TouchableOpacity
+                  <FluidPressable
+                    haptic
+                    containerStyle={{ flex: 1 }}
                     style={styles.actionBtn}
                     onPress={() => {
                       const fullRecord = localRecords.find((r) => (r.reportNumber || r.id) === (item.reportNumber || item.assessmentId));
                       const freshRemoteUri = (item as any)?.originalImage || (item as any)?.croppedImage || '';
                       const localUri = fullRecord?.imageUri || '';
                       const resolvedUri = freshRemoteUri || (localUri.startsWith('file://') ? localUri : '') || localUri || (item as any)?.imagePath || '';
+                      const resolvedPatientId =
+                        (item as any).patientIdentifier ||
+                        (item as any).patient_id ||
+                        fullRecord?.patientIdentifier ||
+                        '';
                       const recordToPass = fullRecord
-                        ? { ...fullRecord, imageUri: resolvedUri }
-                        : { id: item.assessmentId, reportNumber: item.reportNumber, patientIdentifier: (item as any).patientIdentifier || item.assessmentId, timestamp: item.generatedAt, imageUri: resolvedUri, clinicalData: { site: (item.sinbadBreakdown?.siteScore ? 'midfoot' : 'none') as 'midfoot' | 'none', ischemia: (item.sinbadBreakdown?.ischemiaScore ? 'reduced_or_absent' : 'normal_pulse') as 'reduced_or_absent' | 'normal_pulse', neuropathy: (item.sinbadBreakdown?.neuropathyScore ? 'loss_of_sensation' : 'protective_sensation_intact') as 'loss_of_sensation' | 'protective_sensation_intact', bacterialInfection: (item.sinbadBreakdown?.infectionScore ? 'present' : 'none') as 'present' | 'none', area: (item.sinbadBreakdown?.areaScore ? 'greater_or_equal_1cm' : 'less_than_1cm') as 'greater_or_equal_1cm' | 'less_than_1cm', depth: (item.sinbadBreakdown?.depthScore ? 'deep_ulcer_or_bone' : 'superficial') as 'deep_ulcer_or_bone' | 'superficial' }, screeningResult: item, triageStatus: item.triageCategory || 'LOW_CONCERN', location: null, syncStatus: 'synced' as const };
+                        ? {
+                            ...fullRecord,
+                            imageUri: resolvedUri,
+                            patientIdentifier: resolvedPatientId,
+                            triageStatus: item.triageCategory || fullRecord.triageStatus,
+                            screeningResult: item,
+                          }
+                        : { id: item.assessmentId, reportNumber: item.reportNumber, patientIdentifier: resolvedPatientId, timestamp: item.generatedAt, imageUri: resolvedUri, clinicalData: { site: (item.sinbadBreakdown?.siteScore ? 'midfoot' : 'none') as 'midfoot' | 'none', ischemia: (item.sinbadBreakdown?.ischemiaScore ? 'reduced_or_absent' : 'normal_pulse') as 'reduced_or_absent' | 'normal_pulse', neuropathy: (item.sinbadBreakdown?.neuropathyScore ? 'loss_of_sensation' : 'protective_sensation_intact') as 'loss_of_sensation' | 'protective_sensation_intact', bacterialInfection: (item.sinbadBreakdown?.infectionScore ? 'present' : 'none') as 'present' | 'none', area: (item.sinbadBreakdown?.areaScore ? 'greater_or_equal_1cm' : 'less_than_1cm') as 'greater_or_equal_1cm' | 'less_than_1cm', depth: (item.sinbadBreakdown?.depthScore ? 'deep_ulcer_or_bone' : 'superficial') as 'deep_ulcer_or_bone' | 'superficial' }, screeningResult: item, triageStatus: item.triageCategory || 'LOW_CONCERN', location: null, syncStatus: 'synced' as const };
                       const rootNav = navigation.getParent<NativeStackNavigationProp<RootStackParamList>>();
                       if (rootNav) {
                         rootNav.navigate(ROUTES.RESULT_SUMMARY, { record: recordToPass, response: item });
@@ -750,9 +858,11 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
                     }}
                   >
                     <Ionicons name="document-text-outline" size={15} color={Colors.primaryTeal} />
-                    <Text style={styles.actionText}>{t.viewSummary || 'View Summary'}</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
+                    <Text style={styles.actionText} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.82}>{t.viewSummary || 'View Summary'}</Text>
+                  </FluidPressable>
+                  <FluidPressable
+                    haptic
+                    containerStyle={{ flex: 1 }}
                     style={[styles.actionBtn, styles.pdfActionBtn, downloadingPdfId === reportId && { opacity: 0.65 }]}
                     disabled={Boolean(downloadingPdfId)}
                     onPress={async () => {
@@ -770,93 +880,74 @@ export const PatientHistoryScreen = ({ navigation }: Props) => {
                       }
                     }}
                   >
-                    <Ionicons name="download-outline" size={15} color={Colors.white} />
-                    <Text style={[styles.actionText, { color: Colors.white }]}>
+                    <Ionicons name="download-outline" size={15} color={Colors.accentMint} />
+                    <Text style={[styles.actionText, { color: Colors.white }]} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8}>
                       {downloadingPdfId === reportId ? 'Downloading...' : (t.downloadPdf || 'Download PDF')}
                     </Text>
-                  </TouchableOpacity>
+                  </FluidPressable>
                 </View>
+              </View>
               </View>
             );
           }}
         />
       )}
-    </View>
+      </Animated.View>
+      </View>
+    </AmbientCanvas>
   );
 };
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#F8FAFC' },
+  container: { flex: 1, backgroundColor: 'transparent' },
   header: {
     paddingHorizontal: 16,
-    paddingBottom: 14,
+    paddingBottom: 12,
     borderBottomWidth: 1,
-    borderBottomColor: '#E2E8F0',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.04,
-    shadowRadius: 8,
-    elevation: 2,
+    borderBottomColor: 'rgba(18, 70, 78, 0.08)',
   },
   headerTop: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 },
-  title: { fontSize: 24, fontWeight: '900', color: '#0F172A' },
-  subtitle: { fontSize: 12, color: '#64748B', marginTop: 2 },
+  title: { ...FluidTypography.screenTitle, color: Colors.primaryDark },
+  subtitle: { fontSize: 12.5, color: Colors.textSecondary, marginTop: 2 },
   refresh: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
+    width: 42,
+    height: 42,
+    borderRadius: 21,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: '#F0FDFA',
+    backgroundColor: '#EDF7F6',
     borderWidth: 1,
-    borderColor: '#CCFBF1',
+    borderColor: 'rgba(18, 70, 78, 0.16)',
   },
-  viewToggle: {
-    flexDirection: 'row',
-    backgroundColor: '#F1F5F9',
-    borderRadius: 12,
-    padding: 3,
-    marginBottom: 12,
-  },
-  toggleBtn: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    paddingVertical: 8,
-    borderRadius: 9,
-  },
-  toggleBtnActive: { backgroundColor: Colors.primaryTeal },
-  toggleBtnText: { fontSize: 12, fontWeight: '700', color: '#64748B' },
-  toggleBtnTextActive: { color: Colors.white },
   search: {
-    height: 44,
+    height: 46,
     marginBottom: 10,
-    borderRadius: 12,
-    backgroundColor: '#F1F5F9',
-    paddingHorizontal: 12,
+    borderRadius: FluidRadii.pill,
+    backgroundColor: 'rgba(255, 255, 255, 0.92)',
+    paddingHorizontal: 14,
     flexDirection: 'row',
     alignItems: 'center',
     borderWidth: 1,
-    borderColor: '#E2E8F0',
+    borderColor: 'rgba(18, 70, 78, 0.14)',
   },
-  searchInput: { flex: 1, marginLeft: 8, color: '#0F172A', fontSize: 13 },
-  filterRow: { marginBottom: 2 },
+  searchInput: { flex: 1, marginLeft: 8, color: Colors.primaryDark, fontSize: 13.5 },
+  filterRow: { marginHorizontal: -16, marginBottom: 2 },
+  filterRowContent: { paddingHorizontal: 16 },
   filterPill: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    paddingVertical: 6,
-    paddingHorizontal: 12,
-    borderRadius: 9999,
-    backgroundColor: '#F1F5F9',
+    paddingVertical: 8,
+    paddingHorizontal: 14,
+    borderRadius: 19,
+    backgroundColor: FluidColors.buttonSurface,
     borderWidth: 1,
-    borderColor: '#E2E8F0',
+    borderColor: 'rgba(18, 70, 78, 0.14)',
     marginRight: 8,
+    minHeight: 38,
   },
   filterPillActive: { backgroundColor: Colors.primaryTeal, borderColor: Colors.primaryTeal },
-  filterPillText: { fontSize: 11, fontWeight: '700', color: '#64748B' },
+  filterPillText: { fontSize: 11.5, fontWeight: '700', color: Colors.textSecondary },
   filterPillTextActive: { color: Colors.white, fontWeight: '800' },
   list: { padding: 16 },
   sectionHeader: { marginBottom: 10 },
@@ -864,20 +955,16 @@ const styles = StyleSheet.create({
   statsRow: { flexDirection: 'row', gap: 10, marginBottom: 14 },
   statCard: {
     flex: 1,
-    backgroundColor: Colors.white,
-    borderRadius: 14,
+    backgroundColor: FluidColors.cardSurfaceStrong,
+    borderRadius: FluidRadii.card,
     padding: 12,
     alignItems: 'center',
     borderWidth: 1,
-    borderColor: '#E2E8F0',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.03,
-    shadowRadius: 6,
-    elevation: 1,
+    borderColor: 'rgba(18, 70, 78, 0.10)',
+    ...FluidShadows.card,
   },
-  statVal: { fontSize: 22, fontWeight: '900', color: '#0F172A' },
-  statLabel: { fontSize: 11.5, fontWeight: '700', color: '#475569', marginTop: 2, textAlign: 'center' },
+  statVal: { fontSize: 22, fontWeight: '800', color: Colors.primaryDark, ...FluidTypography.tabularNums },
+  statLabel: { fontSize: 11, fontWeight: '700', color: Colors.textSecondary, marginTop: 2, textAlign: 'center', ...FluidTypography.base },
   // Timeline
   timelineItem: { flexDirection: 'row', marginBottom: 0, minHeight: 80 },
   timelineLeft: { alignItems: 'center', width: 28, paddingTop: 12 },
@@ -893,11 +980,11 @@ const styles = StyleSheet.create({
   timelineLine: { flex: 1, width: 1.5, backgroundColor: '#E2E8F0', marginTop: 4 },
   timelineCard: {
     flex: 1,
-    backgroundColor: Colors.white,
-    borderRadius: 14,
+    backgroundColor: FluidColors.cardSurfaceStrong,
+    borderRadius: 18,
     padding: 12,
     borderWidth: 1,
-    borderColor: '#E2E8F0',
+    borderColor: 'rgba(18, 70, 78, 0.10)',
     marginBottom: 10,
     marginLeft: 10,
     overflow: 'hidden',
@@ -929,67 +1016,70 @@ const styles = StyleSheet.create({
   scoreCircleMax: { fontSize: 11, color: '#475569', fontWeight: '600' },
   timelineArea: { fontSize: 11.5, fontWeight: '800' },
   // Report Cards
-  reportCard: {
-    backgroundColor: Colors.white,
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
-    borderRadius: 18,
-    padding: 14,
+  reportCardShadow: {
+    borderRadius: 22,
     marginBottom: 12,
-    overflow: 'hidden',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.04,
-    shadowRadius: 8,
-    elevation: 2,
+    backgroundColor: FluidColors.cardSurfaceStrong,
+    ...FluidShadows.card,
   },
-  reportTop: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 12 },
-  reportNoRow: { flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
-  reportNo: { fontSize: 13, fontWeight: '900', color: '#0F172A' },
-  reportMetaRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 4 },
-  latestPill: { paddingHorizontal: 7, paddingVertical: 2, borderRadius: 6, borderWidth: 1 },
-  latestPillText: { fontSize: 11, fontWeight: '900', letterSpacing: 0.4 },
+  reportCard: {
+    backgroundColor: FluidColors.cardSurfaceStrong,
+    borderWidth: 1,
+    borderColor: 'rgba(18, 70, 78, 0.10)',
+    borderRadius: 22,
+    padding: 14,
+    overflow: 'hidden',
+  },
+  reportTop: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8, marginBottom: 12 },
+  reportNoRow: { flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
+  reportNo: { fontSize: 13.5, fontWeight: '800', color: Colors.primaryDark, flexShrink: 1, ...FluidTypography.tabularNums },
+  reportMetaRow: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6, marginTop: 4 },
+  latestPill: { paddingHorizontal: 8, paddingVertical: 2, borderRadius: FluidRadii.pill, borderWidth: 1 },
+  latestPillText: { fontSize: 10.5, fontWeight: '800', letterSpacing: 0.4, ...FluidTypography.base },
   syncBadge: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
     paddingHorizontal: 7,
     paddingVertical: 3,
-    borderRadius: 6,
+    borderRadius: 999,
     borderWidth: 1,
   },
   syncBadgeLocal: { backgroundColor: '#FEF3C7', borderColor: '#FDE68A' },
   syncBadgeSynced: { backgroundColor: '#DCFCE7', borderColor: '#BBF7D0' },
-  syncBadgeText: { fontSize: 11, fontWeight: '800' },
+  syncBadgeText: { fontSize: 10.5, fontWeight: '800', ...FluidTypography.base },
   syncBadgeTextLocal: { color: '#B45309' },
   syncBadgeTextSynced: { color: '#15803D' },
-  reportDate: { fontSize: 11.5, color: '#475569', fontWeight: '600' },
+  reportDate: { fontSize: 11, color: Colors.textSecondary, fontWeight: '600', flexShrink: 1, ...FluidTypography.tabularNums },
   riskBadge: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
     paddingHorizontal: 9,
     paddingVertical: 5,
-    borderRadius: 10,
+    borderRadius: 999,
     borderWidth: 1,
+    flexShrink: 0,
+    maxWidth: '46%',
   },
-  riskText: { fontSize: 11.5, fontWeight: '900' },
+  riskText: { fontSize: 11, fontWeight: '800', flexShrink: 1, ...FluidTypography.base },
   metricsBar: {
     flexDirection: 'row',
-    backgroundColor: '#F8FAFC',
-    borderRadius: 12,
+    backgroundColor: '#F8FCFB',
+    borderRadius: 14,
     paddingVertical: 10,
-    paddingHorizontal: 12,
+    paddingHorizontal: 6,
     borderWidth: 1,
-    borderColor: '#F1F5F9',
+    borderColor: 'rgba(18, 70, 78, 0.10)',
     marginBottom: 10,
     alignItems: 'center',
   },
-  metricCell: { flex: 1, alignItems: 'center' },
-  metricDivider: { width: 1, height: 24, backgroundColor: '#E2E8F0' },
-  metricLabel: { fontSize: 11, fontWeight: '800', color: '#475569', letterSpacing: 0.4, marginBottom: 3 },
-  metricValRow: { flexDirection: 'row', alignItems: 'baseline', gap: 3 },
-  metricValue: { fontSize: 14, color: '#0F172A', fontWeight: '900' },
+  metricCell: { flex: 1, minWidth: 0, alignItems: 'center', paddingHorizontal: 4 },
+  metricDivider: { width: 1, height: 24, backgroundColor: 'rgba(18, 70, 78, 0.12)' },
+  metricLabel: { fontSize: 10.5, fontWeight: '800', color: Colors.textSecondary, letterSpacing: 0.3, marginBottom: 3, textAlign: 'center', ...FluidTypography.base },
+  metricValRow: { flexDirection: 'row', alignItems: 'baseline', gap: 2, justifyContent: 'center' },
+  metricValue: { fontSize: 13.5, color: Colors.primaryDark, fontWeight: '800', textAlign: 'center', ...FluidTypography.tabularNums },
+  metricSub: { fontSize: 10, fontWeight: '700', color: Colors.textMuted, marginTop: 1, ...FluidTypography.base },
   metricUnit: { fontSize: 11.5, color: '#475569', fontWeight: '600' },
   deltaPill: { paddingHorizontal: 5, paddingVertical: 1, borderRadius: 5 },
   deltaPillText: { fontSize: 11, fontWeight: '900' },
@@ -999,20 +1089,26 @@ const styles = StyleSheet.create({
     marginBottom: 12,
   },
   sinbadBarSeg: { flex: 1, height: 4, borderRadius: 2 },
-  actions: { flexDirection: 'row', justifyContent: 'flex-end', gap: 9 },
+  actions: { flexDirection: 'row', gap: 9 },
   actionBtn: {
-    height: 36,
+    minHeight: 44,
+    paddingVertical: 11,
     paddingHorizontal: 12,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
+    borderRadius: 22,
+    borderWidth: 1.25,
+    borderColor: 'rgba(18, 70, 78, 0.20)',
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 5,
-    backgroundColor: Colors.white,
+    justifyContent: 'center',
+    gap: 6,
+    backgroundColor: FluidColors.buttonSurface,
   },
-  pdfActionBtn: { backgroundColor: Colors.primaryTeal, borderColor: Colors.primaryTeal },
-  actionText: { fontSize: 11, fontWeight: '800', color: Colors.primaryTeal },
+  pdfActionBtn: {
+    backgroundColor: Colors.primaryTeal,
+    borderColor: Colors.primaryTeal,
+    ...FluidShadows.buttonPrimary,
+  },
+  actionText: { fontSize: 12.5, fontWeight: '800', color: Colors.primaryDark, flexShrink: 1, ...FluidTypography.base },
   empty: { alignItems: 'center', paddingTop: 60, paddingHorizontal: 20 },
   emptyIconBg: {
     width: 80,
@@ -1028,18 +1124,15 @@ const styles = StyleSheet.create({
   emptyText: { fontSize: 12, color: '#64748B', textAlign: 'center', maxWidth: 280, lineHeight: 18 },
   emptyCta: {
     marginTop: 18,
+    minHeight: 48,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
     backgroundColor: Colors.primaryTeal,
     paddingVertical: 12,
-    paddingHorizontal: 20,
-    borderRadius: 12,
-    shadowColor: Colors.primaryTeal,
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.3,
-    shadowRadius: 8,
-    elevation: 4,
+    paddingHorizontal: 22,
+    borderRadius: FluidRadii.buttonMd,
+    ...FluidShadows.buttonPrimary,
   },
   emptyCtaText: { color: Colors.white, fontWeight: '800', fontSize: 13 },
 });

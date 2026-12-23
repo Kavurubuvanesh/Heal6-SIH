@@ -13,6 +13,7 @@ import {
   ShieldCheck
 } from 'lucide-react'
 import Heal6Logo from './Heal6Logo'
+import { FluidModal, FluidTabs } from './fluid'
 import { loginDoctor, registerDoctor, requestDoctorPasswordReset, confirmDoctorPasswordReset } from '../services/api'
 
 export default function DoctorAuthModal({ isOpen, onClose, onLoginSuccess, noticeMessage = '' }) {
@@ -49,8 +50,6 @@ export default function DoctorAuthModal({ isOpen, onClose, onLoginSuccess, notic
   const [signupLoading, setSignupLoading] = useState(false)
   const [signupError, setSignupError] = useState('')
 
-  if (!isOpen) return null
-
   const switchMode = (mode) => {
     setAuthMode(mode)
     setErrorMessage('')
@@ -72,12 +71,22 @@ export default function DoctorAuthModal({ isOpen, onClose, onLoginSuccess, notic
       const res = await requestDoctorPasswordReset(resetEmail.trim())
       if (res.success) {
         const d = res.data || {}
+        if (d.emailDelivered === false && !d.devResetCode) {
+          setResetError(
+            d.message ||
+              'Email delivery is not yet configured on this server. Please contact your clinic administrator for password recovery.'
+          )
+          setResetStep('request')
+          return
+        }
         const devHint = d.devResetCode ? ` (Local dev reset code: ${d.devResetCode})` : ''
         setResetBanner((d.message || 'Verification code sent if the clinician account exists.') + devHint)
         setResetStep('confirm')
       } else {
         setResetError(res.error || 'Could not initiate password reset.')
       }
+    } catch (err) {
+      setResetError(err?.message || 'Unable to reach clinical server. Please check your connection.')
     } finally {
       setResetLoading(false)
     }
@@ -113,6 +122,8 @@ export default function DoctorAuthModal({ isOpen, onClose, onLoginSuccess, notic
       } else {
         setResetError(res.error || 'Invalid or expired verification code.')
       }
+    } catch (err) {
+      setResetError(err?.message || 'Unable to reach clinical server. Please check your connection.')
     } finally {
       setResetLoading(false)
     }
@@ -209,8 +220,14 @@ export default function DoctorAuthModal({ isOpen, onClose, onLoginSuccess, notic
     'w-full pl-10 pr-10 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/90 dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 text-xs font-semibold focus:outline-hidden focus:border-[#0d9488] focus:ring-2 focus:ring-[#0d9488]/20 transition-all'
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto animate-fadeIn">
-      <div className="bg-white dark:bg-[#0c1524] backdrop-blur-xl rounded-3xl max-w-md w-full border border-slate-200/90 dark:border-slate-800 shadow-2xl overflow-visible flex flex-col my-8 relative">
+    <FluidModal
+      isOpen={isOpen}
+      onClose={onClose}
+      maxWidthClass="max-w-md"
+      ariaLabel="Doctor authentication"
+      panelClassName="overflow-visible flex flex-col my-8"
+    >
+      <div className="flex flex-col">
 
         <button
           onClick={onClose}
@@ -224,38 +241,28 @@ export default function DoctorAuthModal({ isOpen, onClose, onLoginSuccess, notic
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-2">
             {authMode === 'signin'
               ? 'Enter your verified clinical credentials to access patient records'
-              : 'Clinician onboarding requires a clinic invite code & medical license'}
+              : authMode === 'reset'
+                ? 'Verify your registered clinical email to reset your password'
+                : 'Clinician onboarding requires a clinic invite code & medical license'}
           </p>
         </div>
 
-        <div className="px-8 pt-2 pb-1">
-          <div className="flex bg-slate-100 dark:bg-slate-800/80 rounded-xl p-1 gap-1">
-            <button
-              type="button"
-              onClick={() => switchMode('signin')}
-              className={`flex-1 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
-                authMode === 'signin'
-                  ? 'bg-white dark:bg-slate-700 text-[#0d9488] shadow-sm'
-                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
-              }`}
-            >
-              <KeyRound className="w-3.5 h-3.5" />
-              Sign In
-            </button>
-            <button
-              type="button"
-              onClick={() => switchMode('signup')}
-              className={`flex-1 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
-                authMode === 'signup'
-                  ? 'bg-white dark:bg-slate-700 text-[#0d9488] shadow-sm'
-                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
-              }`}
-            >
-              <UserPlus className="w-3.5 h-3.5" />
-              Register
-            </button>
+        {authMode !== 'reset' && (
+          <div className="px-8 pt-2 pb-1 flex justify-center">
+            <FluidTabs
+              layoutId="doctor-auth-tab"
+              ariaLabel="Authentication mode"
+              tone="light"
+              activeId={authMode}
+              onChange={switchMode}
+              className="w-full"
+              tabs={[
+                { id: 'signin', label: 'Sign In', icon: KeyRound },
+                { id: 'signup', label: 'Register', icon: UserPlus }
+              ]}
+            />
           </div>
-        </div>
+        )}
 
         {authMode === 'signin' && (
           <form onSubmit={handleSignIn} className="p-8 pt-4 space-y-4">
@@ -337,17 +344,17 @@ export default function DoctorAuthModal({ isOpen, onClose, onLoginSuccess, notic
             <button
               type="submit"
               disabled={isLoading}
-              className="w-full mt-3 py-3.5 px-6 rounded-2xl bg-gradient-to-r from-[#0d9488] via-[#0f766e] to-[#0284c7] hover:from-[#0f766e] hover:to-[#0369a1] text-white font-bold text-xs tracking-wide shadow-lg shadow-teal-700/25 transition-all hover:scale-[1.02] active:scale-[0.98] flex items-center justify-center gap-2 disabled:opacity-75 cursor-pointer"
+              className="w-full mt-3 py-3.5 px-6 rounded-full bg-gradient-to-b from-[#16555f] to-[#0f3d44] hover:from-[#1a626d] hover:to-[#12464e] text-white font-bold text-xs tracking-wide shadow-[0_12px_26px_-10px_rgba(15,61,68,0.55),inset_0_1px_0_rgba(255,255,255,0.22)] fluid-pressable flex items-center justify-center gap-2 disabled:opacity-75 cursor-pointer"
             >
               {isLoading ? (
                 <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <Loader2 className="w-4 h-4 animate-spin text-[#aceba7]" />
                   <span>Authenticating...</span>
                 </>
               ) : (
                 <>
                   <span>Sign In to Clinical Workstation</span>
-                  <ArrowRight className="w-4 h-4" />
+                  <ArrowRight className="w-4 h-4 text-[#aceba7]" />
                 </>
               )}
             </button>
@@ -630,6 +637,6 @@ export default function DoctorAuthModal({ isOpen, onClose, onLoginSuccess, notic
         )}
 
       </div>
-    </div>
+    </FluidModal>
   )
 }

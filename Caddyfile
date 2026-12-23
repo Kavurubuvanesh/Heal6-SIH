@@ -1,0 +1,76 @@
+# ==============================================================================
+# Heal6 Public Cloud Automatic HTTPS Reverse Proxy (Caddy 2)
+# Terminates TLS (Let's Encrypt) and forwards Doctor Web, Patient Web & API
+#
+# Configure in .env:
+#   DOCTOR_DOMAIN=doctor.your-domain.com
+#   PATIENT_DOMAIN=patient.your-domain.com
+#   API_DOMAIN=api.your-domain.com
+#   ACME_EMAIL=devops@your-domain.com
+# ==============================================================================
+{
+	email {$ACME_EMAIL:admin@heal6.health}
+	servers {
+		trusted_proxies static private_ranges
+	}
+}
+
+{$DOCTOR_DOMAIN:localhost} {
+	encode gzip zstd
+
+	@stream path /api/v1/stream/*
+	reverse_proxy @stream heal6-backend:8000 {
+		flush_interval -1
+		header_up Host {http.request.host}
+		header_up X-Forwarded-Host {http.request.host}
+		header_up X-Forwarded-Proto {http.request.scheme}
+	}
+
+	@api path /api/* /health /ready
+	reverse_proxy @api heal6-backend:8000 {
+		header_up Host {http.request.host}
+		header_up X-Forwarded-Host {http.request.host}
+		header_up X-Forwarded-Proto {http.request.scheme}
+	}
+
+	reverse_proxy heal6-doctor-web:8080 {
+		header_up Host {http.request.host}
+		header_up X-Forwarded-Host {http.request.host}
+		header_up X-Forwarded-Proto {http.request.scheme}
+	}
+}
+
+{$PATIENT_DOMAIN:patient.localhost} {
+	encode gzip zstd
+
+	@api path /api/* /health /ready
+	reverse_proxy @api heal6-backend:8000 {
+		header_up Host {http.request.host}
+		header_up X-Forwarded-Host {http.request.host}
+		header_up X-Forwarded-Proto {http.request.scheme}
+	}
+
+	reverse_proxy heal6-patient-app:8080 {
+		header_up Host {http.request.host}
+		header_up X-Forwarded-Host {http.request.host}
+		header_up X-Forwarded-Proto {http.request.scheme}
+	}
+}
+
+{$API_DOMAIN:api.localhost} {
+	encode gzip zstd
+
+	@stream path /api/v1/stream/*
+	reverse_proxy @stream heal6-backend:8000 {
+		flush_interval -1
+		header_up Host {http.request.host}
+		header_up X-Forwarded-Host {http.request.host}
+		header_up X-Forwarded-Proto {http.request.scheme}
+	}
+
+	reverse_proxy heal6-backend:8000 {
+		header_up Host {http.request.host}
+		header_up X-Forwarded-Host {http.request.host}
+		header_up X-Forwarded-Proto {http.request.scheme}
+	}
+}

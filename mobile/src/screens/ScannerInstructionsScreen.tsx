@@ -1,11 +1,12 @@
 import React, { useState } from 'react';
-import { Alert, View, Text, StyleSheet, ScrollView, TouchableOpacity } from 'react-native';
+import { Alert, Platform, View, Text, StyleSheet, ScrollView } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as ImagePicker from 'expo-image-picker';
 import { Ionicons } from '@expo/vector-icons';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { Colors } from '../constants/colors';
-import { Heal6Button } from '../components/common/Heal6Button';
+import { AmbientCanvas, FluidPressable } from '../components/fluid';
+import { FLUID_TAB_BAR_CLEARANCE, FluidColors, FluidRadii, FluidShadows, FluidTypography, MIN_TOUCH_TARGET } from '../theme/fluidTokens';
 import { ScanStackParamList, ROUTES } from '../navigation/routes';
 import { useApp } from '../context/AppContext';
 import { getDictionary } from '../constants/i18n';
@@ -65,13 +66,15 @@ export const ScannerInstructionsScreen = ({ navigation }: Props) => {
   const allRequiredChecked = requiredCheckedCount === 3;
 
   return (
-    <View style={styles.container}>
+    <AmbientCanvas>
+      <View style={styles.container}>
       <ScrollView
+        showsVerticalScrollIndicator={false}
         contentContainerStyle={[
           styles.content,
           {
-            paddingTop: Math.max(insets.top + 6, 18),
-            paddingBottom: 36 + insets.bottom,
+            paddingTop: Math.max(insets.top + 8, 18),
+            paddingBottom: FLUID_TAB_BAR_CLEARANCE + insets.bottom,
           },
         ]}
       >
@@ -82,15 +85,15 @@ export const ScannerInstructionsScreen = ({ navigation }: Props) => {
         </Text>
 
         {/* Quick Start Action Bar */}
-        <TouchableOpacity
+        <FluidPressable
+          haptic
           style={styles.quickStartBanner}
           onPress={confirmAllAndProceed}
-          activeOpacity={0.88}
         >
           <View style={styles.quickStartIcon}>
-            <Ionicons name="flash" size={22} color={Colors.white} />
+            <Ionicons name="flash" size={22} color={Colors.primaryTeal} />
           </View>
-          <View style={{ flex: 1, marginLeft: 12 }}>
+          <View style={{ flex: 1, minWidth: 0, marginLeft: 12, marginRight: 8 }}>
             <Text style={styles.quickStartTitle}>
               {t.confirmAllAndScan || 'Confirm All & Start Scan'}
             </Text>
@@ -98,19 +101,19 @@ export const ScannerInstructionsScreen = ({ navigation }: Props) => {
               {t.skipManualChecklist || 'Quick-start camera for repeat home screenings'}
             </Text>
           </View>
-          <Ionicons name="arrow-forward-circle" size={26} color={Colors.white} />
-        </TouchableOpacity>
+          <Ionicons name="arrow-forward-circle" size={28} color={Colors.primaryTeal} />
+        </FluidPressable>
 
         {/* Choose Photo from Gallery Option */}
-        <TouchableOpacity
+        <FluidPressable
+          haptic
           style={styles.galleryBanner}
           onPress={pickFromGallery}
-          activeOpacity={0.85}
         >
           <View style={styles.galleryBannerIcon}>
             <Ionicons name="images-outline" size={20} color={Colors.primaryTeal} />
           </View>
-          <View style={{ flex: 1, marginLeft: 12 }}>
+          <View style={{ flex: 1, minWidth: 0, marginLeft: 12, marginRight: 8 }}>
             <Text style={styles.galleryBannerTitle}>
               {t.chooseFromGallery || 'Choose Photo from Gallery'}
             </Text>
@@ -119,7 +122,7 @@ export const ScannerInstructionsScreen = ({ navigation }: Props) => {
             </Text>
           </View>
           <Ionicons name="chevron-forward" size={20} color={Colors.primaryTeal} />
-        </TouchableOpacity>
+        </FluidPressable>
 
         {/* Step 1 */}
         <View style={styles.guideStep}>
@@ -165,7 +168,11 @@ export const ScannerInstructionsScreen = ({ navigation }: Props) => {
           {t.preScanChecklist || 'Pre-Scan Verification Checklist'}
         </Text>
 
-        <TouchableOpacity style={styles.checkItem} onPress={() => toggleCheck('distance')} activeOpacity={0.75}>
+        <FluidPressable
+          haptic
+          style={[styles.checkItem, checklist.distance && styles.checkItemActive]}
+          onPress={() => toggleCheck('distance')}
+        >
           <Ionicons
             name={checklist.distance ? 'checkbox' : 'square-outline'}
             size={24}
@@ -174,9 +181,13 @@ export const ScannerInstructionsScreen = ({ navigation }: Props) => {
           <Text style={[styles.checkText, checklist.distance && styles.checkTextActive]}>
             {t.checkDistance || 'Foot fully framed at ~30 cm distance'}
           </Text>
-        </TouchableOpacity>
+        </FluidPressable>
 
-        <TouchableOpacity style={styles.checkItem} onPress={() => toggleCheck('lighting')} activeOpacity={0.75}>
+        <FluidPressable
+          haptic
+          style={[styles.checkItem, checklist.lighting && styles.checkItemActive]}
+          onPress={() => toggleCheck('lighting')}
+        >
           <Ionicons
             name={checklist.lighting ? 'checkbox' : 'square-outline'}
             size={24}
@@ -185,20 +196,28 @@ export const ScannerInstructionsScreen = ({ navigation }: Props) => {
           <Text style={[styles.checkText, checklist.lighting && styles.checkTextActive]}>
             {t.checkLighting || 'Adequate lighting without glare'}
           </Text>
-        </TouchableOpacity>
+        </FluidPressable>
 
-        <TouchableOpacity style={styles.checkItem} onPress={() => toggleCheck('marker')} activeOpacity={0.75}>
+        <FluidPressable
+          haptic
+          style={[styles.checkItem, checklist.marker && styles.checkItemActive]}
+          onPress={() => toggleCheck('marker')}
+        >
           <Ionicons
             name={checklist.marker ? 'checkbox' : 'square-outline'}
             size={24}
             color={checklist.marker ? Colors.primaryTeal : Colors.textMuted}
           />
           <Text style={[styles.checkText, checklist.marker && styles.checkTextActive]}>
-            {t.checkMarker || 'ArUco calibration marker in position'} (Optional)
+            Plain, clutter-free background behind foot (Optional)
           </Text>
-        </TouchableOpacity>
+        </FluidPressable>
 
-        <TouchableOpacity style={styles.checkItem} onPress={() => toggleCheck('focus')} activeOpacity={0.75}>
+        <FluidPressable
+          haptic
+          style={[styles.checkItem, checklist.focus && styles.checkItemActive]}
+          onPress={() => toggleCheck('focus')}
+        >
           <Ionicons
             name={checklist.focus ? 'checkbox' : 'square-outline'}
             size={24}
@@ -207,154 +226,161 @@ export const ScannerInstructionsScreen = ({ navigation }: Props) => {
           <Text style={[styles.checkText, checklist.focus && styles.checkTextActive]}>
             {t.checkFocus || 'Camera lens clean and in clear focus'}
           </Text>
-        </TouchableOpacity>
+        </FluidPressable>
 
         {/* Guarded Clinical Action Button */}
-        <TouchableOpacity
+        <FluidPressable
+          haptic
           disabled={!allRequiredChecked}
           onPress={() => navigation.navigate(ROUTES.CAMERA_SCAN)}
           style={[
             styles.continueBtn,
             !allRequiredChecked && styles.continueBtnDisabled,
           ]}
-          activeOpacity={0.85}
         >
           <Ionicons
             name={allRequiredChecked ? 'camera' : 'lock-closed'}
             size={19}
-            color={Colors.white}
+            color={allRequiredChecked ? Colors.accentMint : Colors.white}
           />
           <Text style={styles.continueBtnText}>
             {allRequiredChecked
               ? (t.continueToCamera || 'Continue to Camera')
               : `Verify 3 Required Items (${requiredCheckedCount}/3)`}
           </Text>
-        </TouchableOpacity>
+        </FluidPressable>
       </ScrollView>
-    </View>
+      </View>
+    </AmbientCanvas>
   );
 };
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: Colors.background },
+  container: { flex: 1, backgroundColor: 'transparent' },
   content: { padding: 18, paddingBottom: 36 },
-  title: { fontSize: 22, fontWeight: '800', color: Colors.textPrimary },
+  title: { fontSize: 24, fontWeight: '800', color: Colors.primaryDark, letterSpacing: -0.4 },
   subtitle: { fontSize: 13, color: Colors.textSecondary, marginTop: 4, marginBottom: 16 },
   quickStartBanner: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: Colors.primaryTeal,
-    borderRadius: 16,
-    padding: 14,
-    marginBottom: 18,
-    shadowColor: Colors.primaryTeal,
-    shadowOffset: { width: 0, height: 3 },
-    shadowOpacity: 0.25,
-    shadowRadius: 6,
-    elevation: 3,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 24,
+    padding: 16,
+    marginBottom: 14,
+    borderWidth: 1.25,
+    borderColor: 'rgba(18, 70, 78, 0.14)',
+    ...FluidShadows.card,
   },
   quickStartIcon: {
-    width: 42,
-    height: 42,
-    borderRadius: 21,
-    backgroundColor: 'rgba(255,255,255,0.2)',
+    width: 44,
+    height: 44,
+    borderRadius: 16,
+    backgroundColor: '#EDF7F6',
+    borderWidth: 1,
+    borderColor: 'rgba(18, 70, 78, 0.12)',
     alignItems: 'center',
     justifyContent: 'center',
   },
   quickStartTitle: {
-    color: Colors.white,
-    fontWeight: '900',
-    fontSize: 15,
+    color: Colors.primaryDark,
+    fontWeight: '800',
+    fontSize: 15.5,
+    letterSpacing: -0.2,
   },
   quickStartSubtitle: {
-    color: '#DCEFF6',
-    fontSize: 11,
+    color: Colors.textSecondary,
+    fontSize: 12,
     marginTop: 2,
   },
   galleryBanner: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: Colors.white,
-    borderRadius: 14,
-    padding: 12,
+    backgroundColor: FluidColors.cardSurfaceStrong,
+    borderRadius: 22,
+    padding: 14,
     marginBottom: 16,
-    borderWidth: 1.2,
-    borderColor: Colors.primaryTeal,
+    borderWidth: 1.25,
+    borderColor: 'rgba(18, 70, 78, 0.18)',
+    ...FluidShadows.card,
   },
   galleryBannerIcon: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    backgroundColor: Colors.primaryLight,
+    width: 40,
+    height: 40,
+    borderRadius: 14,
+    backgroundColor: '#EDF7F6',
     alignItems: 'center',
     justifyContent: 'center',
   },
   galleryBannerTitle: {
     color: Colors.primaryDark,
     fontWeight: '800',
-    fontSize: 13.5,
+    fontSize: 14,
   },
   galleryBannerSubtitle: {
     color: Colors.textSecondary,
-    fontSize: 11,
+    fontSize: 11.5,
     marginTop: 1,
   },
   guideStep: {
     flexDirection: 'row',
-    backgroundColor: Colors.white,
-    padding: 14,
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: Colors.border,
+    backgroundColor: FluidColors.cardSurface,
+    padding: 15,
+    borderRadius: 22,
+    borderWidth: 1.25,
+    borderColor: 'rgba(255, 255, 255, 0.94)',
     marginBottom: 10,
     alignItems: 'center',
+    ...FluidShadows.card,
   },
   stepIconWrap: {
-    width: 42,
-    height: 42,
-    borderRadius: 21,
-    backgroundColor: Colors.primaryLight,
+    width: 44,
+    height: 44,
+    borderRadius: 15,
+    backgroundColor: '#EDF7F6',
     alignItems: 'center',
     justifyContent: 'center',
   },
   stepTextContent: { marginLeft: 14, flex: 1 },
-  stepTitle: { fontSize: 14, fontWeight: '700', color: Colors.textPrimary },
-  stepDescription: { fontSize: 12, color: Colors.textSecondary, marginTop: 2, lineHeight: 16 },
+  stepTitle: { fontSize: 14, fontWeight: '800', color: Colors.primaryDark },
+  stepDescription: { fontSize: 12.5, color: Colors.textSecondary, marginTop: 2, lineHeight: 17 },
   checklistHeader: {
     fontSize: 15,
     fontWeight: '800',
-    color: Colors.textPrimary,
+    color: Colors.primaryDark,
     marginTop: 14,
     marginBottom: 10,
   },
   checkItem: {
     flexDirection: 'row',
     alignItems: 'center',
+    minHeight: Math.max(50, MIN_TOUCH_TARGET),
     paddingVertical: 12,
-    paddingHorizontal: 8,
-    borderBottomWidth: 1,
-    borderBottomColor: Colors.border,
-    backgroundColor: Colors.white,
-    borderRadius: 10,
-    marginBottom: 6,
+    paddingHorizontal: 14,
+    borderWidth: 1.25,
+    borderColor: 'rgba(18, 70, 78, 0.12)',
+    backgroundColor: FluidColors.cardSurfaceStrong,
+    borderRadius: 18,
+    marginBottom: 8,
   },
-  checkText: { fontSize: 13, color: Colors.textSecondary, marginLeft: 12, flex: 1, fontWeight: '600' },
-  checkTextActive: { color: Colors.primaryDark, fontWeight: '700' },
+  checkItemActive: {
+    backgroundColor: '#EDF7F6',
+    borderColor: Colors.primaryTeal,
+  },
+  checkText: { fontSize: 13.5, color: Colors.textSecondary, marginLeft: 12, flex: 1, fontWeight: '600' },
+  checkTextActive: { color: Colors.primaryDark, fontWeight: '800' },
   continueBtn: {
-    height: 52,
-    borderRadius: 14,
+    minHeight: 52,
+    paddingVertical: 14,
+    paddingHorizontal: 20,
+    borderRadius: FluidRadii.buttonLg,
     backgroundColor: Colors.primaryTeal,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
     marginTop: 20,
-    marginBottom: 28,
-    shadowColor: Colors.primaryTeal,
-    shadowOffset: { width: 0, height: 3 },
-    shadowOpacity: 0.25,
-    shadowRadius: 5,
-    elevation: 3,
+    marginBottom: 8,
+    ...FluidShadows.buttonPrimary,
   },
   continueBtnDisabled: {
     backgroundColor: '#94A3B8',
@@ -364,8 +390,11 @@ const styles = StyleSheet.create({
   },
   continueBtnText: {
     color: Colors.white,
-    fontSize: 14,
+    fontSize: 14.5,
     fontWeight: '800',
+    flexShrink: 1,
+    textAlign: 'center',
+    ...FluidTypography.tabularNums,
   },
 });
 

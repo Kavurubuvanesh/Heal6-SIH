@@ -1,6 +1,8 @@
+import hmac
+import json
 import os
 import warnings
-from typing import List
+from typing import Dict, List, Optional, Tuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from pydantic import BaseModel, model_validator
 
@@ -66,6 +68,36 @@ def _resolve_bool_env(name: str, default: bool) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _resolve_int_env(name: str, default: int, *, minimum: int = 1) -> int:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return max(minimum, int(raw.strip()))
+    except ValueError:
+        warnings.warn(
+            f"Invalid integer env {name}={raw!r}; falling back to {default}.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return default
+
+
+def _resolve_float_env(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return float(raw.strip())
+    except ValueError:
+        warnings.warn(
+            f"Invalid float env {name}={raw!r}; falling back to {default}.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return default
+
+
 def _resolve_clinic_alert_emails() -> List[str]:
     raw = (os.getenv("CLINIC_ALERT_EMAILS") or os.getenv("CLINIC_ALERT_EMAIL") or "").strip()
     if not raw:
@@ -96,12 +128,29 @@ def _is_postgres_ssl_required(raw_url: str, default_ssl_env: str = "") -> bool:
 
 
 def _resolve_cors_origins() -> List[str]:
-    raw = (os.getenv("CORS_ORIGINS") or _DEV_DEFAULT_CORS).strip()
-    if raw == "*":
+    env_raw = (os.getenv("CORS_ORIGINS") or "").strip()
+    if env_raw == "*":
         if _is_production():
             raise RuntimeError("FATAL: Wildcard CORS_ORIGINS='*' is forbidden in production.")
         return [o.strip() for o in _DEV_DEFAULT_CORS.split(",") if o.strip()]
-    return [o.strip() for o in raw.split(",") if o.strip()]
+    if not env_raw:
+        if _is_production():
+            warnings.warn(
+                "CORS_ORIGINS is not set in production; cross-origin browser requests are disabled.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return []
+        return [o.strip() for o in _DEV_DEFAULT_CORS.split(",") if o.strip()]
+    origins = [o.strip() for o in env_raw.split(",") if o.strip()]
+    if not origins and _is_production():
+        warnings.warn(
+            "CORS_ORIGINS parsed to empty in production; cross-origin browser requests are disabled.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return []
+    return origins
 
 
 def _resolve_doctor_invite_code() -> str:
@@ -161,10 +210,16 @@ class Settings(BaseModel):
     JWT_EXPIRATION_HOURS: int = _resolve_jwt_expiration_hours()
     CORS_ORIGINS: List[str] = _resolve_cors_origins()
     DOCTOR_INVITE_CODE: str = _resolve_doctor_invite_code()
+    CLINIC_ADMIN_INVITE_CODE: str = (os.getenv("HEAL6_CLINIC_ADMIN_INVITE_CODE") or os.getenv("CLINIC_ADMIN_INVITE_CODE") or "").strip()
+    CLINIC_INVITE_CODES_RAW: str = (os.getenv("HEAL6_CLINIC_INVITE_CODES") or os.getenv("CLINIC_INVITE_CODES") or "").strip()
     PUBLIC_BASE_URL: str = (os.getenv("PUBLIC_BASE_URL") or "").strip().rstrip("/")
+    ALLOWED_PUBLIC_HOSTS: str = (os.getenv("ALLOWED_PUBLIC_HOSTS") or "").strip()
     TRUST_PROXY_HEADERS: bool = _resolve_bool_env("TRUST_PROXY_HEADERS", default=_is_production())
-    TRUSTED_PROXY_COUNT: int = max(1, int(os.getenv("TRUSTED_PROXY_COUNT", "1") or "1"))
+    TRUSTED_PROXY_COUNT: int = _resolve_int_env("TRUSTED_PROXY_COUNT", 1, minimum=1)
     CLINIC_ALERT_EMAILS: List[str] = _resolve_clinic_alert_emails()
+    CLINIC_ALERT_PHONES: List[str] = [
+        p.strip() for p in (os.getenv("CLINIC_ALERT_PHONES") or "").replace(";", ",").split(",") if p.strip()
+    ]
 
     # Unified Dual-Engine Database URL (SQLite locally, PostgreSQL/Supabase in Cloud)
     DATABASE_URL: str = os.getenv(
@@ -184,16 +239,20 @@ class Settings(BaseModel):
     S3_ACCESS_KEY_ID: str = (os.getenv("S3_ACCESS_KEY_ID") or "").strip()
     S3_SECRET_ACCESS_KEY: str = (os.getenv("S3_SECRET_ACCESS_KEY") or "").strip()
     S3_REGION: str = (os.getenv("S3_REGION") or "auto").strip()
-    S3_PUBLIC_BASE_URL: str = (os.getenv("S3_PUBLIC_BASE_URL") or "").strip().rstrip("/")
 
-    # Transactional Email & Mobile Push Notifications
+    # Transactional Email, SMS & Mobile Push Notifications
     SMTP_HOST: str = (os.getenv("SMTP_HOST") or "").strip()
-    SMTP_PORT: int = int(os.getenv("SMTP_PORT", "587") or "587")
+    SMTP_PORT: int = _resolve_int_env("SMTP_PORT", 587, minimum=1)
     SMTP_USER: str = (os.getenv("SMTP_USER") or "").strip()
     SMTP_PASS: str = (os.getenv("SMTP_PASS") or "").strip()
     SMTP_FROM: str = (os.getenv("SMTP_FROM") or "").strip()
     RESEND_API_KEY: str = (os.getenv("RESEND_API_KEY") or "").strip()
     EXPO_PUSH_ACCESS_TOKEN: str = (os.getenv("EXPO_PUSH_ACCESS_TOKEN") or "").strip()
+    TWILIO_ACCOUNT_SID: str = (os.getenv("TWILIO_ACCOUNT_SID") or "").strip()
+    TWILIO_AUTH_TOKEN: str = (os.getenv("TWILIO_AUTH_TOKEN") or "").strip()
+    TWILIO_FROM_NUMBER: str = (os.getenv("TWILIO_FROM_NUMBER") or "").strip()
+    SMS_WEBHOOK_URL: str = (os.getenv("SMS_WEBHOOK_URL") or "").strip()
+    SMS_WEBHOOK_TOKEN: str = (os.getenv("SMS_WEBHOOK_TOKEN") or "").strip()
 
     # AI Model Provisioning, Multi-Worker Coordination & Observability
     HEAL6_MODELS_BASE_URL: str = (os.getenv("HEAL6_MODELS_BASE_URL") or "").strip().rstrip("/")
@@ -201,7 +260,7 @@ class Settings(BaseModel):
     ALLOW_QUERY_JWT_STREAM: bool = _resolve_bool_env("ALLOW_QUERY_JWT_STREAM", default=not _is_production())
     METRICS_SCRAPE_TOKEN: str = (os.getenv("METRICS_SCRAPE_TOKEN") or "").strip()
     SENTRY_DSN: str = (os.getenv("SENTRY_DSN") or "").strip()
-    SENTRY_TRACES_SAMPLE_RATE: float = float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0.1"))
+    SENTRY_TRACES_SAMPLE_RATE: float = _resolve_float_env("SENTRY_TRACES_SAMPLE_RATE", 0.1)
 
     @model_validator(mode="after")
     def _reject_weak_production_secret(self):
@@ -262,15 +321,120 @@ class Settings(BaseModel):
         """Uses DIRECT_DATABASE_URL (session port :5432) for Alembic DDL when configured, else sync_database_url."""
         return self._to_sync_url(self.DIRECT_DATABASE_URL or self.DATABASE_URL)
 
+    def resolve_invite_code(self, supplied_code: str) -> Optional[Tuple[str, str]]:
+        """
+        Resolves an invite code to `(clinic_id, clinic_role)` using constant-time comparison.
+        Supports:
+          - HEAL6_CLINIC_ADMIN_INVITE_CODE / CLINIC_ADMIN_INVITE_CODE -> ('default-clinic', 'clinic_admin')
+          - HEAL6_CLINIC_INVITE_CODES / CLINIC_INVITE_CODES:
+              * JSON {"INVITE_CODE": "clinic-a:clinic_admin"} (documented format)
+              * JSON {"INVITE_CODE": {"clinic_id": "clinic-a", "role": "attending"}}
+              * JSON {"clinic-a": "CODE"}
+              * JSON {"clinic-a": {"code": "CODE", "role": "triage_nurse"}}
+              * CSV  "clinic-a:CODE,clinic-b:triage_nurse:CODE2"
+          - HEAL6_DOCTOR_INVITE_CODE -> ('default-clinic', 'attending')
+        """
+        clean = (supplied_code or "").strip()
+        if not clean:
+            return None
+        admin_code = (
+            self.CLINIC_ADMIN_INVITE_CODE
+            or os.getenv("HEAL6_CLINIC_ADMIN_INVITE_CODE")
+            or os.getenv("CLINIC_ADMIN_INVITE_CODE")
+            or ""
+        ).strip()
+        if admin_code and hmac.compare_digest(clean, admin_code):
+            return ("default-clinic", "clinic_admin")
+
+        raw_map = (
+            self.CLINIC_INVITE_CODES_RAW
+            or os.getenv("HEAL6_CLINIC_INVITE_CODES")
+            or os.getenv("CLINIC_INVITE_CODES")
+            or ""
+        ).strip()
+        if raw_map:
+            entries: List[Tuple[str, str, str]] = []
+            valid_roles = ("clinic_admin", "attending", "triage_nurse")
+            if raw_map.startswith("{"):
+                try:
+                    parsed = json.loads(raw_map)
+                    if isinstance(parsed, dict):
+                        for k, v in parsed.items():
+                            key_str = str(k).strip()
+                            if isinstance(v, str) and v.strip():
+                                val_str = v.strip()
+                                if ":" in val_str:
+                                    cid_part, role_part = val_str.rsplit(":", 1)
+                                    if role_part.strip() in valid_roles and cid_part.strip():
+                                        entries.append((cid_part.strip()[:64], role_part.strip(), key_str))
+                                        continue
+                                entries.append((key_str[:64] or "default-clinic", "attending", val_str))
+                            elif isinstance(v, dict):
+                                if str(v.get("code") or "").strip():
+                                    entries.append((
+                                        key_str[:64] or "default-clinic",
+                                        str(v.get("role") or "attending").strip(),
+                                        str(v["code"]).strip(),
+                                    ))
+                                elif str(v.get("clinic_id") or v.get("clinicId") or "").strip():
+                                    entries.append((
+                                        str(v.get("clinic_id") or v.get("clinicId")).strip()[:64],
+                                        str(v.get("role") or "attending").strip(),
+                                        key_str,
+                                    ))
+                except Exception:
+                    pass
+            else:
+                for token_part in raw_map.split(","):
+                    bits = [b.strip() for b in token_part.split(":") if b.strip()]
+                    if len(bits) == 2:
+                        entries.append((bits[0][:64], "attending", bits[1]))
+                    elif len(bits) >= 3:
+                        entries.append((bits[0][:64], bits[1], ":".join(bits[2:])))
+            for cid, role_val, code_val in entries:
+                if code_val and hmac.compare_digest(clean, code_val):
+                    safe_role = role_val if role_val in valid_roles else "attending"
+                    return (cid, safe_role)
+
+        default_code = (self.DOCTOR_INVITE_CODE or "").strip()
+        if default_code and hmac.compare_digest(clean, default_code):
+            return ("default-clinic", "attending")
+        return None
+
 
 settings = Settings()
+
+
+def _allowed_proxy_hosts(request) -> set:
+    hosts = {"localhost", "127.0.0.1", "[::1]"}
+    req_host = (urlsplit(str(request.base_url)).hostname or "").lower()
+    if req_host:
+        hosts.add(req_host)
+    for origin in (settings.CORS_ORIGINS or []):
+        try:
+            h = (urlsplit(origin).hostname or "").lower()
+            if h:
+                hosts.add(h)
+        except Exception:
+            pass
+    raw_cfg = settings.ALLOWED_PUBLIC_HOSTS if settings.ALLOWED_PUBLIC_HOSTS else os.getenv("ALLOWED_PUBLIC_HOSTS", "")
+    if isinstance(raw_cfg, (list, tuple, set)):
+        parts = [str(item) for item in raw_cfg]
+    else:
+        parts = str(raw_cfg or "").split(",")
+    for part in parts:
+        p = part.strip().lower().split(":")[0]
+        if p:
+            hosts.add(p)
+    return hosts
 
 
 def resolve_public_base_url(request) -> str:
     """
     Returns externally reachable HTTPS/HTTP origin for generated signed media/PDF URLs.
     Honors configured PUBLIC_BASE_URL first, then proxy X-Forwarded-Proto/Host headers
-    when TRUST_PROXY_HEADERS is enabled (or peer is loopback in dev).
+    when TRUST_PROXY_HEADERS is enabled (or peer is loopback in dev), validating
+    forwarded hosts against allowed origins to block Host-header injection.
     """
     if settings.PUBLIC_BASE_URL:
         return settings.PUBLIC_BASE_URL
@@ -286,7 +450,9 @@ def resolve_public_base_url(request) -> str:
             scheme = raw_proto
         raw_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
         if raw_host and "/" not in raw_host and " " not in raw_host and "@" not in raw_host:
-            netloc = raw_host
+            cand_hostname = (urlsplit(f"{scheme}://{raw_host}").hostname or "").lower()
+            if cand_hostname and cand_hostname in _allowed_proxy_hosts(request):
+                netloc = raw_host
     if not netloc:
         return base
     return urlunsplit((scheme, netloc, parts.path.rstrip("/"), "", "")).rstrip("/")

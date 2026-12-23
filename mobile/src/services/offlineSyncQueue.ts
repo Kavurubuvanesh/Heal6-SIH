@@ -144,7 +144,7 @@ export const OfflineSyncQueue = {
           [{ resize: { width: 1024 } }],
           { compress: 0.7, format: ImageManipulator.SaveFormat.JPEG, base64: true }
         );
-        if (snap.base64 && snap.base64.length < 250000) {
+        if (snap.base64 && snap.base64.length < 600000) {
           fallbackBase64 = `data:image/jpeg;base64,${snap.base64}`;
         }
       } catch {
@@ -246,7 +246,19 @@ export const OfflineSyncQueue = {
     if (syncInFlight) return syncInFlight;
 
     syncInFlight = (async (): Promise<SyncRunResult> => {
-      const scope = await resolveScope(userEmail);
+      const token = await AppStorage.getToken().catch(() => null);
+      if (!token) {
+        return {
+          syncedScans: 0,
+          syncedAppointments: 0,
+          droppedInvalidScans: 0,
+          remaining: { scans: 0, appointments: 0, total: 0 },
+        };
+      }
+      const activeProfile = await AppStorage.getProfile().catch(() => null);
+      const activeEmail = (activeProfile?.email || '').trim().toLowerCase();
+      const effectiveEmail = activeEmail || userEmail || null;
+      const scope = await resolveScope(effectiveEmail);
       const scansKey = `${PENDING_SCANS_PREFIX}${scope}`;
       const apptsKey = `${PENDING_APPTS_PREFIX}${scope}`;
 
@@ -286,6 +298,10 @@ export const OfflineSyncQueue = {
 
       const remainingScans: PendingScanItem[] = [];
       for (const scan of pendingScans) {
+        const itemOwner = (scan.userEmail || '').trim().toLowerCase();
+        if (activeEmail && itemOwner && itemOwner !== activeEmail) {
+          continue;
+        }
         try {
           let result;
           try {
@@ -335,9 +351,9 @@ export const OfflineSyncQueue = {
           const record: PatientRecord = {
             id: result.assessmentId,
             reportNumber: result.reportNumber,
-            patientIdentifier: scan.patientIdentifier,
+            patientIdentifier: (result as any)?.patientIdentifier || (result as any)?.patient_id || scan.patientIdentifier,
             timestamp: result.generatedAt,
-            imageUri: (result as any).originalImage || scan.imageUri,
+            imageUri: (result as any)?.originalImage || scan.imageUri,
             clinicalData: scan.clinicalData,
             screeningResult: result,
             triageStatus: result.triageCategory,
@@ -377,6 +393,10 @@ export const OfflineSyncQueue = {
 
       const remainingAppts: PendingAppointmentItem[] = [];
       for (const appt of pendingAppts) {
+        const apptOwner = (appt.userEmail || '').trim().toLowerCase();
+        if (activeEmail && apptOwner && apptOwner !== activeEmail) {
+          continue;
+        }
         try {
           await apiClient.post('/api/v1/appointments', {
             reason: appt.reason,

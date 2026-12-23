@@ -39,10 +39,13 @@ class FHIRObservation(BaseModel):
     code: FHIRCodeableConcept
     subject: FHIRReference
     effectiveDateTime: Optional[str] = None
+    issued: Optional[str] = None
     valueQuantity: Optional[FHIRQuantity] = None
     valueInteger: Optional[int] = None
     valueString: Optional[str] = None
+    note: Optional[List[Dict[str, Any]]] = None
     component: Optional[List[FHIRObservationComponent]] = None
+
 
 class FHIRCondition(BaseModel):
     resourceType: str = "Condition"
@@ -55,6 +58,7 @@ class FHIRCondition(BaseModel):
     subject: FHIRReference
     recordedDate: Optional[str] = None
 
+
 class FHIRPatient(BaseModel):
     resourceType: str = "Patient"
     id: str
@@ -63,6 +67,7 @@ class FHIRPatient(BaseModel):
     name: List[Dict[str, Any]]
     gender: str
     extension: Optional[List[Dict[str, Any]]] = None
+
 
 class FHIRDiagnosticReport(BaseModel):
     resourceType: str = "DiagnosticReport"
@@ -77,6 +82,20 @@ class FHIRDiagnosticReport(BaseModel):
     result: List[FHIRReference]
     presentedForm: Optional[List[FHIRAttachment]] = None
     conclusion: Optional[str] = None
+    contained: Optional[List[Dict[str, Any]]] = None
+
+
+class FHIRComposition(BaseModel):
+    resourceType: str = "Composition"
+    id: str
+    status: str = "preliminary"
+    text: Optional[Dict[str, Any]] = None
+    type: FHIRCodeableConcept
+    subject: FHIRReference
+    date: str
+    author: Optional[List[FHIRReference]] = None
+    title: str
+    section: List[Dict[str, Any]]
 
 class FHIRBundleEntry(BaseModel):
     fullUrl: str

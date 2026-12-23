@@ -76,19 +76,28 @@
   background: #475569;
 }
 
-/* Print Optimization for Clinical Reports */
+/* Print Optimization for Multi-Page Clinical Reports */
 @media print {
-  body * {
-    visibility: hidden;
+  html,
+  body {
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+    background: #ffffff !important;
   }
-  #printable-report,
-  #printable-report * {
-    visibility: visible;
+  body:has(#printable-report) #root {
+    display: none !important;
+  }
+  body:has(#printable-report) > *:not([role="dialog"]) {
+    display: none !important;
   }
   #printable-report {
-    position: absolute;
-    left: 0;
-    top: 0;
-    width: 100%;
+    position: static !important;
+    left: auto !important;
+    top: auto !important;
+    width: 100% !important;
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
   }
 }

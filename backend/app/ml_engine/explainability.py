@@ -60,7 +60,7 @@ class ConvNeXtGradCAM:
             score.backward()
 
             if self.gradients is None or self.activations is None:
-                return self._synthetic_fallback_heatmap(pil_image.size)
+                return np.zeros((pil_image.size[1], pil_image.size[0]), dtype=np.float32)
 
             # Global average pooling of gradients across spatial dimensions [1, 768, 7, 7] -> [768]
             pooled_gradients = torch.mean(self.gradients, dim=[0, 2, 3])
@@ -84,15 +84,6 @@ class ConvNeXtGradCAM:
         orig_w, orig_h = pil_image.size
         heatmap = cv2.resize(heatmap, (orig_w, orig_h), interpolation=cv2.INTER_CUBIC)
         return np.clip(heatmap, 0.0, 1.0)
-
-    def _synthetic_fallback_heatmap(self, size):
-        w, h = size
-        y, x = np.ogrid[:h, :w]
-        center_x, center_y = w // 2, h // 2
-        dist = np.sqrt((x - center_x) ** 2 + (y - center_y) ** 2)
-        radius = min(w, h) * 0.35
-        heatmap = np.exp(-(dist ** 2) / (2 * (radius ** 2)))
-        return (heatmap - heatmap.min()) / (heatmap.max() - heatmap.min() + 1e-8)
 
 
 _gradcam_engine = None
@@ -118,6 +109,20 @@ def generate_explainability_report(
     orig_w, orig_h = pil_image.size
     engine = get_gradcam_engine()
     raw_heatmap = engine.generate_heatmap(pil_image, target_class_idx=target_class_idx)
+
+    if float(np.max(raw_heatmap)) <= 1e-8:
+        return {
+            "available": False,
+            "gradcam_heatmap_base64": "",
+            "gradcam_overlay_base64": "",
+            "peak_intensity": 0.0,
+            "hotspot_x": 0,
+            "hotspot_y": 0,
+            "normalized_x": 0.0,
+            "normalized_y": 0.0,
+            "hotspot_coordinates": {},
+            "clinical_focus": "Grad-CAM gradients unavailable for this image",
+        }
 
     prob_scale = 1.0 if ulcer_probability is None else float(np.clip(ulcer_probability, 0.0, 1.0))
     calibrated_heatmap = np.clip(raw_heatmap * prob_scale, 0.0, 1.0)

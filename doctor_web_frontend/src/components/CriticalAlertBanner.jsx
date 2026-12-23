@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react'
+import { createPortal } from 'react-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
   ChevronRight,
@@ -204,7 +205,7 @@ export default function CriticalAlertBanner({ alert, onReview, onDismiss }) {
     }
   }, [alertKey, autoDismissMs])
 
-  return (
+  const bannerTree = (
     <AnimatePresence>
       {alert && priority && (
         <motion.aside
@@ -213,11 +214,11 @@ export default function CriticalAlertBanner({ alert, onReview, onDismiss }) {
           initial={{ y: -32, opacity: 0, scale: 0.97 }}
           animate={{ y: 0, opacity: 1, scale: 1 }}
           exit={{ y: -24, opacity: 0, scale: 0.97 }}
-          transition={{ type: 'spring', stiffness: 420, damping: 30 }}
-          className="fixed top-5 right-5 z-50 w-[calc(100%-2.5rem)] max-w-[540px] pointer-events-auto"
+          transition={{ type: 'spring', stiffness: 350, damping: 30, mass: 1 }}
+          className="fixed top-5 right-5 z-[95] w-[calc(100%-2.5rem)] max-w-[540px] pointer-events-auto"
         >
           <div
-            className={`relative overflow-hidden rounded-2xl bg-white/95 dark:bg-[#111914]/95 backdrop-blur-2xl border ${priority.borderClass} ${priority.shadowClass} transition-colors`}
+            className={`relative overflow-hidden rounded-[22px] fluid-glass-elevated border ${priority.borderClass} ${priority.shadowClass} transition-colors`}
           >
             {/* Left 4px Semantic Severity Rail */}
             <span className={`absolute left-0 top-0 bottom-0 w-1 ${priority.railClass}`} />
@@ -341,4 +342,6 @@ export default function CriticalAlertBanner({ alert, onReview, onDismiss }) {
       )}
     </AnimatePresence>
   )
+
+  return typeof document !== 'undefined' ? createPortal(bannerTree, document.body) : bannerTree
 }

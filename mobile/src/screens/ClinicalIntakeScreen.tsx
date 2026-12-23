@@ -1,9 +1,11 @@
 import React, { useState } from 'react';
-import { View, Text, StyleSheet, ScrollView, TextInput, TouchableOpacity, Alert, KeyboardAvoidingView, Platform } from 'react-native';
+import { View, Text, StyleSheet, ScrollView, TextInput, KeyboardAvoidingView, Platform } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { Colors } from '../constants/colors';
+import { AmbientCanvas, FluidPressable } from '../components/fluid';
+import { FluidColors, FluidRadii, FluidShadows, FluidTypography, MIN_TOUCH_TARGET } from '../theme/fluidTokens';
 import { Heal6Button } from '../components/common/Heal6Button';
 import { SinbadClinicalData } from '../types/sinbad.types';
 import { ScanStackParamList, ROUTES } from '../navigation/routes';
@@ -22,15 +24,21 @@ export const ClinicalIntakeScreen = ({ route, navigation }: Props) => {
     .filter(([_, v]) => Boolean(v))
     .map(([k]) => k.charAt(0).toUpperCase() + k.slice(1));
 
-  // Collision-free per-account patient identifier (never PT-<first6chars> of name!)
-  const defaultPatientId = profile?.id
-    ? `PT-U${String(profile.id).padStart(5, '0')}`
-    : `PT-${Math.random().toString(36).slice(2, 10).toUpperCase()}`;
-  const [patientId] = useState(defaultPatientId);
+  // Let the server resolve the authenticated user's canonical MRN so existing charts are never split or collided
+  const patientId = '';
 
-  const hasInfection = Boolean(symptomFlags?.redness || symptomFlags?.warmth || symptomFlags?.swelling);
+  const infCount = [symptomFlags?.redness, symptomFlags?.warmth, symptomFlags?.swelling].filter(Boolean).length;
+  const hasPurulence = Boolean((symptomFlags as any)?.pus || (symptomFlags as any)?.drainage);
+  const hasInfection = infCount >= 2 || hasPurulence;
   const hasNeuropathy = Boolean(symptomFlags?.numbness || symptomFlags?.tingling);
   const hasUlcer = Boolean(symptomFlags?.ulcer);
+
+  const locationLabelForSite = (siteVal: SinbadClinicalData['site']) =>
+    siteVal === 'midfoot'
+      ? 'Plantar Hindfoot / Midfoot'
+      : siteVal === 'forefoot'
+      ? 'Plantar Forefoot'
+      : 'Intact Foot Screening';
 
   const [clinicalData, setClinicalData] = useState<SinbadClinicalData>(() => ({
     site: hasUlcer ? 'forefoot' : 'none',
@@ -41,14 +49,13 @@ export const ClinicalIntakeScreen = ({ route, navigation }: Props) => {
     depth: 'superficial',
     has_infection: hasInfection,
     has_neuropathy: hasNeuropathy,
+    locationLabel: locationLabelForSite(hasUlcer ? 'forefoot' : 'none'),
     symptomFlags: symptomFlags,
+    consentAccepted: true,
+    consentVersion: '2026-12-v1',
   }));
 
   const handleNext = () => {
-    if (!patientId.trim()) {
-      Alert.alert('Missing Information', 'Please enter a Patient Identifier.');
-      return;
-    }
     navigation.navigate(ROUTES.ANALYSIS_LOADING, { imageUri, patientId, clinicalData, cropData });
   };
 
@@ -64,13 +71,15 @@ export const ClinicalIntakeScreen = ({ route, navigation }: Props) => {
         {options.map((opt) => {
           const isSelected = currentValue === opt.value;
           return (
-            <TouchableOpacity
+            <FluidPressable
               key={opt.value}
+              haptic
+              containerStyle={{ flexGrow: 1, maxWidth: '100%' }}
               style={[styles.optionCard, isSelected && styles.optionCardSelected]}
               onPress={() => onSelect(opt.value)}
             >
               <Text style={[styles.optionText, isSelected && styles.optionTextSelected]}>{opt.label}</Text>
-            </TouchableOpacity>
+            </FluidPressable>
           );
         })}
       </View>
@@ -78,17 +87,45 @@ export const ClinicalIntakeScreen = ({ route, navigation }: Props) => {
   );
 
   return (
-    <KeyboardAvoidingView style={styles.container} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
+    <AmbientCanvas>
+      <KeyboardAvoidingView style={styles.container} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
       <ScrollView
+        showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
         contentContainerStyle={[
           styles.content,
           {
-            paddingTop: Math.max(insets.top + 6, 18),
+            paddingTop: Math.max(insets.top + 8, 20),
             paddingBottom: 36 + insets.bottom,
           },
         ]}
       >
+        {/* Header with Back Button */}
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 14 }}>
+          {navigation.canGoBack() && (
+            <FluidPressable
+              haptic
+              style={{
+                width: 40,
+                height: 40,
+                borderRadius: 20,
+                backgroundColor: '#FFFFFF',
+                borderWidth: 1,
+                borderColor: 'rgba(18, 70, 78, 0.14)',
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+              onPress={() => navigation.goBack()}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              accessibilityLabel="Go back"
+            >
+              <Ionicons name="chevron-back" size={20} color={Colors.primaryDark} />
+            </FluidPressable>
+          )}
+          <Text style={{ ...FluidTypography.screenTitle, color: Colors.primaryDark, flex: 1, minWidth: 0 }}>
+            {t.stepSinbad || 'Quick Foot Check'}
+          </Text>
+        </View>
         {/* Visual Step Progress Bar */}
         <View style={styles.progressContainer}>
           <View style={styles.progressTrack}>
@@ -117,7 +154,7 @@ export const ClinicalIntakeScreen = ({ route, navigation }: Props) => {
           <Text style={styles.label}>{t.patientIdentifierLabel || 'Your Clinic Reference ID (Auto-filled)'}</Text>
           <TextInput
             style={[styles.textInput, styles.textInputReadOnly]}
-            placeholder="e.g., PT-U00005"
+            placeholder="Auto-assigned on upload"
             value={patientId}
             editable={false}
           />
@@ -132,7 +169,12 @@ export const ClinicalIntakeScreen = ({ route, navigation }: Props) => {
             { label: t.siteMidfoot || 'Arch or Heel', value: 'midfoot' },
             { label: t.siteNone || 'No Sore Visible', value: 'none' },
           ],
-          (site) => setClinicalData((prev: SinbadClinicalData) => ({ ...prev, site }))
+          (site) =>
+            setClinicalData((prev: SinbadClinicalData) => ({
+              ...prev,
+              site,
+              locationLabel: locationLabelForSite(site),
+            }))
         )}
 
         {renderSelectGroup(
@@ -184,6 +226,9 @@ export const ClinicalIntakeScreen = ({ route, navigation }: Props) => {
           ],
           (area) => setClinicalData((prev: SinbadClinicalData) => ({ ...prev, area }))
         )}
+        <Text style={styles.helperNote}>
+          Recorded as context for your doctor. Official SINBAD area scoring requires a 25mm calibration marker in the photo.
+        </Text>
 
         {renderSelectGroup(
           t.depthGroup || '6. How Deep Does It Look?',
@@ -197,21 +242,23 @@ export const ClinicalIntakeScreen = ({ route, navigation }: Props) => {
 
         <Heal6Button title={t.proceedToAnalysis || 'Proceed to Analysis'} onPress={handleNext} style={{ marginTop: 20, marginBottom: 30 }} />
       </ScrollView>
-    </KeyboardAvoidingView>
+      </KeyboardAvoidingView>
+    </AmbientCanvas>
   );
 };
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: Colors.background },
+  container: { flex: 1, backgroundColor: 'transparent' },
   content: { padding: 20 },
   stepHeader: { fontSize: 13, fontWeight: '700', color: Colors.primaryTeal, marginBottom: 16 },
   calibrationCard: {
-    backgroundColor: '#F0F9FF',
-    borderColor: '#BAE6FD',
-    borderWidth: 1,
-    borderRadius: 12,
-    padding: 12,
+    backgroundColor: '#EDF7F6',
+    borderColor: 'rgba(18, 70, 78, 0.18)',
+    borderWidth: 1.25,
+    borderRadius: 20,
+    padding: 14,
     marginBottom: 16,
+    ...FluidShadows.card,
   },
   calibrationHeader: {
     flexDirection: 'row',
@@ -220,32 +267,59 @@ const styles = StyleSheet.create({
     marginBottom: 4,
   },
   calibrationTitle: {
-    fontSize: 13,
+    fontSize: 13.5,
     fontWeight: '800',
-    color: '#0369A1',
+    color: Colors.primaryDark,
   },
   calibrationSubtitle: {
     fontSize: 12,
-    color: '#0284C7',
-    lineHeight: 16,
+    color: Colors.primaryTeal,
+    lineHeight: 17,
   },
-  inputGroup: { marginBottom: 20 },
-  label: { fontSize: 14, fontWeight: '600', color: Colors.textPrimary, marginBottom: 6 },
-  textInput: { height: 48, backgroundColor: Colors.white, borderWidth: 1, borderColor: Colors.border, borderRadius: 10, paddingHorizontal: 14, fontSize: 15, color: Colors.textPrimary },
-  textInputReadOnly: { backgroundColor: '#F1F5F9', color: Colors.textSecondary },
-  helperNote: { fontSize: 11.5, color: Colors.textSecondary, marginTop: 4 },
-  groupContainer: { marginBottom: 20 },
-  groupTitle: { fontSize: 14, fontWeight: '600', color: Colors.textPrimary, marginBottom: 8 },
+  inputGroup: { marginBottom: 16 },
+  label: { fontSize: 13, fontWeight: '800', color: Colors.primaryDark, marginBottom: 6 },
+  textInput: {
+    height: 48,
+    backgroundColor: 'rgba(255, 255, 255, 0.94)',
+    borderWidth: 1,
+    borderColor: 'rgba(18, 70, 78, 0.14)',
+    borderRadius: 14,
+    paddingHorizontal: 14,
+    fontSize: 15,
+    color: Colors.primaryDark,
+  },
+  textInputReadOnly: { backgroundColor: '#EEF4F4', color: Colors.textSecondary },
+  helperNote: { fontSize: 11.5, color: Colors.textSecondary, marginTop: 4, marginBottom: 10 },
+  groupContainer: {
+    backgroundColor: FluidColors.cardSurface,
+    borderRadius: 20,
+    borderWidth: 1.25,
+    borderColor: 'rgba(255, 255, 255, 0.94)',
+    padding: 14,
+    marginBottom: 12,
+    ...FluidShadows.card,
+  },
+  groupTitle: { fontSize: 13.5, fontWeight: '800', color: Colors.primaryDark, marginBottom: 10 },
   optionsRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-  optionCard: { paddingHorizontal: 14, paddingVertical: 10, borderRadius: 8, borderWidth: 1, borderColor: Colors.border, backgroundColor: Colors.white, flexGrow: 1, alignItems: 'center' },
-  optionCardSelected: { borderColor: Colors.primaryTeal, backgroundColor: Colors.primaryLight },
-  optionText: { fontSize: 13, color: Colors.textSecondary, textAlign: 'center' },
-  optionTextSelected: { color: Colors.primaryDark, fontWeight: '700' },
-  progressContainer: { marginBottom: 20 },
-  progressTrack: { height: 6, backgroundColor: '#E2E8F0', borderRadius: 4, overflow: 'hidden', marginBottom: 8 },
-  progressFill: { height: 6, backgroundColor: Colors.primaryTeal, borderRadius: 4 },
+  optionCard: {
+    minHeight: MIN_TOUCH_TARGET,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: 14,
+    borderWidth: 1.25,
+    borderColor: 'rgba(18, 70, 78, 0.14)',
+    backgroundColor: 'rgba(255, 255, 255, 0.94)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  optionCardSelected: { borderColor: Colors.primaryTeal, backgroundColor: '#EDF7F6', borderWidth: 1.5 },
+  optionText: { fontSize: 13, color: Colors.textSecondary, textAlign: 'center', fontWeight: '600', flexShrink: 1 },
+  optionTextSelected: { color: Colors.primaryDark, fontWeight: '800' },
+  progressContainer: { marginBottom: 18 },
+  progressTrack: { height: 7, backgroundColor: 'rgba(18, 70, 78, 0.10)', borderRadius: FluidRadii.pill, overflow: 'hidden', marginBottom: 8 },
+  progressFill: { height: 7, backgroundColor: Colors.primaryTeal, borderRadius: FluidRadii.pill },
   progressLabels: { flexDirection: 'row', justifyContent: 'space-between' },
-  progressStepDone: { fontSize: 11.5, fontWeight: '700', color: Colors.success },
-  progressStepActive: { fontSize: 11.5, fontWeight: '900', color: Colors.primaryTeal },
+  progressStepDone: { fontSize: 11.5, fontWeight: '800', color: Colors.success },
+  progressStepActive: { fontSize: 11.5, fontWeight: '900', color: Colors.primaryDark },
   progressStepNext: { fontSize: 11.5, fontWeight: '600', color: Colors.textMuted },
 });

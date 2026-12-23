@@ -8,6 +8,8 @@ from app.db.patient_db import execute, profile_dict, get_owned_patient_identifie
 from app.core.patient_auth import get_current_patient_id
 from app.core.rate_limit import _client_ip
 from app.core.database import AsyncSessionLocal
+from app.core.event_bus import event_bus
+from app.crud.crud_assessment import get_patient_latest_assessment
 from app.db.models.patient import Patient
 from app.services.notification_service import register_push_token_sync, unregister_push_token_sync
 
@@ -64,9 +66,9 @@ async def get_profile(user_id: int = Depends(get_current_patient_id)):
 @router.put('/me', summary="Update Current Patient Profile")
 async def save_profile(body: Profile, request: Request, user_id: int = Depends(get_current_patient_id)):
     now = datetime.now(timezone.utc).isoformat()
-    clean_name = (body.name or '').strip()[:120]
+    clean_name = (body.name or '').strip()[:128]
     clean_phone = (body.phone or '').strip()[:40]
-    clean_hba1c = (str(body.hba1c or '')).strip()[:20]
+    clean_hba1c = (str(body.hba1c or '')).strip()[:32]
     await run_in_threadpool(
         execute,
         '''
@@ -95,7 +97,7 @@ async def save_profile(body: Profile, request: Request, user_id: int = Depends(g
         (
             user_id, clean_name, str(body.age)[:16], (body.gender or '').strip()[:32], (body.dateOfBirth or '').strip()[:24],
             str(body.heightCm)[:16], str(body.weightKg)[:16], (body.bloodGroup or '').strip()[:16],
-            (body.diabetesType or 'type2').strip()[:40], str(body.diabetesDurationYears)[:16], clean_hba1c,
+            (body.diabetesType or 'type2').strip()[:128], str(body.diabetesDurationYears)[:16], clean_hba1c,
             int(body.previousUlcer), str(body.symptoms)[:300], (body.allergies or '').strip()[:300],
             clean_phone, (body.emergencyContact or '').strip()[:120], now
         )
@@ -134,11 +136,19 @@ async def save_profile(body: Profile, request: Request, user_id: int = Depends(g
                     if body.gender and body.gender.strip():
                         p.gender = body.gender.strip()[:32]
                     if body.diabetesType and body.diabetesType.strip():
-                        p.diabetes_type = body.diabetesType.strip()[:40]
-                    if clean_hba1c:
-                        p.hba1c = clean_hba1c
+                        p.diabetes_type = body.diabetesType.strip()[:128]
+                    if body.hba1c is not None:
+                        p.hba1c = clean_hba1c if clean_hba1c else "Not recorded"
                 if pats:
                     await session.commit()
+                    for p in pats:
+                        try:
+                            refreshed = await get_patient_latest_assessment(session, p.id)
+                            updated_dict = refreshed.to_dict() if refreshed else p.to_dict()
+                            clinic_id = str(getattr(p, "clinic_id", None) or "default-clinic").strip() or "default-clinic"
+                            await event_bus.broadcast_patient_updated(updated_dict, clinic_id=clinic_id)
+                        except Exception:
+                            pass
     except Exception:
         pass
 

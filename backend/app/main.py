@@ -18,11 +18,15 @@ backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if backend_dir not in sys.path:
     sys.path.insert(0, backend_dir)
 
-logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO").upper(),
-    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
-)
+from app.core.logging_config import configure_logging
+configure_logging()
 logger = logging.getLogger("heal6.main")
+
+# Pre-load greenlet before PyTorch/OpenMP on Windows so SQLAlchemy async TLS slots never exhaust
+try:
+    import greenlet as _greenlet  # noqa: F401
+except ImportError:
+    pass
 
 import torch
 from fastapi import FastAPI, Request
@@ -73,7 +77,7 @@ from app.api.routes_thermal import router as thermal_router
 from app.api.routes_telemetry import router as telemetry_router
 from app.core.telemetry import clinical_telemetry, capture_server_exception
 from app.core.event_bus import event_bus
-from app.db.patient_db import init_patient_db
+from app.db.patient_db import check_patient_db_connectivity, init_patient_db
 
 # Container-aware PyTorch thread budget (avoids oversubscription on 1-2 vCPU cloud hosts)
 _default_threads = min(4, max(1, (os.cpu_count() or 2)))
@@ -95,12 +99,14 @@ async def lifespan(app: FastAPI):
         f"(env={settings.ENVIRONMENT}, db={'postgres' if settings.is_postgres else 'sqlite'}, "
         f"storage={object_storage.backend}, torch_threads={_torch_threads})"
     )
+    app.state.patient_db_init_ok = False
     try:
         await init_db()
         await run_in_threadpool(init_patient_db)
+        app.state.patient_db_init_ok = True
         logger.info("Unified relational database initialized.")
     except Exception as db_err:
-        logger.error(f"Database initialization failed: {db_err}")
+        logger.error(f"Database initialization failed: {db_err}", exc_info=True)
 
     try:
         workers_env = max(
@@ -114,6 +120,11 @@ async def lifespan(app: FastAPI):
             f"Multi-worker mode ({workers_env} workers) without REDIS_URL: real-time WS/SSE fanout, "
             "stream tickets, and rate limits will be worker-local. Configure REDIS_URL for multi-worker deployments."
         )
+    if workers_env > 2 and not torch.cuda.is_available():
+        logger.warning(
+            f"UVICORN_WORKERS={workers_env} spawns {workers_env} independent PyTorch processes (~1 GB RSS each). "
+            "In CPU containers, prefer UVICORN_WORKERS=1 per container and scale horizontally across replicas with REDIS_URL."
+        )
     await event_bus.start_redis_subscriber()
 
     try:
@@ -122,11 +133,27 @@ async def lifespan(app: FastAPI):
             logger.info(f"Provisioned remote ML weights: {provision['downloaded']}")
         if provision["missing"]:
             logger.warning(f"Missing required ML weights: {provision['missing']}")
+        if provision["errors"]:
+            logger.error(f"Model provisioning errors: {provision['errors']}")
+    except Exception as prov_err:
+        logger.error(f"Model provisioning check failed: {prov_err}")
+
+    seg_ok = False
+    conv_ok = False
+    try:
         await run_in_threadpool(load_segmentation_model)
+        seg_ok = True
+    except Exception as seg_err:
+        logger.error(f"Segmentation model pre-warming failed (/ready will report DEGRADED): {seg_err}")
+
+    try:
         await run_in_threadpool(load_convnext_model)
+        conv_ok = True
+    except Exception as conv_err:
+        logger.error(f"ConvNeXt model pre-warming failed (/ready will report DEGRADED): {conv_err}")
+
+    if seg_ok and conv_ok:
         logger.info("PyTorch UNet++ & ConvNeXt diagnostic models loaded into memory.")
-    except Exception as e:
-        logger.error(f"Model pre-warming failed (health/ready will report DEGRADED): {e}")
     yield
     await event_bus.stop_redis_subscriber()
     try:
@@ -159,7 +186,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "Accept", "X-Requested-With", "If-None-Match", "Idempotency-Key"],
-    expose_headers=["ETag"],
+    expose_headers=["ETag", "X-Total-Count"],
 )
 
 
@@ -238,21 +265,25 @@ app.include_router(thermal_router, tags=["Thermal Ischemia GAN"])
 app.include_router(telemetry_router, tags=["Enterprise Observability & Metrics"])
 
 
-# Honest Health & Readiness Probes (checks live DB, loaded PyTorch models, and storage)
+# Honest Health & Readiness Probes (checks live DB, operational patient_db, loaded PyTorch models, and storage)
 @app.get("/health", tags=["System Telemetry"])
 @app.get("/api/v1/health", tags=["System Telemetry"])
 async def health_check():
     db_ok = await check_db_connectivity()
+    patient_db_ok = await run_in_threadpool(check_patient_db_connectivity)
     models_status = get_models_status()
     storage_info = await run_in_threadpool(object_storage.health_info)
-    is_healthy = bool(db_ok and models_status["allModelsReady"] and storage_info["writable"])
+    all_db_ok = bool(db_ok and patient_db_ok)
+    is_healthy = bool(all_db_ok and models_status["allModelsReady"] and storage_info["writable"])
     return {
         "status": "ONLINE" if is_healthy else "DEGRADED",
         "service": "Heal6 Clinical Engine",
         "version": settings.VERSION,
-        "database": "connected" if db_ok else "unavailable",
+        "database": "connected" if all_db_ok else "unavailable",
+        "patientDbConnected": patient_db_ok,
         "modelsReady": models_status["allModelsReady"],
         "storageBackend": storage_info["backend"],
+        "readinessEndpoint": "/ready",
     }
 
 
@@ -260,13 +291,17 @@ async def health_check():
 @app.get("/api/v1/ready", tags=["System Telemetry"])
 async def readiness_probe():
     db_ok = await check_db_connectivity()
+    patient_db_ok = await run_in_threadpool(check_patient_db_connectivity)
     models_status = get_models_status()
     storage_info = await run_in_threadpool(object_storage.health_info)
-    ready = bool(db_ok and models_status["allModelsReady"] and storage_info["writable"])
+    all_db_ok = bool(db_ok and patient_db_ok)
+    ready = bool(all_db_ok and models_status["allModelsReady"] and storage_info["writable"])
     payload = {
         "ready": ready,
         "status": "ONLINE" if ready else "DEGRADED",
-        "databaseConnected": db_ok,
+        "databaseConnected": all_db_ok,
+        "asyncDbConnected": db_ok,
+        "patientDbConnected": patient_db_ok,
         "models": models_status,
         "storage": storage_info,
     }

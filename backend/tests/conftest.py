@@ -13,6 +13,12 @@ import shutil
 import sys
 import tempfile
 
+# Load greenlet before PyTorch/ONNX Runtime in Windows test sessions to avoid static TLS exhaustion
+try:
+    import greenlet as _greenlet  # noqa: F401
+except ImportError:
+    pass
+
 # CRITICAL: Set isolated temp DB env vars BEFORE importing any `app.*` module!
 _TEST_TMP_DIR = tempfile.mkdtemp(prefix="heal6_pytest_")
 _ISOLATED_DB_FILE = os.path.join(_TEST_TMP_DIR, "test_heal6_isolated.db").replace("\\", "/")

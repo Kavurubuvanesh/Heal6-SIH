@@ -55,5 +55,19 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     existing = _existing_tables()
+    if "mobile_reports" in existing:
+        rep_cols = _existing_columns("mobile_reports")
+        to_drop = [c for c in ("consent_version", "consent_accepted_at") if c in rep_cols]
+        if to_drop:
+            with op.batch_alter_table("mobile_reports") as batch_op:
+                for col in to_drop:
+                    batch_op.drop_column(col)
+
+    if "users" in existing:
+        user_cols = _existing_columns("users")
+        if "tokens_invalidated_before" in user_cols:
+            with op.batch_alter_table("users") as batch_op:
+                batch_op.drop_column("tokens_invalidated_before")
+
     if "revoked_tokens" in existing:
         op.drop_table("revoked_tokens")

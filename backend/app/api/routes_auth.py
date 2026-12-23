@@ -7,9 +7,11 @@ Heal6 Authentication, Access Management, Consent & Audit Routes
 """
 
 import hmac
+import sqlite3
 from fastapi import APIRouter, HTTPException, Depends, Header, Request, status
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
+from sqlalchemy.exc import IntegrityError as SAIntegrityError
 from typing import Optional, Dict, Any
 from datetime import datetime, timedelta, timezone
 
@@ -21,10 +23,13 @@ from app.core.security import (
     extract_bearer_token,
     revoke_token_sync,
     get_current_doctor,
+    require_doctor_roles,
+    ensure_seeded_staff_in_db_sync,
     VERIFIED_STAFF_REGISTRY,
 )
 from app.core.patient_auth import get_current_patient_id
 from app.core.config import settings
+from app.core.event_bus import event_bus
 from app.core.rate_limit import _client_ip, rate_limiter
 from app.db.patient_db import (
     record_audit_event,
@@ -63,6 +68,9 @@ class DoctorProfile(BaseModel):
     name: str
     email: str
     role: str
+    clinic_id: str = "default-clinic"
+    clinic_role: str = "attending"
+    is_active: bool = True
     department: str
     license: Optional[str] = None
     facility: Optional[str] = None
@@ -94,9 +102,13 @@ def _sync_persisted_doctors_from_db():
                     "email": email_key,
                     "password_hash": r["password_hash"] or "",
                     "role": role_val,
+                    "clinic_id": (r["clinic_id"] if "clinic_id" in keys else "") or "default-clinic",
+                    "clinic_role": (r["clinic_role"] if "clinic_role" in keys else "") or "attending",
+                    "is_active": bool(int(r["is_active"])) if ("is_active" in keys and r["is_active"] is not None) else True,
                     "department": dept_val,
                     "license": lic_val,
                     "facility": fac_val,
+                    "tokens_invalidated_before": (r["tokens_invalidated_before"] if "tokens_invalidated_before" in keys else "") or "",
                 }
     except Exception:
         pass
@@ -112,9 +124,8 @@ async def register_doctor(payload: DoctorRegisterRequest, request: Request):
     await run_in_threadpool(init_patient_db)
     await run_in_threadpool(_sync_persisted_doctors_from_db)
 
-    expected_invite = (settings.DOCTOR_INVITE_CODE or "").strip()
-    supplied_invite = (payload.invite_code or "").strip()
-    if not expected_invite or not supplied_invite or not hmac.compare_digest(supplied_invite, expected_invite):
+    invite_match = settings.resolve_invite_code(payload.invite_code or "")
+    if not invite_match:
         await run_in_threadpool(
             record_audit_event,
             "anonymous", payload.email.strip().lower(), payload.name.strip(),
@@ -125,6 +136,7 @@ async def register_doctor(payload: DoctorRegisterRequest, request: Request):
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Valid clinic administrator invitation code is required to register a clinician account."
         )
+    clinic_id, clinic_role = invite_match
 
     email_clean = payload.email.strip().lower()
     name_clean = payload.name.strip()
@@ -154,30 +166,46 @@ async def register_doctor(payload: DoctorRegisterRequest, request: Request):
 
     pw_hash = await run_in_threadpool(hash_password, payload.password)
     now_iso = datetime.now(timezone.utc).isoformat()
-    role_val = "Attending Podiatric & DFU Specialist"
+    role_val = (
+        "Clinic Administrator"
+        if clinic_role == "clinic_admin"
+        else ("Triage & Wound Nurse" if clinic_role == "triage_nurse" else "Attending Podiatric & DFU Specialist")
+    )
     dept = (payload.department or "").strip() or "Endocrinology & Diabetic Foot Unit"
     fac = (payload.facility or "").strip() or "Heal6 Podiatric & Limb Preservation Center"
 
-    await run_in_threadpool(
-        execute,
-        "INSERT INTO users(email, name, password_hash, auth_provider, role, department, license, facility, created_at) VALUES(?, ?, ?, 'doctor', ?, ?, ?, ?, ?)",
-        (email_clean, name_clean, pw_hash, role_val, dept, license_clean, fac, now_iso)
-    )
+    try:
+        await run_in_threadpool(
+            execute,
+            "INSERT INTO users(email, name, password_hash, auth_provider, role, department, license, facility, clinic_id, clinic_role, is_active, created_at) VALUES(?, ?, ?, 'doctor', ?, ?, ?, ?, ?, ?, 1, ?)",
+            (email_clean, name_clean, pw_hash, role_val, dept, license_clean, fac, clinic_id, clinic_role, now_iso)
+        )
+    except (sqlite3.IntegrityError, SAIntegrityError):
+        raise HTTPException(
+            status_code=400,
+            detail="An account with this email already exists. Please sign in or use a different clinical email.",
+        )
 
     VERIFIED_STAFF_REGISTRY[email_clean] = {
         "name": name_clean,
         "email": email_clean,
         "password_hash": pw_hash,
         "role": role_val,
+        "clinic_id": clinic_id,
+        "clinic_role": clinic_role,
+        "is_active": True,
         "department": dept,
         "license": license_clean,
-        "facility": fac
+        "facility": fac,
+        "tokens_invalidated_before": "",
     }
 
     token_data = {
         "sub": email_clean,
         "name": name_clean,
-        "role": "Attending Podiatric & DFU Specialist",
+        "role": role_val,
+        "clinic_id": clinic_id,
+        "clinic_role": clinic_role,
         "department": dept,
         "license": license_clean
     }
@@ -190,7 +218,8 @@ async def register_doctor(payload: DoctorRegisterRequest, request: Request):
         record_audit_event,
         "doctor", email_clean, name_clean,
         "DOCTOR_REGISTERED", "clinician", email_clean,
-        {"department": dept, "license": license_clean}, _req_ip(request),
+        {"department": dept, "license": license_clean, "clinicRole": clinic_role}, _req_ip(request),
+        clinic_id,
     )
 
     return TokenResponse(
@@ -200,7 +229,10 @@ async def register_doctor(payload: DoctorRegisterRequest, request: Request):
         doctor=DoctorProfile(
             name=name_clean,
             email=email_clean,
-            role="Attending Podiatric & DFU Specialist",
+            role=role_val,
+            clinic_id=clinic_id,
+            clinic_role=clinic_role,
+            is_active=True,
             department=dept,
             license=license_clean,
             facility=fac
@@ -229,11 +261,22 @@ async def login_doctor(payload: DoctorLoginRequest, request: Request):
                 lic_label = (p_row["license"] if "license" in p_keys else "") or f"MED-IND-2026-{10000 + int(p_row['id'])}"
                 fac_label = (p_row["facility"] if "facility" in p_keys else "") or "Heal6 Podiatric & Limb Preservation Center"
 
+                is_act_row = bool(int(p_row["is_active"])) if ("is_active" in p_keys and p_row["is_active"] is not None) else True
+                if not is_act_row:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Your clinician account has been deactivated by your clinic administrator."
+                    )
+                c_id_row = (p_row["clinic_id"] if "clinic_id" in p_keys else "") or "default-clinic"
+                c_role_row = (p_row["clinic_role"] if "clinic_role" in p_keys else "") or "attending"
                 VERIFIED_STAFF_REGISTRY[email_clean] = {
                     "name": p_row["name"],
                     "email": email_clean,
                     "password_hash": p_row["password_hash"],
                     "role": role_label,
+                    "clinic_id": c_id_row,
+                    "clinic_role": c_role_row,
+                    "is_active": True,
                     "department": dept_label,
                     "license": lic_label,
                     "facility": fac_label
@@ -244,6 +287,8 @@ async def login_doctor(payload: DoctorLoginRequest, request: Request):
                     'email': p_row['email'],
                     'name': p_row['name'],
                     'role': role_label,
+                    'clinic_id': c_id_row,
+                    'clinic_role': c_role_row,
                     'department': dept_label,
                     'license': lic_label
                 }
@@ -251,7 +296,7 @@ async def login_doctor(payload: DoctorLoginRequest, request: Request):
                 await run_in_threadpool(
                     record_audit_event,
                     "doctor", email_clean, p_row["name"],
-                    "DOCTOR_LOGIN_SUCCESS", "session", email_clean, {}, _req_ip(request),
+                    "DOCTOR_LOGIN_SUCCESS", "session", email_clean, {}, _req_ip(request), c_id_row,
                 )
                 return TokenResponse(
                     access_token=p_token,
@@ -261,6 +306,9 @@ async def login_doctor(payload: DoctorLoginRequest, request: Request):
                         name=p_row["name"],
                         email=p_row["email"],
                         role=role_label,
+                        clinic_id=c_id_row,
+                        clinic_role=c_role_row,
+                        is_active=True,
                         department=dept_label,
                         license=lic_label,
                         facility=fac_label
@@ -283,6 +331,11 @@ async def login_doctor(payload: DoctorLoginRequest, request: Request):
         )
 
     staff = VERIFIED_STAFF_REGISTRY[email_clean]
+    if not staff.get("is_active", True):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your clinician account has been deactivated by your clinic administrator."
+        )
     is_valid = await run_in_threadpool(verify_password, payload.password, staff["password_hash"])
 
     if not is_valid:
@@ -298,11 +351,15 @@ async def login_doctor(payload: DoctorLoginRequest, request: Request):
         )
 
     dept = payload.department or staff["department"]
+    c_id = staff.get("clinic_id") or "default-clinic"
+    c_role = staff.get("clinic_role") or "attending"
 
     token_data = {
         "sub": staff["email"],
         "name": staff["name"],
         "role": staff["role"],
+        "clinic_id": c_id,
+        "clinic_role": c_role,
         "department": dept,
         "license": staff.get("license", "")
     }
@@ -315,7 +372,7 @@ async def login_doctor(payload: DoctorLoginRequest, request: Request):
     await run_in_threadpool(
         record_audit_event,
         "doctor", staff["email"], staff["name"],
-        "DOCTOR_LOGIN_SUCCESS", "session", staff["email"], {"department": dept}, _req_ip(request),
+        "DOCTOR_LOGIN_SUCCESS", "session", staff["email"], {"department": dept}, _req_ip(request), c_id,
     )
 
     return TokenResponse(
@@ -326,6 +383,9 @@ async def login_doctor(payload: DoctorLoginRequest, request: Request):
             name=staff["name"],
             email=staff["email"],
             role=staff["role"],
+            clinic_id=c_id,
+            clinic_role=c_role,
+            is_active=True,
             department=dept,
             license=staff.get("license"),
             facility=staff.get("facility")
@@ -346,12 +406,18 @@ async def get_doctor_profile(doctor: Dict[str, Any] = Depends(get_current_doctor
 @router.get("/staff-directory", summary="List Available Verified Clinical Staff Profiles")
 async def get_staff_directory(doctor: Dict[str, Any] = Depends(get_current_doctor)):
     await run_in_threadpool(_sync_persisted_doctors_from_db)
+    caller_clinic = doctor.get("clinic_id") or "default-clinic"
     roster = []
     for staff in VERIFIED_STAFF_REGISTRY.values():
+        if (staff.get("clinic_id") or "default-clinic") != caller_clinic:
+            continue
         roster.append({
             "name": staff["name"],
             "email": staff["email"],
             "role": staff["role"],
+            "clinicId": staff.get("clinic_id") or "default-clinic",
+            "clinicRole": staff.get("clinic_role") or "attending",
+            "isActive": bool(staff.get("is_active", True)),
             "department": staff["department"],
             "license": staff.get("license"),
             "facility": staff.get("facility")
@@ -359,10 +425,132 @@ async def get_staff_directory(doctor: Dict[str, Any] = Depends(get_current_docto
     return {"staff": roster}
 
 
+class ClinicStaffUpdatePayload(BaseModel):
+    clinicRole: Optional[str] = None  # clinic_admin | attending | triage_nurse
+    isActive: Optional[bool] = None
+
+
+@router.get("/clinic-staff", summary="List Clinic Staff & RBAC Roles (Clinic Admin Only)")
+async def list_clinic_staff(doctor: Dict[str, Any] = Depends(require_doctor_roles("clinic_admin"))):
+    from app.db.patient_db import fetchall, init_patient_db
+    await run_in_threadpool(init_patient_db)
+    await run_in_threadpool(ensure_seeded_staff_in_db_sync)
+    caller_clinic = doctor.get("clinic_id") or "default-clinic"
+    rows = await run_in_threadpool(
+        fetchall,
+        "SELECT id, email, name, role, department, license, facility, clinic_id, clinic_role, is_active, created_at FROM users WHERE auth_provider = 'doctor' AND clinic_id = ? ORDER BY id ASC",
+        (caller_clinic,),
+    )
+    staff_list = [
+        {
+            "id": r["id"],
+            "email": r["email"],
+            "name": r["name"],
+            "role": r["role"],
+            "department": r["department"],
+            "license": r["license"],
+            "facility": r["facility"],
+            "clinicId": r["clinic_id"],
+            "clinicRole": r["clinic_role"] or "attending",
+            "isActive": bool(int(r["is_active"])) if r["is_active"] is not None else True,
+            "createdAt": r["created_at"],
+        }
+        for r in rows
+    ]
+    return {"success": True, "clinicId": caller_clinic, "staff": staff_list}
+
+
+@router.patch("/clinic-staff/{staff_email}", summary="Update Clinician Role or Activation State (Clinic Admin Only)")
+async def update_clinic_staff(
+    staff_email: str,
+    payload: ClinicStaffUpdatePayload,
+    request: Request,
+    doctor: Dict[str, Any] = Depends(require_doctor_roles("clinic_admin")),
+):
+    from app.db.patient_db import execute, fetchone, init_patient_db
+    await run_in_threadpool(init_patient_db)
+    await run_in_threadpool(ensure_seeded_staff_in_db_sync)
+    target_email = (staff_email or "").strip().lower()
+    caller_clinic = doctor.get("clinic_id") or "default-clinic"
+
+    row = await run_in_threadpool(
+        fetchone,
+        "SELECT id, email, name, clinic_id, clinic_role, is_active FROM users WHERE LOWER(TRIM(email)) = ? AND auth_provider = 'doctor' LIMIT 1",
+        (target_email,),
+    )
+    if not row or (row["clinic_id"] or "default-clinic") != caller_clinic:
+        raise HTTPException(status_code=404, detail="Clinician not found in your clinic.")
+
+    caller_email = str(doctor.get("email") or "").strip().lower()
+    if payload.isActive is False and target_email == caller_email:
+        raise HTTPException(status_code=400, detail="You cannot deactivate your own active administrator account.")
+
+    current_role = str(row["clinic_role"] or "attending").strip()
+    next_role = current_role
+    if payload.clinicRole is not None:
+        clean_role = payload.clinicRole.strip()
+        if clean_role not in ("clinic_admin", "attending", "triage_nurse"):
+            raise HTTPException(status_code=400, detail="clinicRole must be 'clinic_admin', 'attending', or 'triage_nurse'.")
+        next_role = clean_role
+
+    current_active = bool(int(row["is_active"])) if row["is_active"] is not None else True
+    next_active = current_active
+    if payload.isActive is not None:
+        next_active = bool(payload.isActive)
+
+    if target_email == caller_email and next_role != "clinic_admin":
+        raise HTTPException(
+            status_code=400,
+            detail="You cannot demote your own active clinic administrator role.",
+        )
+
+    if current_role == "clinic_admin" and current_active and (next_role != "clinic_admin" or not next_active):
+        other_admin_row = await run_in_threadpool(
+            fetchone,
+            "SELECT COUNT(*) AS cnt FROM users WHERE auth_provider = 'doctor' AND clinic_id = ? AND clinic_role = 'clinic_admin' AND COALESCE(is_active, 1) = 1 AND LOWER(TRIM(email)) != ?",
+            (caller_clinic, target_email),
+        )
+        if int((other_admin_row["cnt"] if other_admin_row else 0) or 0) < 1:
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot demote or deactivate the clinic's last active administrator.",
+            )
+
+    inv_ts = None
+    if not next_active:
+        inv_ts = (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat()
+        await run_in_threadpool(
+            execute,
+            "UPDATE users SET clinic_role = ?, is_active = 0, tokens_invalidated_before = ? WHERE id = ?",
+            (next_role, inv_ts, row["id"]),
+        )
+    else:
+        await run_in_threadpool(
+            execute,
+            "UPDATE users SET clinic_role = ?, is_active = 1 WHERE id = ?",
+            (next_role, row["id"]),
+        )
+
+    if target_email in VERIFIED_STAFF_REGISTRY:
+        VERIFIED_STAFF_REGISTRY[target_email]["clinic_role"] = next_role
+        VERIFIED_STAFF_REGISTRY[target_email]["is_active"] = next_active
+        if inv_ts:
+            VERIFIED_STAFF_REGISTRY[target_email]["tokens_invalidated_before"] = inv_ts
+
+    await run_in_threadpool(
+        record_audit_event,
+        "doctor", doctor["email"], doctor["name"],
+        "CLINIC_STAFF_UPDATED", "clinician", target_email,
+        {"clinicRole": next_role, "isActive": next_active}, _req_ip(request), caller_clinic,
+    )
+    return {"success": True, "email": target_email, "clinicRole": next_role, "isActive": next_active}
+
+
 @router.get("/audit-logs", summary="Inspect Clinical Security Audit Trail (Clinician Only)")
-async def get_audit_logs(limit: int = 100, doctor: Dict[str, Any] = Depends(get_current_doctor)):
-    events = await run_in_threadpool(list_audit_events, limit)
-    return {"success": True, "count": len(events), "events": events}
+async def get_audit_logs(limit: int = 100, doctor: Dict[str, Any] = Depends(require_doctor_roles("clinic_admin", "attending"))):
+    caller_clinic = doctor.get("clinic_id") or "default-clinic"
+    events = await run_in_threadpool(list_audit_events, limit, caller_clinic)
+    return {"success": True, "clinicId": caller_clinic, "count": len(events), "events": events}
 
 
 # --- Mobile Patient Authentication, Consent & Account Deletion Endpoints ---
@@ -409,11 +597,14 @@ async def register_patient(body: RegisterRequest, request: Request):
     now = datetime.now(timezone.utc).isoformat()
     name = body.name.strip() if body.name and body.name.strip() else email_clean.split('@')[0].capitalize()
     pw_hash = await run_in_threadpool(hash_password, body.password)
-    user_id = await run_in_threadpool(
-        execute,
-        'INSERT INTO users(email, name, password_hash, auth_provider, consent_accepted_at, created_at) VALUES(?, ?, ?, ?, ?, ?)',
-        (email_clean, name, pw_hash, 'email', now, now)
-    )
+    try:
+        user_id = await run_in_threadpool(
+            execute,
+            'INSERT INTO users(email, name, password_hash, auth_provider, consent_accepted_at, created_at) VALUES(?, ?, ?, ?, ?, ?)',
+            (email_clean, name, pw_hash, 'email', now, now)
+        )
+    except (sqlite3.IntegrityError, SAIntegrityError):
+        raise HTTPException(status_code=400, detail="An account with this email already exists. Please sign in.")
     await run_in_threadpool(
         execute,
         'INSERT OR IGNORE INTO profiles(user_id, name, updated_at) VALUES(?, ?, ?)',
@@ -556,11 +747,19 @@ async def google_login(body: GoogleLoginRequest, request: Request):
                 status_code=400,
                 detail='You must review and accept the Privacy Policy and Screening Consent to create an account.',
             )
-        user_id = await run_in_threadpool(
-            execute,
-            'INSERT INTO users(email, name, auth_provider, google_sub, consent_accepted_at, created_at) VALUES(?, ?, ?, ?, ?, ?)',
-            (email_lower, name, 'google', sub, now, now)
-        )
+        try:
+            user_id = await run_in_threadpool(
+                execute,
+                'INSERT INTO users(email, name, auth_provider, google_sub, consent_accepted_at, created_at) VALUES(?, ?, ?, ?, ?, ?)',
+                (email_lower, name, 'google', sub, now, now)
+            )
+        except (sqlite3.IntegrityError, SAIntegrityError):
+            existing_row = await run_in_threadpool(fetchone, 'SELECT * FROM users WHERE LOWER(email) = ? OR google_sub = ? LIMIT 1', (email_lower, sub))
+            if not existing_row:
+                raise HTTPException(status_code=409, detail='Account registration conflict; please retry.')
+            if (existing_row['auth_provider'] or '').strip().lower() == 'doctor':
+                raise HTTPException(status_code=403, detail='This email belongs to a clinician account. Please sign in through the Doctor Portal.')
+            user_id = existing_row['id']
     await run_in_threadpool(
         execute,
         'INSERT OR IGNORE INTO profiles(user_id, name, updated_at) VALUES(?, ?, ?)',
@@ -612,6 +811,7 @@ async def request_password_reset(body: PasswordResetRequestBody, request: Reques
     from app.db.patient_db import init_patient_db, execute, fetchone
 
     await run_in_threadpool(init_patient_db)
+    await run_in_threadpool(ensure_seeded_staff_in_db_sync)
     email_clean = (body.email or "").strip().lower()
     if not email_clean or "@" not in email_clean:
         raise HTTPException(status_code=400, detail="Please enter a valid email address.")
@@ -684,16 +884,16 @@ async def request_password_reset(body: PasswordResetRequestBody, request: Reques
     }
 
 
-_RESET_CODE_ATTEMPTS: Dict[int, int] = {}
 _MAX_RESET_CODE_ATTEMPTS = 5
 
 
 @router.post('/password-reset-confirm', summary="Confirm Mobile Patient Password Reset")
 async def confirm_password_reset(body: PasswordResetConfirmBody, request: Request):
     import hashlib
-    from app.db.patient_db import init_patient_db, execute, fetchone
+    from app.db.patient_db import init_patient_db, execute, execute_rowcount, fetchone
 
     await run_in_threadpool(init_patient_db)
+    await run_in_threadpool(ensure_seeded_staff_in_db_sync)
     email_clean = (body.email or "").strip().lower()
     code_clean = (body.code or "").strip()
     if not email_clean or "@" not in email_clean:
@@ -721,26 +921,21 @@ async def confirm_password_reset(body: PasswordResetConfirmBody, request: Reques
 
     if exp_dt < now_dt:
         await run_in_threadpool(execute, "UPDATE password_reset_codes SET used = 1 WHERE id = ?", (rec["id"],))
-        _RESET_CODE_ATTEMPTS.pop(rec["id"], None)
         raise HTTPException(status_code=400, detail="This verification code has expired. Please request a new code.")
 
+    rec_id = int(rec["id"])
     expected_hash = hashlib.sha256(f"{email_clean}:{code_clean}".encode("utf-8")).hexdigest()
     if not hmac.compare_digest(expected_hash, rec["code_hash"]):
-        rec_id = int(rec["id"])
-        attempts = _RESET_CODE_ATTEMPTS.get(rec_id, 0) + 1
-        _RESET_CODE_ATTEMPTS[rec_id] = attempts
+        code_ok, code_retry = await rate_limiter.check_async(f"pwd_code_fail:{rec_id}", _MAX_RESET_CODE_ATTEMPTS - 1, 900)
         rl_ok, rl_retry = await rate_limiter.check_async(f"pwd_conf_fail:{email_clean}", _MAX_RESET_CODE_ATTEMPTS, 900)
-        if attempts >= _MAX_RESET_CODE_ATTEMPTS or not rl_ok:
+        if not code_ok or not rl_ok:
             await run_in_threadpool(execute, "UPDATE password_reset_codes SET used = 1 WHERE id = ?", (rec_id,))
-            _RESET_CODE_ATTEMPTS.pop(rec_id, None)
             raise HTTPException(
                 status_code=429,
                 detail="Too many incorrect verification attempts. This reset code has been locked; please request a new code.",
-                headers={"Retry-After": str(max(1, rl_retry or 900))},
+                headers={"Retry-After": str(max(1, code_retry or rl_retry or 900))},
             )
         raise HTTPException(status_code=400, detail="Invalid verification code. Please check the 6 digits and try again.")
-
-    _RESET_CODE_ATTEMPTS.pop(int(rec["id"]), None)
 
     user_row = await run_in_threadpool(
         fetchone,
@@ -750,6 +945,14 @@ async def confirm_password_reset(body: PasswordResetConfirmBody, request: Reques
     is_doctor_acct = bool(user_row and user_row["auth_provider"] == "doctor")
     if is_doctor_acct and len(body.new_password or "") < 8:
         raise HTTPException(status_code=400, detail="Clinician password must be at least 8 characters long.")
+
+    consumed = await run_in_threadpool(
+        execute_rowcount,
+        "UPDATE password_reset_codes SET used = 1 WHERE id = ? AND used = 0",
+        (rec_id,),
+    )
+    if consumed != 1:
+        raise HTTPException(status_code=400, detail="This verification code has already been used. Please request a new code.")
 
     new_hash = await run_in_threadpool(hash_password, body.new_password)
     invalidated_iso = datetime.now(timezone.utc).isoformat()
@@ -820,13 +1023,25 @@ async def logout_session(
                     "DELETE FROM pdf_tokens WHERE report_number IN (SELECT report_number FROM mobile_reports WHERE user_id = ?)",
                     (uid,),
                 )
+                await run_in_threadpool(
+                    execute,
+                    "DELETE FROM device_push_tokens WHERE user_id = ?",
+                    (uid,),
+                )
             except (TypeError, ValueError):
                 pass
+        elif actor_id and "@" in actor_id:
+            await run_in_threadpool(
+                execute,
+                "DELETE FROM pdf_tokens WHERE LOWER(TRIM(actor_id)) = LOWER(TRIM(?))",
+                (actor_id,),
+            )
+        audit_clinic = str(payload.get("clinic_id") or "default-clinic") if actor_role == "doctor" else "default-clinic"
         await run_in_threadpool(
             record_audit_event,
             actor_role, actor_id, str(payload.get("name") or ""),
             "SESSION_LOGGED_OUT", "session", str(payload.get("jti") or ""),
-            {}, _req_ip(request),
+            {}, _req_ip(request), audit_clinic,
         )
     return {"success": True, "revoked": revoked}
 
@@ -931,6 +1146,7 @@ async def delete_patient_account(
 
     # Also cascade-delete SQLAlchemy clinical chart rows (patients -> wound_assessments -> physician_validations -> reverification_requests)
     deleted_clinical_charts = 0
+    affected_clinics = set()
     pids = summary.get("patientIdentifiers") or []
     all_lower_pids = sorted({p.strip().lower() for p in [*canonical_pids, *pids] if p and p.strip()})
     try:
@@ -940,13 +1156,22 @@ async def delete_patient_account(
                     select(Patient).where(func.lower(Patient.id).in_(all_lower_pids))
                 )
                 for pat_obj in res.scalars().all():
+                    affected_clinics.add(str(getattr(pat_obj, "clinic_id", None) or "default-clinic").strip() or "default-clinic")
                     await session.delete(pat_obj)
                     deleted_clinical_charts += 1
                 await session.commit()
     except Exception as sa_del_err:
         print(f"⚠️ [ACCOUNT DELETE] Clinical chart cascade notice: {sa_del_err}")
 
+    if not affected_clinics:
+        affected_clinics.add("default-clinic")
     summary["deletedClinicalCharts"] = deleted_clinical_charts
+    deleted_pids = sorted({p for p in [*canonical_pids, *pids] if p})
+    try:
+        for cid in affected_clinics:
+            await event_bus.broadcast_patient_deleted(deleted_pids, clinic_id=cid)
+    except Exception:
+        pass
     await run_in_threadpool(
         record_audit_event,
         "patient", f"deleted-user-{user_id}", "",
@@ -958,6 +1183,7 @@ async def delete_patient_account(
             "deletedClinicalCharts": deleted_clinical_charts,
         },
         _req_ip(request),
+        sorted(affected_clinics)[0],
     )
     return {
         "success": True,

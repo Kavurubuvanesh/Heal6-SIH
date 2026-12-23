@@ -15,13 +15,37 @@ export default defineConfig({
   build: {
     rollupOptions: {
       output: {
-        manualChunks: {
-          'vendor-react': ['react', 'react-dom'],
-          'vendor-motion': ['framer-motion'],
-          'vendor-icons': ['lucide-react', 'clsx', 'tailwind-merge']
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return
+          if (
+            id.includes('/react/') ||
+            id.includes('\\react\\') ||
+            id.includes('/react-dom/') ||
+            id.includes('\\react-dom\\') ||
+            id.includes('/scheduler/') ||
+            id.includes('\\scheduler\\')
+          ) {
+            return 'vendor-react'
+          }
+          if (id.includes('/three/') || id.includes('\\three\\')) {
+            return 'vendor-three'
+          }
+          if (id.includes('/framer-motion/') || id.includes('\\framer-motion\\')) {
+            return 'vendor-motion'
+          }
+          if (
+            id.includes('/lucide-react/') ||
+            id.includes('\\lucide-react\\') ||
+            id.includes('/clsx/') ||
+            id.includes('\\clsx\\') ||
+            id.includes('/tailwind-merge/') ||
+            id.includes('\\tailwind-merge\\')
+          ) {
+            return 'vendor-icons'
+          }
         }
       }
     },
-    chunkSizeWarningLimit: 600
+    chunkSizeWarningLimit: 550
   }
 })

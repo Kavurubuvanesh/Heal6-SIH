@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { AppStorage, Language } from '../services/appStorage';
 import { OfflineStorage } from '../services/offlineStorage';
 import { UserProfile } from '../types/profile.types';
@@ -15,6 +15,7 @@ interface AppContextValue {
   symptomFlags: Record<string, boolean>;
   setSymptomFlags: (flags: Record<string, boolean>) => void;
   toggleSymptomFlag: (key: string) => void;
+  resetSymptomFlags: () => void;
 }
 
 const AppContext = createContext<AppContextValue | undefined>(undefined);
@@ -32,6 +33,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     tingling: false,
   });
 
+  const profileEmailRef = useRef<string | null>(null);
+  profileEmailRef.current = profile?.email || null;
+
   useEffect(() => {
     Promise.all([AppStorage.getLanguage(), AppStorage.getProfile()]).then(([lang, localProfile]) => {
       setLanguageState(lang);
@@ -39,12 +43,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   }, []);
 
-  const setLanguage = async (value: Language) => {
+  const setLanguage = useCallback(async (value: Language) => {
     setLanguageState(value);
     await AppStorage.setLanguage(value);
-  };
+  }, []);
 
-  const refreshProfile = async () => {
+  const refreshProfile = useCallback(async () => {
     const local = await AppStorage.getProfile();
     try {
       const remote = await AuthService.getProfile();
@@ -55,13 +59,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     } catch {}
     setProfileState(local);
-  };
+  }, []);
 
-  const signOut = async () => {
-    const prevEmail = profile?.email || null;
+  const signOut = useCallback(async () => {
+    const prevEmail = profileEmailRef.current;
     await AppStorage.clearAuth();
     await Promise.all([
       OfflineStorage.clearUserAssessments(prevEmail).catch(() => {}),
+      OfflineStorage.clearUserAssessments('guest').catch(() => {}),
       clearCachedClinicalPdfs().catch(() => {}),
     ]);
     setProfileState(null);
@@ -74,18 +79,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       numbness: false,
       tingling: false,
     });
-  };
+  }, []);
 
-  const toggleSymptomFlag = (key: string) => {
+  const toggleSymptomFlag = useCallback((key: string) => {
     setSymptomFlagsState((prev) => ({
       ...prev,
       [key]: !prev[key],
     }));
-  };
+  }, []);
 
-  const setSymptomFlags = (flags: Record<string, boolean>) => {
+  const setSymptomFlags = useCallback((flags: Record<string, boolean>) => {
     setSymptomFlagsState(flags);
-  };
+  }, []);
+
+  const resetSymptomFlags = useCallback(() => {
+    setSymptomFlagsState({
+      ulcer: false,
+      redness: false,
+      swelling: false,
+      warmth: false,
+      pain: false,
+      numbness: false,
+      tingling: false,
+    });
+  }, []);
 
   const value = useMemo(
     () => ({
@@ -98,8 +115,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       symptomFlags,
       setSymptomFlags,
       toggleSymptomFlag,
+      resetSymptomFlags,
     }),
-    [language, profile, symptomFlags]
+    [language, setLanguage, profile, refreshProfile, signOut, symptomFlags, setSymptomFlags, toggleSymptomFlag, resetSymptomFlags]
   );
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;
 };

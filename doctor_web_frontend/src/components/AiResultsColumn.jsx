@@ -26,6 +26,8 @@ export default function AiResultsColumn({
   patient,
   sinbadScore = 0,
   woundArea = 0,
+  majorAxisCm = 0,
+  minorAxisCm = 0,
   arucoScale = 42,
   infectionRisk = 0,
   convnextConfidence = 0,
@@ -36,7 +38,9 @@ export default function AiResultsColumn({
   siteHindfoot = false,
   ischemia = false,
   neuropathy = false,
+  hasInfection = false,
   depthDeep = false,
+  arucoDetected = null,
   isAnalyzing = false,
   hasAnalyzed = false,
   onGenerateReport,
@@ -76,9 +80,12 @@ export default function AiResultsColumn({
   const circumference = 2 * Math.PI * radius
   const strokeDashoffset = circumference - (Math.min(Math.max(infectionRisk, 0), 100) / 100) * circumference
 
-  // Dynamic 6-Axis Radar Points calculation (unified >=60% bacterial cutoff)
-  const isBacterialInfected = infectionRisk >= 60
-  const isAreaSignificant = woundArea >= 1.0
+  // Dynamic 6-Axis Radar Points aligned with IWGDF SINBAD clinical rules
+  const hasWound = Number(woundArea) > 0
+  const isBacterialInfected = Boolean(hasInfection)
+  const isAreaSignificant = Boolean(hasWound && arucoDetected && Number(woundArea) >= 1.0)
+  const isSiteActive = Boolean(hasWound && siteHindfoot)
+  const isDepthActive = Boolean(hasWound && depthDeep)
 
   // Semantic radar polygon color
   const radarFill =
@@ -91,18 +98,19 @@ export default function AiResultsColumn({
     sinbadScore >= 4 ? '#f43f5e' : sinbadScore >= 2 ? '#f59e0b' : '#12464e'
 
   const radarPoints = [
-    { name: 'Sepsis', val: isBacterialInfected ? 95 : 25, active: isBacterialInfected, pt: isBacterialInfected ? '1' : '0' },
-    { name: 'Depth', val: depthDeep ? 90 : 20, active: depthDeep, pt: depthDeep ? '1' : '0' },
+    { name: 'Infection', val: isBacterialInfected ? 95 : 25, active: isBacterialInfected, pt: isBacterialInfected ? '1' : '0' },
+    { name: 'Depth', val: isDepthActive ? 90 : 20, active: isDepthActive, pt: isDepthActive ? '1' : '0' },
     { name: 'Area', val: isAreaSignificant ? 85 : 20, active: isAreaSignificant, pt: isAreaSignificant ? '1' : '0' },
     { name: 'Ischemia', val: ischemia ? 90 : 20, active: ischemia, pt: ischemia ? '1' : '0' },
-    { name: 'Site', val: siteHindfoot ? 85 : 20, active: siteHindfoot, pt: siteHindfoot ? '1' : '0' },
+    { name: 'Site', val: isSiteActive ? 85 : 20, active: isSiteActive, pt: isSiteActive ? '1' : '0' },
     { name: 'Neuro', val: neuropathy ? 95 : 20, active: neuropathy, pt: neuropathy ? '1' : '0' },
   ]
 
-  // Calculated Caliper Major & Minor Dimensions (0.0 on intact skin)
+  // True orthogonal caliper dimensions from segmentation mask (never fabricate ellipse factors)
   const numericArea = Number(woundArea) || 0
-  const majorAxis = numericArea > 0 ? (Math.sqrt(numericArea / Math.PI) * 2 * 1.22).toFixed(1) : '0.0'
-  const minorAxis = numericArea > 0 ? (Math.sqrt(numericArea / Math.PI) * 2 * 0.82).toFixed(1) : '0.0'
+  const hasRealCalipers = numericArea > 0 && Number(majorAxisCm) > 0 && Number(minorAxisCm) > 0
+  const majorAxis = numericArea <= 0 ? '0.0 cm' : (hasRealCalipers ? `${Number(majorAxisCm).toFixed(1)} cm` : 'Measure clinically')
+  const minorAxis = numericArea <= 0 ? '0.0 cm' : (hasRealCalipers ? `${Number(minorAxisCm).toFixed(1)} cm` : 'Measure clinically')
 
   if (isAnalyzing) {
     return (
@@ -261,13 +269,13 @@ export default function AiResultsColumn({
                 {woundArea} <span className="text-sm font-sans font-normal text-slate-500">cm²</span>
               </div>
               <p className="text-xs font-bold text-[#12464e] dark:text-[#aceba7] font-mono bg-[#aceba7]/15 px-2.5 py-1 rounded-lg border border-[#aceba7]/25">
-                {patient?.arucoDetected === false ? 'Uncalibrated Est.' : `${arucoScale} px/cm`}
+                {arucoDetected === false ? 'Uncalibrated Est.' : !hasAnalyzed ? 'Pending Scan' : `${arucoScale} px/cm`}
               </p>
             </div>
 
             <div className="pt-2 border-t border-slate-200/70 dark:border-white/10 text-xs text-slate-500 dark:text-slate-400 flex items-center justify-between font-mono font-semibold">
-              <span>Major: {majorAxis} cm</span>
-              <span>Minor: {minorAxis} cm</span>
+              <span>Major: {majorAxis}</span>
+              <span>Minor: {minorAxis}</span>
             </div>
           </div>
 
@@ -377,7 +385,7 @@ export default function AiResultsColumn({
       </div>
 
       {/* 3. Action CTAs */}
-      <div className="grid grid-cols-2 gap-3.5 pt-1">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pt-1">
         <button
           onClick={onGenerateReport}
           className="w-full py-3.5 px-5 rounded-2xl bg-[#12464e] hover:bg-[#12464e]/90 text-white font-bold text-sm flex items-center justify-center gap-2.5 transition-all border border-[#aceba7]/30 shadow-lg shadow-[#12464e]/20 cursor-pointer group/btn"

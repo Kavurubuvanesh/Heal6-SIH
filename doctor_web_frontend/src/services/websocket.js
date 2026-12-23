@@ -7,7 +7,11 @@
 import { API_BASE_URL, getAuthToken, notifyAuthExpired } from './api'
 
 const resolveStreamEndpoints = () => {
-  const envUrl = (import.meta.env.VITE_API_URL ?? '').trim().replace(/\/+$/, '')
+  const runtimeUrl =
+    (typeof window !== 'undefined' && window.__HEAL6_CONFIG__?.apiUrl
+      ? String(window.__HEAL6_CONFIG__.apiUrl).trim().replace(/\/+$/, '')
+      : '')
+  const envUrl = runtimeUrl || (import.meta.env.VITE_API_URL ?? '').trim().replace(/\/+$/, '')
   const envHost = (import.meta.env.VITE_API_HOST ?? '').trim()
 
   // 1. Explicit full API URL configured for hosted cloud deployment (e.g. https://api.heal6.yourdomain.com)
@@ -74,6 +78,7 @@ class TriageStreamClient {
     this.lastPingTime = 0
     this.sseAttempts = 0
     this.manuallyDisconnected = false
+    this._connectSeq = 0
 
     this.hasConnectedOnce = false
     this.listeners = {
@@ -85,6 +90,8 @@ class TriageStreamClient {
       appointment: [],
       appointmentUpdated: [],
       archived: [],
+      updated: [],
+      deleted: [],
       reconnected: [],
       status: []
     }
@@ -96,9 +103,16 @@ class TriageStreamClient {
       this.disconnect()
       return
     }
+    if (this.isConnected && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      return
+    }
+    if (this.ws && this.ws.readyState === WebSocket.CONNECTING) {
+      return
+    }
     this.manuallyDisconnected = false
     this.reconnectAttempts = 0
-    this.initWebSocket()
+    this._connectSeq += 1
+    this.initWebSocket(this._connectSeq)
   }
 
   async fetchStreamTicket(token) {
@@ -120,8 +134,8 @@ class TriageStreamClient {
     }
   }
 
-  async initWebSocket() {
-    if (this.manuallyDisconnected) return
+  async initWebSocket(seq = this._connectSeq) {
+    if (seq !== this._connectSeq || this.manuallyDisconnected) return
     const token = getAuthToken()
     if (!token) {
       this.disconnect()
@@ -133,16 +147,29 @@ class TriageStreamClient {
 
     try {
       const { ticket, authExpired } = await this.fetchStreamTicket(token)
-      if (this.manuallyDisconnected || authExpired) return
+      if (seq !== this._connectSeq || this.manuallyDisconnected || authExpired) return
       // Never leak long-lived 24h JWT into URL query strings — retry cleanly if short-lived ticket endpoint is temporarily unreachable
       if (!ticket) {
-        this.scheduleReconnect()
+        this.scheduleReconnect(seq)
         return
       }
+      if (this.ws) {
+        try { this.ws.close() } catch {}
+        this.ws = null
+      }
+      if (this.sse) {
+        try { this.sse.close() } catch {}
+        this.sse = null
+      }
       const wsUrl = `${WS_BASE_URL}?ticket=${encodeURIComponent(ticket)}`
-      this.ws = new WebSocket(wsUrl)
+      const socket = new WebSocket(wsUrl)
+      this.ws = socket
 
-      this.ws.onopen = () => {
+      socket.onopen = () => {
+        if (seq !== this._connectSeq || this.ws !== socket || this.manuallyDisconnected) {
+          try { socket.close() } catch {}
+          return
+        }
         if (this.sse) {
           this.sse.close()
           this.sse = null
@@ -160,7 +187,8 @@ class TriageStreamClient {
         console.log('⚡ [Heal6 WS] Authenticated triage stream connected via WebSocket.')
       }
 
-      this.ws.onmessage = (event) => {
+      socket.onmessage = (event) => {
+        if (this.ws !== socket) return
         try {
           const payload = JSON.parse(event.data)
           this.handleIncomingMessage(payload)
@@ -169,7 +197,8 @@ class TriageStreamClient {
         }
       }
 
-      this.ws.onclose = (ev) => {
+      socket.onclose = (ev) => {
+        if (this.ws !== socket) return
         this.cleanupHeartbeat()
         this.isConnected = false
         this.protocol = 'DISCONNECTED'
@@ -179,37 +208,59 @@ class TriageStreamClient {
           this.manuallyDisconnected = true
           return
         }
-        if (this.manuallyDisconnected) {
+        if (seq !== this._connectSeq || this.manuallyDisconnected) {
           return
         }
-        this.scheduleReconnect()
+        this.scheduleReconnect(seq)
       }
 
-      this.ws.onerror = () => {
-        this.ws?.close()
+      socket.onerror = () => {
+        socket.close()
       }
     } catch {
-      this.initSSE()
+      if (seq === this._connectSeq && !this.manuallyDisconnected) {
+        this.initSSE(seq)
+      }
     }
   }
 
-  async initSSE() {
-    if (this.manuallyDisconnected) return
+  async initSSE(seq = this._connectSeq) {
+    if (seq !== this._connectSeq || this.manuallyDisconnected) return
     const token = getAuthToken()
     if (!token) return
-    if (this.sse) this.sse.close()
+    if (this.sse) {
+      this.sse.close()
+      this.sse = null
+    }
 
     try {
       const { ticket, authExpired } = await this.fetchStreamTicket(token)
-      if (this.manuallyDisconnected || authExpired) return
+      if (seq !== this._connectSeq || this.manuallyDisconnected || authExpired) return
       if (!ticket) {
-        this.reconnectTimer = setTimeout(() => this.initWebSocket(), 4000)
+        this.reconnectAttempts = 0
+        this.sseAttempts += 1
+        const delayMs = Math.min(30000, 3000 * Math.pow(2, Math.min(4, this.sseAttempts - 1)))
+        if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
+        this.reconnectTimer = setTimeout(() => this.initWebSocket(seq), delayMs)
         return
       }
+      if (this.ws) {
+        try { this.ws.close() } catch {}
+        this.ws = null
+      }
+      if (this.sse) {
+        try { this.sse.close() } catch {}
+        this.sse = null
+      }
       const sseUrl = `${SSE_BASE_URL}?ticket=${encodeURIComponent(ticket)}`
-      this.sse = new EventSource(sseUrl)
+      const es = new EventSource(sseUrl)
+      this.sse = es
 
-      this.sse.onopen = () => {
+      es.onopen = () => {
+        if (seq !== this._connectSeq || this.sse !== es || this.manuallyDisconnected) {
+          try { es.close() } catch {}
+          return
+        }
         const wasReconnect = this.hasConnectedOnce
         this.hasConnectedOnce = true
         this.isConnected = true
@@ -222,7 +273,8 @@ class TriageStreamClient {
         console.log('📡 [Heal6 SSE] Authenticated triage stream connected via SSE.')
       }
 
-      this.sse.onmessage = (event) => {
+      es.onmessage = (event) => {
+        if (this.sse !== es) return
         try {
           const payload = JSON.parse(event.data)
           this.handleIncomingMessage(payload)
@@ -231,20 +283,19 @@ class TriageStreamClient {
         }
       }
 
-      this.sse.onerror = () => {
+      es.onerror = () => {
+        if (this.sse !== es) return
         this.isConnected = false
         this.protocol = 'DISCONNECTED'
         this.notifyStatus()
-        if (this.sse) {
-          this.sse.close()
-          this.sse = null
-        }
-        if (this.manuallyDisconnected || !getAuthToken()) return
+        es.close()
+        this.sse = null
+        if (seq !== this._connectSeq || this.manuallyDisconnected || !getAuthToken()) return
         this.reconnectAttempts = 0
         this.sseAttempts += 1
         const delayMs = Math.min(30000, 3000 * Math.pow(2, Math.min(4, this.sseAttempts - 1)))
         if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
-        this.reconnectTimer = setTimeout(() => this.initWebSocket(), delayMs)
+        this.reconnectTimer = setTimeout(() => this.initWebSocket(seq), delayMs)
       }
     } catch (e) {
       console.error('[Heal6 SSE] Failed to initialize SSE fallback:', e)
@@ -282,6 +333,10 @@ class TriageStreamClient {
       this.listeners.appointmentUpdated.forEach(fn => fn(data))
     } else if (type === 'PATIENT_ARCHIVED') {
       this.listeners.archived.forEach(fn => fn(data))
+    } else if (type === 'PATIENT_UPDATED') {
+      this.listeners.updated.forEach(fn => fn(data))
+    } else if (type === 'PATIENT_DELETED') {
+      this.listeners.deleted.forEach(fn => fn(data))
     }
   }
 
@@ -311,18 +366,18 @@ class TriageStreamClient {
     }
   }
 
-  scheduleReconnect() {
-    if (this.manuallyDisconnected || !getAuthToken()) return
+  scheduleReconnect(seq = this._connectSeq) {
+    if (seq !== this._connectSeq || this.manuallyDisconnected || !getAuthToken()) return
     this.reconnectAttempts++
     if (this.reconnectAttempts > 3) {
-      this.initSSE()
+      this.initSSE(seq)
       return
     }
 
     const delay = Math.min(1000 * Math.pow(1.5, this.reconnectAttempts), this.maxReconnectDelay)
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
     this.reconnectTimer = setTimeout(() => {
-      this.initWebSocket()
+      this.initWebSocket(seq)
     }, delay)
   }
 
@@ -346,6 +401,7 @@ class TriageStreamClient {
   }
 
   disconnect() {
+    this._connectSeq += 1
     this.manuallyDisconnected = true
     this.cleanupHeartbeat()
     if (this.reconnectTimer) {

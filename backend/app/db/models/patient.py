@@ -6,14 +6,15 @@ from app.db.base import Base, TimestampMixin
 class Patient(Base, TimestampMixin):
     __tablename__ = "patients"
 
-    id: Mapped[str] = mapped_column(String(32), primary_key=True, index=True)
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, index=True)
     name: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
-    age: Mapped[int] = mapped_column(Integer, nullable=False)
-    gender: Mapped[str] = mapped_column(String(32), nullable=False)
-    diabetes_type: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
-    hba1c: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    age: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    gender: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    diabetes_type: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    hba1c: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     
-    # Active Triage Status Flags
+    # Multi-tenant clinic isolation & active triage status flags
+    clinic_id: Mapped[str] = mapped_column(String(64), default="default-clinic", index=True)
     reverification_requested: Mapped[bool] = mapped_column(Boolean, default=False)
     patient_notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     is_archived: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -29,6 +30,7 @@ class Patient(Base, TimestampMixin):
     def to_dict(self) -> dict:
         return {
             "id": self.id,
+            "clinicId": self.clinic_id or "default-clinic",
             "name": self.name,
             "age": self.age,
             "gender": self.gender,

@@ -17,15 +17,32 @@ import {
   X
 } from 'lucide-react'
 import { generateClinicalScribeNote } from '../services/api'
+import { FluidModal, FluidTabs } from './fluid'
+
+function formatSiteDisplay(loc) {
+  if (!loc) return 'Plantar Foot'
+  const raw = String(loc).replace(/_/g, ' ').trim()
+  const lower = raw.toLowerCase()
+  if (!raw || lower === 'none' || lower === 'n/a') return 'Plantar Foot'
+  if (lower === 'forefoot') return 'Plantar Forefoot'
+  if (lower === 'hindfoot') return 'Plantar Hindfoot'
+  if (lower === 'midfoot') return 'Midfoot Arch'
+  return raw
+    .split(/\s+/)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ')
+}
 
 export default function ClinicalRAGScribeModal({
   isOpen,
   onClose,
-  activePatient
+  activePatient,
+  onApplyToChartNotes
 }) {
   const [activeTab, setActiveTab] = useState('soap') // 'soap' | 'orders'
   const [loading, setLoading] = useState(false)
   const [copied, setCopied] = useState(false)
+  const [appliedToChart, setAppliedToChart] = useState(false)
   const [scribeData, setScribeData] = useState(null)
   const [errorMsg, setErrorMsg] = useState('')
   const [showCitations, setShowCitations] = useState(false)
@@ -77,6 +94,19 @@ export default function ClinicalRAGScribeModal({
       )
     } finally {
       setLoading(false)
+    }
+  }
+
+  function handleSaveToChart() {
+    if (!scribeData || typeof onApplyToChartNotes !== 'function') return
+    const composed = [
+      draftSoap.assessment?.trim(),
+      draftSoap.plan?.trim()
+    ].filter(Boolean).join('\n\n')
+    if (composed) {
+      onApplyToChartNotes(composed)
+      setAppliedToChart(true)
+      setTimeout(() => setAppliedToChart(false), 2500)
     }
   }
 
@@ -172,22 +202,11 @@ ${citationsMd}`
     URL.revokeObjectURL(url)
   }
 
-  useEffect(() => {
-    if (!isOpen) return
-    const onKeyDown = (e) => {
-      if (e.key === 'Escape') onClose?.()
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [isOpen, onClose])
-
-  if (!isOpen) return null
-
   const p = activePatient || {}
   const citations = scribeData?.guideline_citations || []
   const orders = scribeData?.recommended_orders || {}
 
-  const displayLocation = p.locationLabel || p.wound_location || 'Plantar Foot'
+  const displayLocation = formatSiteDisplay(p.locationLabel || p.wound_location || 'Plantar Foot')
   const displayArea = Number(p.woundAreaCm2 ?? p.area_cm2 ?? 0).toFixed(2)
   const rawDepthMm =
     p.depthMetrology?.max_depth_mm ??
@@ -209,373 +228,454 @@ ${citationsMd}`
     ? `${Number(rawVolMm3).toFixed(1)} mm³`
     : '--'
 
+  const soapSections = [
+    {
+      key: 'subjective',
+      code: 'S',
+      title: 'Subjective',
+      subtitle: 'History & Symptom Narrative',
+      badgeClass: 'bg-teal-50 text-teal-800 border-teal-200/80',
+      letterClass: 'bg-[#12464e] text-[#aceba7]',
+      rows: 3
+    },
+    {
+      key: 'objective',
+      code: 'O',
+      title: 'Objective',
+      subtitle: 'Exam, 3D Metrology & Tissue Composition',
+      badgeClass: 'bg-sky-50 text-sky-800 border-sky-200/80',
+      letterClass: 'bg-sky-700 text-white',
+      rows: 6
+    },
+    {
+      key: 'assessment',
+      code: 'A',
+      title: 'Assessment',
+      subtitle: 'Clinical Formulation & Risk Stratification',
+      badgeClass: 'bg-amber-50 text-amber-800 border-amber-200/80',
+      letterClass: 'bg-amber-600 text-white',
+      rows: 3
+    },
+    {
+      key: 'plan',
+      code: 'P',
+      title: 'Plan',
+      subtitle: 'Treatment & Follow-Up Directives',
+      badgeClass: 'bg-emerald-50 text-emerald-800 border-emerald-200/80',
+      letterClass: 'bg-emerald-700 text-white',
+      rows: 4
+    }
+  ]
+
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="Clinical SOAP and Discharge Note"
-      onClick={onClose}
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 bg-slate-950/75 backdrop-blur-md animate-fadeIn"
+    <FluidModal
+      isOpen={Boolean(isOpen)}
+      onClose={onClose}
+      maxWidthClass="max-w-5xl"
+      ariaLabel="Clinical SOAP and Discharge Note"
+      panelClassName="rounded-[28px] max-h-[92vh] flex flex-col my-6 bg-white/95 backdrop-blur-2xl border border-white/85 shadow-[0_36px_90px_-20px_rgba(12,38,48,0.34),0_6px_20px_-6px_rgba(12,38,48,0.12),inset_0_1.5px_0_rgba(255,255,255,0.96)] text-slate-900"
     >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="relative w-full max-w-5xl max-h-[92vh] flex flex-col bg-[#0b1120] border border-[#12464e]/60 dark:border-cyan-500/30 rounded-2xl shadow-[0_0_50px_rgba(6,182,212,0.15)] overflow-hidden text-slate-100"
-      >
-        {/* Header Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-b border-white/10 dark:border-slate-800/80 bg-gradient-to-r from-[#0f3d44] via-[#12464e] to-[#17555f] dark:from-slate-900/90 dark:to-slate-900/70">
-          <div className="flex items-center gap-3">
-            <div className="p-2.5 rounded-xl bg-gradient-to-tr from-[#12464e] to-cyan-600 shadow-md shadow-cyan-500/20 text-white">
-              <FileText className="w-5 h-5" />
+      {/* Single-Row Luminous Light-Glass Header */}
+      <div className="flex items-center justify-between gap-4 px-6 py-4 bg-gradient-to-b from-[#edf7f6]/95 via-[#f4faf9]/90 to-white/95 backdrop-blur-xl border-b border-[#12464e]/[0.09] shrink-0">
+        <div className="flex items-center gap-3.5 min-w-0">
+          <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-[#16555f] to-[#0f3d44] text-[#aceba7] shadow-[0_8px_20px_-8px_rgba(15,61,68,0.55),inset_0_1px_0_rgba(255,255,255,0.22)] flex items-center justify-center shrink-0">
+            <FileText className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h2 className="text-[15.5px] font-extrabold text-[#0f3d44] tracking-[-0.015em] leading-snug">
+                Clinical SOAP &amp; Discharge Scribe
+              </h2>
+              <span className="px-2.5 py-0.5 text-[10.5px] font-bold bg-[#e9f6ef] text-emerald-800 border border-emerald-200/80 rounded-full inline-flex items-center gap-1 whitespace-nowrap">
+                <ShieldCheck className="w-3 h-3 text-emerald-600" />
+                IWGDF 2023 Draft
+              </span>
             </div>
-            <div>
-              <div className="flex items-center gap-2 flex-wrap">
-                <h2 className="text-lg font-bold text-white tracking-wide">
-                  Clinical SOAP &amp; Discharge Scribe
-                </h2>
-                <span className="px-2 py-0.5 text-[10px] font-semibold bg-emerald-950/80 text-emerald-300 border border-emerald-500/30 rounded-full flex items-center gap-1">
-                  <ShieldCheck className="w-3 h-3" /> IWGDF 2023 Template Draft
-                </span>
-              </div>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Deterministic IWGDF 2023 template populated from wound findings — physician edit &amp; sign-off required
+            <p className="text-[12px] text-slate-500 font-medium mt-0.5 truncate">
+              Deterministic IWGDF 2023 template populated from wound findings — physician edit &amp; sign-off required
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={handleGenerateNote}
+            disabled={loading}
+            className="hidden sm:inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-bold text-[#0f3d44] bg-white/90 hover:bg-white border border-[#12464e]/15 shadow-[0_2px_8px_-3px_rgba(15,42,54,0.10)] transition-all fluid-pressable disabled:opacity-45 cursor-pointer"
+            title="Reset draft from latest wound findings"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-[#12464e]' : ''}`} />
+            <span>Refresh Draft</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleExportMarkdown}
+            disabled={!scribeData}
+            className="hidden sm:inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-bold text-[#0f3d44] bg-white/90 hover:bg-white border border-[#12464e]/15 shadow-[0_2px_8px_-3px_rgba(15,42,54,0.10)] transition-all fluid-pressable disabled:opacity-45 cursor-pointer"
+            title="Export as Markdown"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Export .md</span>
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="w-9 h-9 rounded-full bg-[#12464e]/[0.06] hover:bg-[#12464e]/[0.12] text-[#0f3d44]/75 hover:text-[#0f3d44] flex items-center justify-center transition-colors shrink-0 fluid-pressable cursor-pointer"
+            aria-label="Close modal"
+          >
+            <X className="w-4.5 h-4.5" />
+          </button>
+        </div>
+      </div>
+
+      {/* Patient Context Chips & FluidTabs Strip */}
+      <div className="px-6 py-3 bg-[#f7fbfa] border-b border-[#12464e]/[0.08] flex flex-wrap items-center justify-between gap-3 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div className="inline-flex items-center gap-2 pr-1">
+            <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
+            <span className="font-extrabold text-[13px] text-[#0f3d44]">{p.name || 'Patient'}</span>
+            <span className="font-mono text-[11px] font-semibold text-[#0f3d44] bg-white px-2.5 py-0.5 rounded-full border border-[#12464e]/12">
+              {p.id || 'N/A'}
+            </span>
+          </div>
+
+          <span className="px-2.5 py-1 rounded-full bg-white border border-[#12464e]/10 text-[11.5px] font-sans fluid-metric text-slate-600">
+            Age <strong className="text-[#0f3d44]">{p.age || '--'}y</strong>
+          </span>
+          <span className="px-2.5 py-1 rounded-full bg-white border border-[#12464e]/10 text-[11.5px] font-sans text-slate-600">
+            Site: <strong className="text-[#0f3d44]">{displayLocation}</strong>
+          </span>
+          <span className="px-2.5 py-1 rounded-full bg-white border border-[#12464e]/10 text-[11.5px] font-sans fluid-metric text-slate-600">
+            Area: <strong className="text-[#0f3d44]">{displayArea} cm²</strong>
+          </span>
+          <span className="px-2.5 py-1 rounded-full bg-amber-50/75 border border-amber-200/80 text-[11.5px] font-sans fluid-metric text-amber-900">
+            Est. Depth (2D): <strong>{displayDepth}</strong>
+          </span>
+          <span className="px-2.5 py-1 rounded-full bg-amber-50/75 border border-amber-200/80 text-[11.5px] font-sans fluid-metric text-amber-900">
+            Est. Vol: <strong>{displayVol}</strong>
+          </span>
+        </div>
+
+        <FluidTabs
+          layoutId="scribe-modal-tabs"
+          tone="teal"
+          size="sm"
+          activeId={activeTab}
+          onChange={setActiveTab}
+          ariaLabel="SOAP scribe section"
+          tabs={[
+            { id: 'soap', label: 'SOAP Note', icon: FileText },
+            { id: 'orders', label: 'Orders & Rx', icon: Layers }
+          ]}
+        />
+      </div>
+
+      {/* Modal Main Body */}
+      <div className="flex-1 overflow-y-auto p-6 space-y-5 bg-gradient-to-b from-[#f8fcfb] via-[#fbfefd] to-white">
+        {loading ? (
+          <div className="py-20 flex flex-col items-center justify-center space-y-4">
+            <div className="relative">
+              <div className="w-12 h-12 rounded-full border-2 border-[#12464e]/15 border-t-[#12464e] animate-spin" />
+              <FileText className="w-5 h-5 text-[#12464e] absolute inset-0 m-auto" />
+            </div>
+            <div className="text-center">
+              <p className="text-sm font-extrabold text-[#0f3d44]">
+                Drafting SOAP Progress Note...
+              </p>
+              <p className="text-xs text-slate-500 mt-1">
+                Compiling wound planimetry, 3D depth metrics, and SINBAD score
               </p>
             </div>
           </div>
-
-          <div className="flex items-center gap-2">
+        ) : errorMsg ? (
+          <div className="py-12 px-6 flex flex-col items-center justify-center text-center space-y-4 bg-rose-50/70 border border-rose-200/90 rounded-2xl">
+            <div className="w-13 h-13 rounded-2xl bg-rose-100 border border-rose-200 flex items-center justify-center text-rose-600">
+              <AlertTriangle className="w-6 h-6" />
+            </div>
+            <div className="max-w-lg space-y-1.5">
+              <p className="text-[15px] font-extrabold text-rose-900">
+                Unable to Generate Live Clinical SOAP Draft
+              </p>
+              <p className="text-xs text-rose-700 leading-relaxed">{errorMsg}</p>
+              <p className="text-[11.5px] text-slate-500 pt-1">
+                For patient safety, Heal6 never substitutes canned prescriptions or fabricated exam text when the live clinical scribe service is unreachable.
+              </p>
+            </div>
             <button
+              type="button"
               onClick={handleGenerateNote}
-              disabled={loading}
-              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition disabled:opacity-50 cursor-pointer"
-              title="Reset draft from latest wound findings"
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-gradient-to-b from-rose-500 to-rose-700 hover:from-rose-600 hover:to-rose-800 text-white text-xs font-bold shadow-[0_10px_24px_-10px_rgba(225,29,72,0.5)] cursor-pointer transition fluid-pressable"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-cyan-400' : ''}`} />
-              <span>Refresh Draft</span>
-            </button>
-            <button
-              onClick={handleCopySoap}
-              disabled={!scribeData}
-              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white shadow transition disabled:opacity-50 cursor-pointer"
-            >
-              {copied ? <Check className="w-3.5 h-3.5 text-emerald-200" /> : <Copy className="w-3.5 h-3.5" />}
-              <span>{copied ? 'Copied for EHR!' : 'Copy SOAP'}</span>
-            </button>
-            <button
-              onClick={handleExportMarkdown}
-              disabled={!scribeData}
-              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition disabled:opacity-50 cursor-pointer"
-              title="Export as Markdown"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Export .md</span>
-            </button>
-            <button
-              onClick={onClose}
-              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition ml-1 cursor-pointer"
-              aria-label="Close modal"
-            >
-              <X className="w-5 h-5" />
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Retry Generation</span>
             </button>
           </div>
-        </div>
-
-        {/* Patient Context Strip */}
-        <div className="px-6 py-2.5 bg-slate-950/70 border-b border-slate-800/80 flex flex-wrap items-center justify-between text-xs gap-3">
-          <div className="flex flex-wrap items-center gap-3 text-slate-300">
-            <div className="flex items-center gap-1.5 font-medium text-white">
-              <span className="w-2 h-2 rounded-full bg-cyan-400"></span>
-              {p.name || 'Patient'}
-              <span className="text-slate-400 font-mono text-[11px]">({p.id || 'N/A'})</span>
-            </div>
-            <span className="text-slate-600">|</span>
-            <span>Age: {p.age || '--'}y</span>
-            <span className="text-slate-600">|</span>
-            <span>
-              Site: <strong className="text-cyan-300">{displayLocation}</strong>
-            </span>
-            <span className="text-slate-600">|</span>
-            <span>
-              Area: <strong className="text-white">{displayArea} cm²</strong>
-            </span>
-            <span className="text-slate-600">|</span>
-            <span>
-              Est. Depth (2D): <strong className="text-amber-300">{displayDepth}</strong>
-            </span>
-            <span className="text-slate-600">|</span>
-            <span>
-              Est. Vol: <strong className="text-amber-300">{displayVol}</strong>
-            </span>
-          </div>
-
-          {/* Focused 2-Tab Switcher */}
-          <div className="flex items-center bg-slate-900/90 p-0.5 rounded-lg border border-slate-800">
-            <button
-              onClick={() => setActiveTab('soap')}
-              className={`px-3 py-1 rounded-md text-xs font-medium transition cursor-pointer ${
-                activeTab === 'soap'
-                  ? 'bg-cyan-600 text-white shadow'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              SOAP Note
-            </button>
-            <button
-              onClick={() => setActiveTab('orders')}
-              className={`px-3 py-1 rounded-md text-xs font-medium transition cursor-pointer ${
-                activeTab === 'orders'
-                  ? 'bg-cyan-600 text-white shadow'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              Orders &amp; Rx
-            </button>
-          </div>
-        </div>
-
-        {/* Modal Main Body */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-5">
-          {loading ? (
-            <div className="py-20 flex flex-col items-center justify-center space-y-4">
-              <div className="relative">
-                <div className="w-12 h-12 rounded-full border-2 border-cyan-500/20 border-t-cyan-400 animate-spin"></div>
-                <FileText className="w-5 h-5 text-cyan-400 absolute inset-0 m-auto" />
-              </div>
-              <div className="text-center">
-                <p className="text-sm font-medium text-cyan-300">
-                  Drafting SOAP Progress Note...
-                </p>
-                <p className="text-xs text-slate-400 mt-1">
-                  Compiling wound planimetry, 3D depth metrics, and SINBAD score
-                </p>
-              </div>
-            </div>
-          ) : errorMsg ? (
-            <div className="py-12 px-6 flex flex-col items-center justify-center text-center space-y-4 bg-rose-950/30 border border-rose-500/30 rounded-2xl">
-              <div className="w-12 h-12 rounded-2xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center text-rose-400">
-                <AlertTriangle className="w-6 h-6" />
-              </div>
-              <div className="max-w-lg space-y-1.5">
-                <p className="text-sm font-bold text-rose-200">
-                  Unable to Generate Live Clinical SOAP Draft
-                </p>
-                <p className="text-xs text-rose-300/90 leading-relaxed">
-                  {errorMsg}
-                </p>
-                <p className="text-[11px] text-slate-400 pt-1">
-                  For patient safety, Heal6 never substitutes canned prescriptions or fabricated exam text when the live clinical scribe service is unreachable.
-                </p>
-              </div>
-              <button
-                onClick={handleGenerateNote}
-                className="flex items-center gap-2 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold shadow cursor-pointer transition"
+        ) : activeTab === 'soap' ? (
+          <div className="space-y-4">
+            {soapSections.map((sec) => (
+              <div
+                key={sec.key}
+                className="bg-white border border-[#12464e]/10 rounded-2xl p-4 shadow-[0_6px_18px_-12px_rgba(15,42,54,0.10)] hover:border-[#12464e]/25 transition-colors space-y-2.5"
               >
-                <RefreshCw className="w-3.5 h-3.5" />
-                <span>Retry Generation</span>
-              </button>
-            </div>
-          ) : activeTab === 'soap' ? (
-            <div className="space-y-4">
-              {/* Subjective */}
-              <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 hover:border-cyan-500/30 transition">
-                <div className="flex items-center gap-2 mb-2">
-                  <span className="px-2 py-0.5 text-[11px] font-bold bg-cyan-900/60 text-cyan-300 rounded">
-                    [S] SUBJECTIVE
-                  </span>
-                  <span className="text-xs text-slate-400">History &amp; Symptom Narrative</span>
-                </div>
-                <textarea
-                  value={draftSoap.subjective}
-                  onChange={(e) => setDraftSoap((prev) => ({ ...prev, subjective: e.target.value }))}
-                  rows={3}
-                  className="w-full bg-slate-950/60 border border-slate-800 rounded-lg p-3 text-xs sm:text-sm text-slate-200 leading-relaxed focus:outline-none focus:border-cyan-500/60 resize-y"
-                />
-              </div>
-
-              {/* Objective */}
-              <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 hover:border-cyan-500/30 transition">
-                <div className="flex items-center gap-2 mb-2">
-                  <span className="px-2 py-0.5 text-[11px] font-bold bg-indigo-900/60 text-indigo-300 rounded">
-                    [O] OBJECTIVE
-                  </span>
-                  <span className="text-xs text-slate-400">Exam, 3D Metrology &amp; Tissue Composition</span>
-                </div>
-                <textarea
-                  value={draftSoap.objective}
-                  onChange={(e) => setDraftSoap((prev) => ({ ...prev, objective: e.target.value }))}
-                  rows={5}
-                  className="w-full font-mono bg-slate-950/60 border border-slate-800 rounded-lg p-3 text-xs text-slate-200 leading-relaxed focus:outline-none focus:border-cyan-500/60 resize-y"
-                />
-              </div>
-
-              {/* Assessment */}
-              <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 hover:border-cyan-500/30 transition">
-                <div className="flex items-center gap-2 mb-2">
-                  <span className="px-2 py-0.5 text-[11px] font-bold bg-amber-900/60 text-amber-300 rounded">
-                    [A] ASSESSMENT
-                  </span>
-                  <span className="text-xs text-slate-400">Clinical Formulation &amp; Risk Stratification</span>
-                </div>
-                <textarea
-                  value={draftSoap.assessment}
-                  onChange={(e) => setDraftSoap((prev) => ({ ...prev, assessment: e.target.value }))}
-                  rows={3}
-                  className="w-full bg-slate-950/60 border border-slate-800 rounded-lg p-3 text-xs sm:text-sm text-slate-200 leading-relaxed focus:outline-none focus:border-cyan-500/60 resize-y"
-                />
-              </div>
-
-              {/* Plan */}
-              <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 hover:border-cyan-500/30 transition">
-                <div className="flex items-center gap-2 mb-2">
-                  <span className="px-2 py-0.5 text-[11px] font-bold bg-emerald-900/60 text-emerald-300 rounded">
-                    [P] PLAN
-                  </span>
-                  <span className="text-xs text-slate-400">Treatment &amp; Follow-Up Directives</span>
-                </div>
-                <textarea
-                  value={draftSoap.plan}
-                  onChange={(e) => setDraftSoap((prev) => ({ ...prev, plan: e.target.value }))}
-                  rows={4}
-                  className="w-full bg-slate-950/60 border border-slate-800 rounded-lg p-3 text-xs sm:text-sm text-slate-200 leading-relaxed focus:outline-none focus:border-cyan-500/60 resize-y"
-                />
-              </div>
-
-              {/* Subtle Collapsible Medicolegal / Audit Citations Drawer */}
-              {citations.length > 0 && (
-                <div className="bg-slate-900/40 border border-slate-800/90 rounded-xl overflow-hidden">
-                  <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
-                    <button
-                      type="button"
-                      onClick={() => setShowCitations((prev) => !prev)}
-                      className="flex items-center gap-2 text-xs font-semibold text-slate-300 hover:text-cyan-300 transition cursor-pointer"
-                    >
-                      {showCitations ? (
-                        <ChevronDown className="w-4 h-4 text-cyan-400" />
-                      ) : (
-                        <ChevronRight className="w-4 h-4 text-slate-400" />
-                      )}
-                      <BookOpen className="w-3.5 h-3.5 text-cyan-400" />
-                      <span>IWGDF 2023 Audit Citations ({citations.length})</span>
-                      <span className="text-[11px] font-normal text-slate-500">
-                        — optional medicolegal / insurance reference
-                      </span>
-                    </button>
-
-                    <label className="flex items-center gap-2 text-[11px] text-slate-400 cursor-pointer select-none">
-                      <input
-                        type="checkbox"
-                        checked={includeCitationsInExport}
-                        onChange={(e) => setIncludeCitationsInExport(e.target.checked)}
-                        className="rounded border-slate-700 bg-slate-900 text-cyan-500 focus:ring-cyan-500"
-                      />
-                      <span>Include in Copy / Export</span>
-                    </label>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <span className={`w-6 h-6 rounded-lg text-[11.5px] font-extrabold flex items-center justify-center shrink-0 ${sec.letterClass}`}>
+                      {sec.code}
+                    </span>
+                    <span className={`px-2.5 py-0.5 text-[11px] font-extrabold uppercase tracking-[0.06em] border rounded-full ${sec.badgeClass}`}>
+                      {sec.title}
+                    </span>
+                    <span className="text-xs font-medium text-slate-500">{sec.subtitle}</span>
                   </div>
+                </div>
+                <textarea
+                  value={draftSoap[sec.key]}
+                  onChange={(e) => setDraftSoap((prev) => ({ ...prev, [sec.key]: e.target.value }))}
+                  rows={sec.rows}
+                  className="w-full font-sans fluid-metric bg-[#f9fcfb] focus:bg-white border border-[#12464e]/10 focus:border-[#12464e]/40 focus:ring-4 focus:ring-[#12464e]/[0.06] rounded-xl p-3.5 text-[13px] text-slate-800 leading-relaxed focus:outline-none resize-y transition-colors"
+                />
+              </div>
+            ))}
 
-                  {showCitations && (
-                    <div className="px-4 pb-4 pt-1 border-t border-slate-800/70 grid grid-cols-1 md:grid-cols-2 gap-3">
-                      {citations.map((c, idx) => (
-                        <div
-                          key={c.id || idx}
-                          className="p-3 rounded-lg bg-slate-950/70 border border-slate-800 text-xs space-y-1"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-mono font-semibold text-cyan-300">{c.id}</span>
-                            <span className="px-1.5 py-0.5 text-[9px] font-medium rounded bg-emerald-950/80 text-emerald-300 border border-emerald-500/30">
-                              {c.grade || 'Strong'}
-                            </span>
-                          </div>
-                          <p className="font-medium text-slate-200">{c.title}</p>
-                          <p className="text-[11px] text-slate-400 leading-relaxed">
-                            {c.recommendation}
-                          </p>
+            {/* Collapsible Medicolegal / Audit Citations Drawer */}
+            {citations.length > 0 && (
+              <div className="bg-white border border-[#12464e]/10 rounded-2xl overflow-hidden shadow-[0_4px_14px_-10px_rgba(15,42,54,0.08)]">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-4.5 py-3.5 bg-[#f7fbfa]">
+                  <button
+                    type="button"
+                    onClick={() => setShowCitations((prev) => !prev)}
+                    className="flex items-center gap-2 text-xs font-bold text-[#0f3d44] hover:text-[#175862] transition cursor-pointer"
+                  >
+                    {showCitations ? (
+                      <ChevronDown className="w-4 h-4 text-[#12464e]" />
+                    ) : (
+                      <ChevronRight className="w-4 h-4 text-slate-400" />
+                    )}
+                    <BookOpen className="w-3.5 h-3.5 text-[#12464e]" />
+                    <span>IWGDF 2023 Audit Citations ({citations.length})</span>
+                    <span className="text-[11px] font-medium text-slate-500 hidden sm:inline">
+                      — optional medicolegal / insurance reference
+                    </span>
+                  </button>
+
+                  <label className="flex items-center gap-2 text-[11.5px] font-medium text-slate-600 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={includeCitationsInExport}
+                      onChange={(e) => setIncludeCitationsInExport(e.target.checked)}
+                      className="rounded border-[#12464e]/25 text-[#12464e] focus:ring-[#12464e]/30"
+                    />
+                    <span>Include in Copy / Export</span>
+                  </label>
+                </div>
+
+                {showCitations && (
+                  <div className="p-4 border-t border-[#12464e]/[0.08] grid grid-cols-1 md:grid-cols-2 gap-3 bg-white">
+                    {citations.map((c, idx) => (
+                      <div
+                        key={c.id || idx}
+                        className="p-3.5 rounded-xl bg-[#f8fbfa] border border-[#12464e]/[0.09] text-xs space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono font-bold text-[#0f3d44]">{c.id}</span>
+                          <span className="px-2 py-0.5 text-[10.5px] font-bold rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200/80">
+                            {c.grade || 'Strong'}
+                          </span>
                         </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          ) : (
-            /* Tab 2: Discharge Orders & e-Rx Summary */
+                        <p className="font-bold text-slate-800">{c.title}</p>
+                        <p className="text-[11.5px] text-slate-600 leading-relaxed">
+                          {c.recommendation}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        ) : (
+          /* Tab 2: Discharge Orders & e-Rx Summary */
+          <div className="space-y-4">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="p-5 rounded-2xl bg-slate-900/80 border border-slate-800 space-y-3">
-                <div className="flex items-center gap-2 text-cyan-300 font-semibold text-sm">
-                  <Layers className="w-4 h-4 text-cyan-400" />
-                  <span>Topical Wound Dressing Orders</span>
+              {/* Topical Wound Dressing Orders */}
+              <div className="p-5 rounded-2xl bg-white border border-[#12464e]/10 shadow-[0_8px_22px_-12px_rgba(15,42,54,0.10)] space-y-3.5 flex flex-col">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-3">
+                    <div className="w-9 h-9 rounded-xl bg-[#e8f4f3] text-[#12464e] border border-[#12464e]/12 flex items-center justify-center shrink-0">
+                      <Layers className="w-4.5 h-4.5" />
+                    </div>
+                    <h4 className="font-extrabold text-[13.5px] text-[#0f3d44]">
+                      Topical Wound Dressing Orders
+                    </h4>
+                  </div>
+                  <span className="px-2.5 py-0.5 rounded-full text-[10.5px] font-bold bg-[#edf6f5] text-[#0f3d44] border border-[#12464e]/12 whitespace-nowrap">
+                    Wound Care
+                  </span>
                 </div>
-                <ul className="space-y-2">
-                  {(orders.dressings || ['Silver Calcium Alginate Ribbon', 'Sterile Polyurethane Foam Pad']).map(
-                    (d, i) => (
-                      <li key={i} className="flex items-start gap-2 text-xs text-slate-200">
-                        <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 mt-1.5 shrink-0"></span>
+                {Array.isArray(orders.dressings) && orders.dressings.length > 0 ? (
+                  <ul className="space-y-2 flex-1">
+                    {orders.dressings.map((d, i) => (
+                      <li
+                        key={i}
+                        className="flex items-start gap-2.5 text-[12.5px] text-slate-700 bg-[#f7fbfa] border border-[#12464e]/[0.07] rounded-xl px-3.5 py-2.5 leading-snug"
+                      >
+                        <span className="w-2 h-2 rounded-full bg-[#12464e] mt-1.5 shrink-0" />
                         <span>{d}</span>
                       </li>
-                    )
-                  )}
-                </ul>
+                    ))}
+                  </ul>
+                ) : (
+                  <div className="text-[12.5px] text-slate-500 italic bg-[#f7fbfa] border border-[#12464e]/[0.07] rounded-xl px-3.5 py-3">
+                    None emitted by automated draft — per attending physician clinical discretion.
+                  </div>
+                )}
               </div>
 
-              <div className="p-5 rounded-2xl bg-slate-900/80 border border-slate-800 space-y-3">
-                <div className="flex items-center gap-2 text-indigo-300 font-semibold text-sm">
-                  <Stethoscope className="w-4 h-4 text-indigo-400" />
-                  <span>Antimicrobial / Pharmacotherapy</span>
+              {/* Antimicrobial / Pharmacotherapy */}
+              <div className="p-5 rounded-2xl bg-white border border-[#12464e]/10 shadow-[0_8px_22px_-12px_rgba(15,42,54,0.10)] space-y-3.5 flex flex-col">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-3">
+                    <div className="w-9 h-9 rounded-xl bg-sky-50 text-sky-700 border border-sky-200/80 flex items-center justify-center shrink-0">
+                      <Stethoscope className="w-4.5 h-4.5" />
+                    </div>
+                    <h4 className="font-extrabold text-[13.5px] text-[#0f3d44]">
+                      Antimicrobial / Pharmacotherapy
+                    </h4>
+                  </div>
+                  <span className="px-2.5 py-0.5 rounded-full text-[10.5px] font-bold bg-sky-50 text-sky-800 border border-sky-200/80 whitespace-nowrap">
+                    Pharmacy
+                  </span>
                 </div>
-                <ul className="space-y-2">
-                  {(orders.medications || ['Per attending physician clinical discretion']).map((m, i) => (
-                    <li key={i} className="flex items-start gap-2 text-xs text-slate-200">
-                      <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 mt-1.5 shrink-0"></span>
-                      <span>{m}</span>
-                    </li>
-                  ))}
-                </ul>
+                {Array.isArray(orders.medications) && orders.medications.length > 0 ? (
+                  <ul className="space-y-2 flex-1">
+                    {orders.medications.map((m, i) => (
+                      <li
+                        key={i}
+                        className="flex items-start gap-2.5 text-[12.5px] text-slate-700 bg-sky-50/45 border border-sky-200/60 rounded-xl px-3.5 py-2.5 leading-snug"
+                      >
+                        <span className="w-2 h-2 rounded-full bg-sky-600 mt-1.5 shrink-0" />
+                        <span>{m}</span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <div className="text-[12.5px] text-slate-500 italic bg-sky-50/45 border border-sky-200/60 rounded-xl px-3.5 py-3">
+                    Per attending physician clinical discretion.
+                  </div>
+                )}
               </div>
 
-              <div className="p-5 rounded-2xl bg-slate-900/80 border border-slate-800 space-y-3">
-                <div className="flex items-center gap-2 text-amber-300 font-semibold text-sm">
-                  <Activity className="w-4 h-4 text-amber-400" />
-                  <span>Biomechanical Offloading</span>
+              {/* Biomechanical Offloading */}
+              <div className="p-5 rounded-2xl bg-white border border-[#12464e]/10 shadow-[0_8px_22px_-12px_rgba(15,42,54,0.10)] space-y-3.5 flex flex-col">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-3">
+                    <div className="w-9 h-9 rounded-xl bg-amber-50 text-amber-700 border border-amber-200/80 flex items-center justify-center shrink-0">
+                      <Activity className="w-4.5 h-4.5" />
+                    </div>
+                    <h4 className="font-extrabold text-[13.5px] text-[#0f3d44]">
+                      Biomechanical Offloading
+                    </h4>
+                  </div>
+                  <span className="px-2.5 py-0.5 rounded-full text-[10.5px] font-bold bg-amber-50 text-amber-800 border border-amber-200/80 whitespace-nowrap">
+                    Offloading
+                  </span>
                 </div>
-                <p className="text-xs text-slate-200 leading-relaxed">
-                  {orders.offloading || 'Non-removable knee-high offloading device or therapeutic footwear'}
+                <div className="text-[12.5px] text-slate-700 leading-relaxed bg-amber-50/45 border border-amber-200/60 rounded-xl px-4 py-3 flex-1">
+                  {orders.offloading || 'Per attending physician clinical discretion (inspect for infection/ischemia prior to offloading selection).'}
+                </div>
+              </div>
+
+              {/* Follow-Up Schedule */}
+              <div className="p-5 rounded-2xl bg-white border border-[#12464e]/10 shadow-[0_8px_22px_-12px_rgba(15,42,54,0.10)] space-y-3.5 flex flex-col">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-3">
+                    <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200/80 flex items-center justify-center shrink-0">
+                      <Clock className="w-4.5 h-4.5" />
+                    </div>
+                    <h4 className="font-extrabold text-[13.5px] text-[#0f3d44]">
+                      Follow-Up Schedule
+                    </h4>
+                  </div>
+                  <span className="px-2.5 py-0.5 rounded-full text-[10.5px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200/80 whitespace-nowrap">
+                    Monitoring
+                  </span>
+                </div>
+                <div className="text-[12.5px] text-slate-700 leading-relaxed bg-emerald-50/45 border border-emerald-200/60 rounded-xl px-4 py-3 flex-1">
+                  Suggested reassessment:{' '}
+                  <strong className="text-[#0f3d44]">
+                    {orders.follow_up || 'Per attending physician clinical schedule'}
+                  </strong>
+                </div>
+              </div>
+            </div>
+
+            {/* Clinical Verification Guardrail Strip */}
+            <div className="p-4 rounded-2xl bg-gradient-to-r from-[#eef7f6] to-[#f8fcfb] border border-[#12464e]/12 flex items-start gap-3">
+              <div className="w-8 h-8 rounded-full bg-[#12464e] text-[#aceba7] flex items-center justify-center shrink-0 mt-0.5">
+                <ShieldCheck className="w-4 h-4" />
+              </div>
+              <div className="space-y-0.5">
+                <p className="text-[12px] font-extrabold text-[#0f3d44]">
+                  Clinical Verification Guardrail
                 </p>
-              </div>
-
-              <div className="p-5 rounded-2xl bg-slate-900/80 border border-slate-800 space-y-3">
-                <div className="flex items-center gap-2 text-emerald-300 font-semibold text-sm">
-                  <Clock className="w-4 h-4 text-emerald-400" />
-                  <span>Follow-Up Schedule</span>
-                </div>
-                <p className="text-xs text-slate-200 leading-relaxed">
-                  Suggested reassessment: <strong>{orders.follow_up || '7 days for repeat planimetry'}</strong>
+                <p className="text-[12px] text-slate-600 leading-relaxed">
+                  Automated draft orders require bedside confirmation of peripheral perfusion, active infection criteria, probe-to-bone depth, antibiotic allergies, and renal function (eGFR) prior to e-Rx sign-off.
                 </p>
               </div>
             </div>
+          </div>
+        )}
+      </div>
+
+      {/* Unified Frosted Footer */}
+      <div className="px-6 py-3.5 border-t border-[#12464e]/[0.09] bg-[#f6faf9]/92 backdrop-blur-md flex flex-wrap items-center justify-between gap-3 shrink-0">
+        <span className="text-[11.5px] font-medium text-slate-500">
+          Draft generated for attending physician review — final clinical sign-off required before EHR filing.
+        </span>
+        <div className="flex flex-wrap items-center gap-2.5 ml-auto">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-2 rounded-full text-xs font-semibold text-slate-600 hover:text-[#0f3d44] hover:bg-[#12464e]/[0.06] transition-colors fluid-pressable cursor-pointer"
+          >
+            Close
+          </button>
+          <button
+            type="button"
+            onClick={handleCopySoap}
+            disabled={!scribeData}
+            className="px-4 py-2 rounded-full text-xs font-bold text-[#0f3d44] bg-white/90 hover:bg-white border border-[#12464e]/15 shadow-[0_2px_8px_-3px_rgba(15,42,54,0.10),inset_0_1px_0_rgba(255,255,255,0.95)] transition-all fluid-pressable inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+          >
+            {copied ? (
+              <>
+                <Check className="w-3.5 h-3.5 text-emerald-600" />
+                <span className="text-emerald-700">Copied Note!</span>
+              </>
+            ) : (
+              <>
+                <Copy className="w-3.5 h-3.5 text-[#12464e]/75" />
+                <span>Copy Full Note</span>
+              </>
+            )}
+          </button>
+          {typeof onApplyToChartNotes === 'function' && (
+            <button
+              type="button"
+              onClick={handleSaveToChart}
+              disabled={!scribeData}
+              className="px-5 py-2.5 rounded-full text-xs font-bold text-white bg-gradient-to-b from-[#16555f] to-[#0f3d44] hover:from-[#1a626d] hover:to-[#12464e] shadow-[0_10px_24px_-10px_rgba(15,61,68,0.58),inset_0_1px_0_rgba(255,255,255,0.22)] transition-all fluid-pressable inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+            >
+              {appliedToChart ? (
+                <Check className="w-3.5 h-3.5 text-[#aceba7]" />
+              ) : (
+                <FileText className="w-3.5 h-3.5 text-[#aceba7]" />
+              )}
+              <span>{appliedToChart ? 'Saved to Chart Notes' : 'Save SOAP to Chart Notes'}</span>
+            </button>
           )}
         </div>
-
-        {/* Modal Footer */}
-        <div className="px-6 py-3 border-t border-slate-800/80 bg-slate-950/80 flex items-center justify-between text-xs text-slate-400">
-          <span className="text-[11px] text-slate-500">
-            Draft generated for attending physician review — final clinical sign-off required before EHR filing.
-          </span>
-          <div className="flex items-center gap-2">
-            <button
-              onClick={handleCopySoap}
-              disabled={!scribeData}
-              className="px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-medium text-xs flex items-center gap-1.5 transition disabled:opacity-50 cursor-pointer"
-            >
-              <Copy className="w-3.5 h-3.5" />
-              <span>Copy Full Note</span>
-            </button>
-            <button
-              onClick={onClose}
-              className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-medium text-xs transition cursor-pointer"
-            >
-              Close
-            </button>
-          </div>
-        </div>
       </div>
-    </div>
+    </FluidModal>
   )
 }

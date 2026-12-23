@@ -73,7 +73,7 @@ def detect_marker_and_calculate_ratio(
             float(np.linalg.norm(pts[0] - pts[3])),
         ]
         min_edge, max_edge = min(edges), max(edges)
-        if min_edge < 18.0 or max_edge > min_img_dim * 0.45:
+        if min_edge < 18.0 or max_edge > min_img_dim * 0.75:
             continue
         if (min_edge / max(max_edge, 1e-5)) < 0.72:
             continue

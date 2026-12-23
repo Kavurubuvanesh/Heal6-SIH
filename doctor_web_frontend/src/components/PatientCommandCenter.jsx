@@ -1,4 +1,5 @@
-import React, { useState, useEffect, Suspense } from 'react'
+import React, { useState, useEffect, useRef, Suspense } from 'react'
+import { createPortal } from 'react-dom'
 import {
   Activity,
   CheckCircle2,
@@ -30,15 +31,31 @@ import {
   Trash2,
   ClipboardList,
   Stethoscope,
-  Clock
+  Clock,
+  Pencil
 } from 'lucide-react'
 import CraterCrossSectionProfile from './CraterCrossSectionProfile'
 import ClinicalSelect from './ClinicalSelect'
+import ClinicalDatePicker from './ClinicalDatePicker'
 import {
   fetchPatientHistory,
   fetchFullReportImageLink,
   fetchReverifyPhotoBlobUrl
 } from '../services/api'
+
+const INTACT_SKIN_PRECAUTIONS = [
+  'Inspect both feet daily (including plantar surface and between toes) using a mirror if needed',
+  'Apply emollient moisturizer to dry skin daily; avoid moisture between toe webs',
+  'Wear cushioned, seam-free protective footwear at all times; avoid walking barefoot',
+  'Maintain glycemic control (fasting glucose < 130 mg/dL) and report any new redness or blister promptly'
+]
+
+const ACTIVE_ULCER_PRECAUTIONS = [
+  'Daily sterile saline rinse; never soak foot in water',
+  'Strict zero bare-foot walking at all times, even indoors',
+  'Inspect contralateral foot daily for hotspots or erythema',
+  'Maintain fasting blood glucose < 130 mg/dL'
+]
 
 // Lazy-load Three.js 3D viewer so it splits out of the main Doctor Portal bundle
 const WoundDepthVisualizer3D = React.lazy(() => import('./WoundDepthVisualizer3D'))
@@ -51,7 +68,12 @@ export default function PatientCommandCenter({
   onOpenFhirModal,
   onOpenScribeModal,
   onBackToQueue,
-  onVerifyPatient
+  onVerifyPatient,
+  onUpdateDemographics,
+  editDemoOpen = false,
+  onCloseEditDemo = null,
+  externalNotesOverride = null,
+  onConsumeExternalNotes
 }) {
   // Clinical validation factor state — ALL 6 SINBAD factors are clinician-verifiable (including Area & Bacterial!)
   const [probeToBoneDeep, setProbeToBoneDeep] = useState(patient?.depthScore === 1)
@@ -83,6 +105,10 @@ export default function PatientCommandCenter({
 
   // Attending Physician Directives & Prescriptions State
   const isIntactSkin = Boolean(patient) && Number(patient?.woundAreaCm2 ?? 0) <= 0
+  const isFormDirtyRef = useRef(false)
+  const doctorClinicRole = loggedInDoctor?.clinic_role || loggedInDoctor?.clinicRole || 'attending'
+  const canEditDemographics = ['clinic_admin', 'attending'].includes(doctorClinicRole)
+  const isTriageNurse = doctorClinicRole === 'triage_nurse'
   const [physicianName, setPhysicianName] = useState(loggedInDoctor?.name || 'Attending Physician')
   const [reviewStatus, setReviewStatus] = useState(
     patient?.reviewStatus && patient.reviewStatus !== 'Awaiting Doctor Review'
@@ -96,14 +122,28 @@ export default function PatientCommandCenter({
   const [precautions, setPrecautions] = useState(
     patient?.precautions && patient.precautions.length > 0
       ? patient.precautions
-      : [
-          'Daily sterile saline rinse; never soak foot in water',
-          'Strict zero bare-foot walking at all times, even indoors',
-          'Inspect contralateral foot daily for hotspots or erythema',
-          'Maintain fasting blood glucose < 130 mg/dL'
-        ]
+      : isIntactSkin
+      ? INTACT_SKIN_PRECAUTIONS
+      : ACTIVE_ULCER_PRECAUTIONS
   )
+  const [newPrecautionText, setNewPrecautionText] = useState('')
   const [newPrescriptionText, setNewPrescriptionText] = useState('')
+  const [internalEditDemoOpen, setInternalEditDemoOpen] = useState(false)
+  const isEditDemoOpen = Boolean(editDemoOpen || internalEditDemoOpen)
+  const closeEditDemo = () => {
+    setInternalEditDemoOpen(false)
+    onCloseEditDemo?.()
+  }
+  const [demoSaving, setDemoSaving] = useState(false)
+  const [demoError, setDemoError] = useState('')
+  const [demoForm, setDemoForm] = useState({
+    name: patient?.name || '',
+    age: patient?.age != null ? String(patient.age) : '',
+    gender: patient?.gender || 'Male',
+    diabetesType: patient?.diabetesType || 'Type 2 DM',
+    hba1c: patient?.hba1c && patient.hba1c !== 'Not recorded' ? patient.hba1c : '',
+    locationLabel: patient?.locationLabel || ''
+  })
   const toLocalIsoDate = (dt = new Date()) => {
     const y = dt.getFullYear()
     const m = String(dt.getMonth() + 1).padStart(2, '0')
@@ -124,12 +164,20 @@ export default function PatientCommandCenter({
     }
   }, [loggedInDoctor?.name])
 
-  // Synchronize editable physician fields ONLY when switching patients/assessments
+  // Synchronize editable physician fields when switching patients/assessments OR on non-dirty live chart refreshes
+  const lastPatientKeyRef = useRef('')
   useEffect(() => {
     if (!patient) return
+    const nextKey = `${patient.id || ''}::${patient.assessmentId || ''}`
+    const switchedCase = lastPatientKeyRef.current !== nextKey
+    if (!switchedCase && isFormDirtyRef.current) return
+    lastPatientKeyRef.current = nextKey
+    if (switchedCase) {
+      isFormDirtyRef.current = false
+      setLiveTransectProfile([])
+    }
     setVerifyError('')
     setVerifySuccess(false)
-    setLiveTransectProfile([])
     setProbeToBoneDeep(patient.depthScore === 1)
     setPedalPulsesIschemia(patient.ischemiaScore === 1)
     setSiteHindfoot(patient.siteScore === 1)
@@ -145,6 +193,14 @@ export default function PatientCommandCenter({
     setReviewStatus(patient.reviewStatus && patient.reviewStatus !== 'Awaiting Doctor Review' ? patient.reviewStatus : 'Reviewed & Clinical Directives Issued')
     setDoctorNotes(patient.doctorVerificationNotes || '')
     setPrescriptions(Array.isArray(patient.prescriptions) && patient.prescriptions.length > 0 ? patient.prescriptions : [])
+    setDemoForm({
+      name: patient.name || '',
+      age: patient.age != null ? String(patient.age) : '',
+      gender: patient.gender || 'Male',
+      diabetesType: patient.diabetesType || 'Type 2 DM',
+      hba1c: patient.hba1c && patient.hba1c !== 'Not recorded' ? patient.hba1c : '',
+      locationLabel: patient.locationLabel || ''
+    })
 
     const defaultDays = (patient.calculatedSinbad ?? 0) >= 4 ? 3 : 7
     if (patient.followUpDate && /^\d{4}-\d{2}-\d{2}/.test(String(patient.followUpDate))) {
@@ -169,14 +225,30 @@ export default function PatientCommandCenter({
     if (patient.precautions && patient.precautions.length > 0) {
       setPrecautions(patient.precautions)
     } else {
-      setPrecautions([
-        'Daily sterile saline rinse; never soak foot in water',
-        'Strict zero bare-foot walking at all times, even indoors',
-        'Inspect contralateral foot daily for hotspots or erythema',
-        'Maintain fasting blood glucose < 130 mg/dL'
-      ])
+      const intact = Number(patient.woundAreaCm2 ?? 0) <= 0
+      setPrecautions(intact ? INTACT_SKIN_PRECAUTIONS : ACTIVE_ULCER_PRECAUTIONS)
     }
-  }, [patient?.id, patient?.assessmentId])
+  }, [patient?.id, patient?.assessmentId, patient?.verifiedByDoctor, patient?.verifiedAt, patient?.reverificationRequested])
+
+  useEffect(() => {
+    if (!isEditDemoOpen || !patient) return
+    setDemoError('')
+    setDemoForm({
+      name: patient.name || '',
+      age: patient.age != null ? String(patient.age) : '',
+      gender: patient.gender || 'Male',
+      diabetesType: patient.diabetesType || 'Type 2 DM',
+      hba1c: patient.hba1c && patient.hba1c !== 'Not recorded' ? patient.hba1c : '',
+      locationLabel: patient.locationLabel || ''
+    })
+  }, [isEditDemoOpen, patient?.id])
+
+  useEffect(() => {
+    if (!externalNotesOverride) return
+    isFormDirtyRef.current = true
+    setDoctorNotes((prev) => (prev && prev.trim() ? `${prev.trim()}\n\n${externalNotesOverride}` : externalNotesOverride))
+    onConsumeExternalNotes?.()
+  }, [externalNotesOverride, onConsumeExternalNotes])
 
   // Load multi-scan longitudinal history whenever the open patient changes
   useEffect(() => {
@@ -300,6 +372,7 @@ export default function PatientCommandCenter({
           callBackDays: callBackDays
         })
       }
+      isFormDirtyRef.current = false
       setVerifySuccess(true)
       setTimeout(() => {
         setVerifySuccess(false)
@@ -313,6 +386,7 @@ export default function PatientCommandCenter({
 
   const addPrescription = (item) => {
     if (!item || !item.trim()) return
+    isFormDirtyRef.current = true
     if (!prescriptions.includes(item.trim())) {
       setPrescriptions([...prescriptions, item.trim()])
     }
@@ -320,14 +394,58 @@ export default function PatientCommandCenter({
   }
 
   const removePrescription = (index) => {
+    isFormDirtyRef.current = true
     setPrescriptions(prescriptions.filter((_, i) => i !== index))
   }
 
+  const addPrecaution = (item) => {
+    if (!item || !item.trim()) return
+    isFormDirtyRef.current = true
+    const clean = item.trim()
+    if (!precautions.includes(clean)) {
+      setPrecautions([...precautions, clean])
+    }
+    setNewPrecautionText('')
+  }
+
+  const updatePrecaution = (index, nextText) => {
+    isFormDirtyRef.current = true
+    setPrecautions(precautions.map((p, i) => (i === index ? nextText : p)))
+  }
+
+  const removePrecaution = (index) => {
+    isFormDirtyRef.current = true
+    setPrecautions(precautions.filter((_, i) => i !== index))
+  }
+
   const setFollowUpPreset = (days) => {
+    isFormDirtyRef.current = true
     setCallBackDays(days)
     const d = new Date()
     d.setDate(d.getDate() + days)
     setFollowUpDate(toLocalIsoDate(d))
+  }
+
+  const handleSaveDemographics = async (e) => {
+    e.preventDefault()
+    if (!onUpdateDemographics || !patient?.id) return
+    setDemoSaving(true)
+    setDemoError('')
+    try {
+      await onUpdateDemographics(patient.id, {
+        name: demoForm.name.trim(),
+        age: demoForm.age ? Number(demoForm.age) : undefined,
+        gender: demoForm.gender.trim(),
+        diabetesType: demoForm.diabetesType.trim(),
+        hba1c: demoForm.hba1c.trim(),
+        locationLabel: demoForm.locationLabel.trim()
+      })
+      closeEditDemo()
+    } catch (err) {
+      setDemoError(err?.message || 'Failed to update patient demographics.')
+    } finally {
+      setDemoSaving(false)
+    }
   }
 
   // All 6 SINBAD factors are clinician-verifiable overrides initialized from AI/patient telemetry
@@ -363,7 +481,7 @@ export default function PatientCommandCenter({
   ]
 
   // Resolve strictly real patient scan images (NEVER substitute cartoon canvas wounds!)
-  const rawImageSrc = patient.originalImage || patient.raw_image_base64 || patient.imageSrc || ''
+  const rawImageSrc = patient.originalImage || patient.image || patient.raw_image_base64 || patient.imageSrc || ''
   const maskImageSrc = isIntactSkin ? '' : (patient.maskImage || patient.aiMaskImage || patient.mask_image_base64 || '')
   const gradcamSrc = patient.gradcamOverlay || patient.gradcamHeatmap || ''
   const isPreBlendedGradcam = Boolean(patient.gradcamOverlay)
@@ -480,7 +598,7 @@ export default function PatientCommandCenter({
           {label}
         </span>
         {subtitle && (
-          <span className="text-[9px] text-slate-400 dark:text-slate-500 font-mono mt-0.5">
+          <span className="text-[11px] text-slate-500 dark:text-slate-400 font-mono mt-0.5">
             {subtitle}
           </span>
         )}
@@ -504,6 +622,108 @@ export default function PatientCommandCenter({
 
   return (
     <div className="flex flex-col gap-4 p-4 md:p-6 max-w-6xl mx-auto w-full">
+      {isEditDemoOpen && canEditDemographics && createPortal(
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Edit Patient Demographics"
+          onClick={() => !demoSaving && closeEditDemo()}
+          className="fixed inset-0 z-[100] fluid-modal-backdrop flex items-center justify-center p-4"
+        >
+          <form
+            onSubmit={handleSaveDemographics}
+            onClick={(e) => e.stopPropagation()}
+            className="fluid-clinical-surface rounded-[24px] max-w-md w-full p-6 border border-white/70 shadow-[0_32px_80px_-18px_rgba(12,34,44,0.34)] space-y-3"
+          >
+            <h3 className="text-base font-extrabold text-[#12464e]">Edit Patient Demographics</h3>
+            {demoError && (
+              <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-700">
+                {demoError}
+              </div>
+            )}
+            <div>
+              <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">Full Name</label>
+              <input
+                type="text"
+                required
+                value={demoForm.name}
+                onChange={(e) => setDemoForm((p) => ({ ...p, name: e.target.value }))}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-900"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">Age</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={120}
+                  value={demoForm.age}
+                  onChange={(e) => setDemoForm((p) => ({ ...p, age: e.target.value }))}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-900"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">Gender</label>
+                <input
+                  type="text"
+                  value={demoForm.gender}
+                  onChange={(e) => setDemoForm((p) => ({ ...p, gender: e.target.value }))}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-900"
+                />
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">Diabetes Type</label>
+                <input
+                  type="text"
+                  value={demoForm.diabetesType}
+                  onChange={(e) => setDemoForm((p) => ({ ...p, diabetesType: e.target.value }))}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-900"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">HbA1c %</label>
+                <input
+                  type="text"
+                  value={demoForm.hba1c}
+                  onChange={(e) => setDemoForm((p) => ({ ...p, hba1c: e.target.value }))}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-900"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">Anatomical Site</label>
+              <input
+                type="text"
+                value={demoForm.locationLabel}
+                onChange={(e) => setDemoForm((p) => ({ ...p, locationLabel: e.target.value }))}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-900"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={demoSaving}
+                onClick={closeEditDemo}
+                className="px-4 py-2 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={demoSaving}
+                className="px-4 py-2 rounded-xl bg-[#12464e] text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+              >
+                {demoSaving ? 'Saving...' : 'Save Changes'}
+              </button>
+            </div>
+          </form>
+        </div>,
+        document.body
+      )}
+
       {/* ========================================================= */}
       {/* B.2: PATIENT RE-VERIFICATION REQUEST & EXTRA PHOTO ANGLES */}
       {/* ========================================================= */}
@@ -564,7 +784,7 @@ export default function PatientCommandCenter({
                         Angle #{idx + 1}
                       </div>
                     )}
-                    <span className="absolute bottom-1 right-1 text-[9px] font-bold px-1.5 py-0.5 rounded bg-black/70 text-white">
+                    <span className="absolute bottom-1 right-1 text-[11px] font-bold px-1.5 py-0.5 rounded bg-black/75 text-white">
                       #{idx + 1}
                     </span>
                   </button>
@@ -576,15 +796,15 @@ export default function PatientCommandCenter({
       )}
 
       {/* Universal Full-Resolution Clinical Image Zoom Lightbox */}
-      {zoomedPhoto && (
+      {zoomedPhoto && createPortal(
         <div
           role="dialog"
           aria-modal="true"
           aria-label={zoomedPhoto.title}
-          className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-4"
+          className="fixed inset-0 z-[110] fluid-modal-backdrop-dark flex items-center justify-center p-4"
           onClick={closeZoomLightbox}
         >
-          <div className="bg-white dark:bg-[#141c17] rounded-2xl p-3 max-w-4xl w-full space-y-2 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+          <div className="bg-white rounded-[24px] p-3.5 max-w-4xl w-full space-y-2.5 border border-white/80 shadow-[0_32px_80px_-18px_rgba(0,0,0,0.65)]" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center justify-between text-xs font-bold text-slate-700 dark:text-slate-200 px-1">
               <span>{zoomedPhoto.title}</span>
               <button
@@ -621,7 +841,8 @@ export default function PatientCommandCenter({
               </div>
             )}
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
       {/* ========================================================= */}
@@ -745,15 +966,15 @@ export default function PatientCommandCenter({
                   )}
                   <div className="grid grid-cols-3 gap-2 font-mono text-[11px]">
                     <div className="p-1.5 rounded-lg bg-slate-50 dark:bg-[#0e1612] text-center">
-                      <div className="text-[9px] text-slate-400">SINBAD</div>
+                      <div className="text-[11px] text-slate-500">SINBAD</div>
                       <strong>{selectedHistoryVisit.calculatedSinbad ?? 0}/6</strong>
                     </div>
                     <div className="p-1.5 rounded-lg bg-slate-50 dark:bg-[#0e1612] text-center">
-                      <div className="text-[9px] text-slate-400">AREA</div>
+                      <div className="text-[11px] text-slate-500">AREA</div>
                       <strong>{Number(selectedHistoryVisit.woundAreaCm2 ?? 0).toFixed(2)} cm²</strong>
                     </div>
                     <div className="p-1.5 rounded-lg bg-slate-50 dark:bg-[#0e1612] text-center">
-                      <div className="text-[9px] text-slate-400">SIGNAL</div>
+                      <div className="text-[11px] text-slate-500">SIGNAL</div>
                       <strong>{Number(selectedHistoryVisit.infectionRiskPercent ?? 0).toFixed(0)}%</strong>
                     </div>
                   </div>
@@ -778,21 +999,21 @@ export default function PatientCommandCenter({
                     <img
                       src={rawImageSrc}
                       alt="Latest scan"
-                      onClick={() => openFullScanLightbox('Latest Patient Wound Scan', rawImageSrc)}
+                      onClick={() => openFullScanLightbox('Latest Patient Wound Scan', rawImageSrc, { fetchRawFullRes: true })}
                       className="w-full h-44 rounded-xl object-contain bg-slate-950 border border-slate-200 dark:border-slate-700 cursor-zoom-in"
                     />
                   )}
                   <div className="grid grid-cols-3 gap-2 font-mono text-[11px]">
                     <div className="p-1.5 rounded-lg bg-slate-50 dark:bg-[#0e1612] text-center">
-                      <div className="text-[9px] text-slate-400">SINBAD</div>
+                      <div className="text-[11px] text-slate-500">SINBAD</div>
                       <strong>{calculatedScore}/6</strong>
                     </div>
                     <div className="p-1.5 rounded-lg bg-slate-50 dark:bg-[#0e1612] text-center">
-                      <div className="text-[9px] text-slate-400">AREA</div>
+                      <div className="text-[11px] text-slate-500">AREA</div>
                       <strong>{Number(patient.woundAreaCm2 ?? 0).toFixed(2)} cm²</strong>
                     </div>
                     <div className="p-1.5 rounded-lg bg-slate-50 dark:bg-[#0e1612] text-center">
-                      <div className="text-[9px] text-slate-400">SIGNAL</div>
+                      <div className="text-[11px] text-slate-500">SIGNAL</div>
                       <strong>{Number(patient.infectionRiskPercent ?? 0).toFixed(0)}%</strong>
                     </div>
                   </div>
@@ -949,7 +1170,7 @@ export default function PatientCommandCenter({
                           <span className="w-6 h-6 rounded-full border-2 border-amber-400 bg-rose-500/30 flex items-center justify-center shadow-lg">
                             <Crosshair className="w-3.5 h-3.5 text-white" />
                           </span>
-                          <span className="mt-1 px-2 py-0.5 rounded-md bg-slate-950/95 text-[9px] font-mono font-bold text-amber-300 border border-amber-500/50 shadow-xl whitespace-nowrap">
+                          <span className="mt-1 px-2 py-0.5 rounded-md bg-slate-950/95 text-[11px] font-mono font-bold text-amber-300 border border-amber-500/50 shadow-xl whitespace-nowrap">
                             Peak Focus: {gradcamPeak}% [{gradcamHotspot.x}, {gradcamHotspot.y}]
                           </span>
                         </div>
@@ -1192,19 +1413,21 @@ export default function PatientCommandCenter({
 
             {/* Direct jump to Panel 2 Clinical Override & Sign-Off (prevents premature sign-off before inspecting checkboxes) */}
             {verifySuccess || patient.verifiedStatus === 'Physician Verified' ? (
-              <div className="w-full py-2.5 px-4 rounded-xl text-xs font-extrabold shadow-sm bg-emerald-600 text-white flex items-center justify-center gap-2">
-                <Check className="w-4 h-4" />
+              <div className="w-full py-2.5 px-4 rounded-full text-xs font-bold bg-gradient-to-b from-emerald-50/95 to-teal-50/90 text-emerald-900 border border-emerald-300/75 shadow-[0_8px_20px_-10px_rgba(16,185,129,0.28),inset_0_1px_0_rgba(255,255,255,0.95)] flex items-center justify-center gap-2">
+                <span className="w-5 h-5 rounded-full bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                  <Check className="w-3 h-3" strokeWidth={3} />
+                </span>
                 <span>Assessment Verified &amp; Synced to Directive</span>
               </div>
             ) : (
               <button
                 type="button"
                 onClick={() => document.getElementById('panel-2-clinical-override')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
-                className="w-full py-2.5 px-4 rounded-xl text-xs font-extrabold shadow-sm transition-all flex items-center justify-center gap-2 cursor-pointer bg-gradient-to-r from-[#0d9488] to-[#0284c7] hover:from-[#0f766e] hover:to-[#0369a1] text-white"
+                className="w-full py-2.5 px-4 rounded-full text-xs font-bold bg-[#12464e] hover:bg-[#175761] text-white border border-[#12464e] shadow-[0_10px_24px_-10px_rgba(18,70,78,0.52),inset_0_1px_0_rgba(255,255,255,0.2)] fluid-pressable flex items-center justify-center gap-2 cursor-pointer"
               >
-                <ShieldCheck className="w-4 h-4" />
+                <ShieldCheck className="w-4 h-4 text-[#aceba7]" />
                 <span>Proceed to SINBAD Override &amp; Sign-Off (Panel 2)</span>
-                <ArrowRight className="w-3.5 h-3.5" />
+                <ArrowRight className="w-3.5 h-3.5 text-[#aceba7]" />
               </button>
             )}
           </div>
@@ -1276,8 +1499,8 @@ export default function PatientCommandCenter({
                 role="checkbox"
                 aria-checked={verifiedArea}
                 tabIndex={0}
-                onClick={() => setVerifiedArea(!verifiedArea)}
-                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setVerifiedArea(!verifiedArea) } }}
+                onClick={() => { isFormDirtyRef.current = true; setVerifiedArea(!verifiedArea) }}
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); isFormDirtyRef.current = true; setVerifiedArea(!verifiedArea) } }}
                 className={`p-3 rounded-2xl border cursor-pointer transition-all flex items-start justify-between gap-2.5 focus:outline-none focus:ring-2 focus:ring-teal-500 ${
                   verifiedArea
                     ? 'bg-[#aceba7]/15 dark:bg-[#aceba7]/10 border-[#aceba7]/60 dark:border-[#aceba7]/40 shadow-xs'
@@ -1313,8 +1536,8 @@ export default function PatientCommandCenter({
                 role="checkbox"
                 aria-checked={verifiedBacterial}
                 tabIndex={0}
-                onClick={() => setVerifiedBacterial(!verifiedBacterial)}
-                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setVerifiedBacterial(!verifiedBacterial) } }}
+                onClick={() => { isFormDirtyRef.current = true; setVerifiedBacterial(!verifiedBacterial) }}
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); isFormDirtyRef.current = true; setVerifiedBacterial(!verifiedBacterial) } }}
                 className={`p-3 rounded-2xl border cursor-pointer transition-all flex items-start justify-between gap-2.5 focus:outline-none focus:ring-2 focus:ring-teal-500 ${
                   verifiedBacterial
                     ? 'bg-rose-50/80 dark:bg-rose-950/40 border-rose-400 dark:border-rose-800 shadow-xs'
@@ -1359,8 +1582,8 @@ export default function PatientCommandCenter({
                 role="checkbox"
                 aria-checked={probeToBoneDeep}
                 tabIndex={0}
-                onClick={() => setProbeToBoneDeep(!probeToBoneDeep)}
-                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setProbeToBoneDeep(!probeToBoneDeep) } }}
+                onClick={() => { isFormDirtyRef.current = true; setProbeToBoneDeep(!probeToBoneDeep) }}
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); isFormDirtyRef.current = true; setProbeToBoneDeep(!probeToBoneDeep) } }}
                 className={`p-3 rounded-2xl border cursor-pointer transition-all flex items-start justify-between gap-2.5 focus:outline-none focus:ring-2 focus:ring-teal-500 ${
                   probeToBoneDeep
                     ? 'bg-rose-50/80 dark:bg-rose-950/40 border-rose-400 dark:border-rose-800 shadow-xs'
@@ -1396,8 +1619,8 @@ export default function PatientCommandCenter({
                 role="checkbox"
                 aria-checked={pedalPulsesIschemia}
                 tabIndex={0}
-                onClick={() => setPedalPulsesIschemia(!pedalPulsesIschemia)}
-                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setPedalPulsesIschemia(!pedalPulsesIschemia) } }}
+                onClick={() => { isFormDirtyRef.current = true; setPedalPulsesIschemia(!pedalPulsesIschemia) }}
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); isFormDirtyRef.current = true; setPedalPulsesIschemia(!pedalPulsesIschemia) } }}
                 className={`p-3 rounded-2xl border cursor-pointer transition-all flex items-start justify-between gap-2.5 focus:outline-none focus:ring-2 focus:ring-teal-500 ${
                   pedalPulsesIschemia
                     ? 'bg-rose-50/80 dark:bg-rose-950/40 border-rose-400 dark:border-rose-800 shadow-xs'
@@ -1433,8 +1656,8 @@ export default function PatientCommandCenter({
                 role="checkbox"
                 aria-checked={siteHindfoot}
                 tabIndex={0}
-                onClick={() => setSiteHindfoot(!siteHindfoot)}
-                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setSiteHindfoot(!siteHindfoot) } }}
+                onClick={() => { isFormDirtyRef.current = true; setSiteHindfoot(!siteHindfoot) }}
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); isFormDirtyRef.current = true; setSiteHindfoot(!siteHindfoot) } }}
                 className={`p-3 rounded-2xl border cursor-pointer transition-all flex items-start justify-between gap-2.5 focus:outline-none focus:ring-2 focus:ring-teal-500 ${
                   siteHindfoot
                     ? 'bg-[#aceba7]/10 dark:bg-[#aceba7]/10 border-[#aceba7]/50 dark:border-[#aceba7]/40 shadow-xs'
@@ -1470,8 +1693,8 @@ export default function PatientCommandCenter({
                 role="checkbox"
                 aria-checked={patientAppNeuropathy}
                 tabIndex={0}
-                onClick={() => setPatientAppNeuropathy(!patientAppNeuropathy)}
-                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setPatientAppNeuropathy(!patientAppNeuropathy) } }}
+                onClick={() => { isFormDirtyRef.current = true; setPatientAppNeuropathy(!patientAppNeuropathy) }}
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); isFormDirtyRef.current = true; setPatientAppNeuropathy(!patientAppNeuropathy) } }}
                 className={`p-3 rounded-2xl border cursor-pointer transition-all flex items-start justify-between gap-2.5 focus:outline-none focus:ring-2 focus:ring-teal-500 ${
                   patientAppNeuropathy
                     ? 'bg-rose-50/80 dark:bg-rose-950/40 border-rose-400 dark:border-rose-800 shadow-xs'
@@ -1553,7 +1776,10 @@ export default function PatientCommandCenter({
                 <ClinicalSelect
                   size="sm"
                   value={reviewStatus}
-                  onChange={setReviewStatus}
+                  onChange={(val) => {
+                    isFormDirtyRef.current = true
+                    setReviewStatus(val)
+                  }}
                   options={[
                     { value: 'Reviewed & Clinical Directives Issued', label: 'Reviewed & Clinical Directives Issued' },
                     { value: 'Reviewed & Prescriptions Issued', label: 'Reviewed & Prescriptions Issued' },
@@ -1575,24 +1801,68 @@ export default function PatientCommandCenter({
               <textarea
                 rows={4}
                 value={doctorNotes}
-                onChange={(e) => setDoctorNotes(e.target.value)}
+                onChange={(e) => {
+                  isFormDirtyRef.current = true
+                  setDoctorNotes(e.target.value)
+                }}
                 placeholder="Enter clinical assessment, directives, and patient care guidance..."
                 className="w-full text-xs font-normal p-3 rounded-xl bg-slate-50 dark:bg-[#15221b] border border-slate-200 dark:border-[#223229] text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-teal-500 leading-relaxed resize-none"
               />
             </div>
 
-            {/* Patient Precautions Checklist */}
+            {/* Editable Patient Precautions Checklist */}
             <div>
-              <label className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 block mb-1.5">
-                Prescribed Precautions & Home Foot-Care Regimen
-              </label>
-              <div className="space-y-1.5 bg-slate-50 dark:bg-[#15221b] p-3 rounded-2xl border border-slate-200 dark:border-[#223229]">
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="text-[11px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-400">
+                  Prescribed Precautions &amp; Home Foot-Care Regimen
+                </label>
+                <span className="text-[11px] font-mono text-slate-500">
+                  {isIntactSkin ? 'Intact-Skin Regimen' : 'Ulcer Care Regimen'}
+                </span>
+              </div>
+              <div className="space-y-2 bg-slate-50 dark:bg-[#15221b] p-3 rounded-2xl border border-slate-200 dark:border-[#223229]">
                 {precautions.map((prec, i) => (
-                  <div key={i} className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-300">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0 mt-0.5" />
-                    <span>{prec}</span>
+                  <div key={i} className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
+                    <input
+                      type="text"
+                      value={prec}
+                      onChange={(e) => updatePrecaution(i, e.target.value)}
+                      className="flex-1 bg-white dark:bg-[#0e1612] border border-slate-200 dark:border-[#223229] rounded-lg px-2.5 py-1 text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-teal-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => removePrecaution(i)}
+                      aria-label="Remove precaution"
+                      className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 ))}
+                <div className="flex gap-2 pt-1">
+                  <input
+                    type="text"
+                    value={newPrecautionText}
+                    onChange={(e) => setNewPrecautionText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault()
+                        addPrecaution(newPrecautionText)
+                      }
+                    }}
+                    placeholder="Add custom patient precaution..."
+                    className="flex-1 text-xs px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#0e1612] border border-slate-200 dark:border-[#223229] text-slate-800 dark:text-white focus:outline-none focus:border-teal-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => addPrecaution(newPrecautionText)}
+                    className="px-3 py-1.5 rounded-lg bg-[#12464e] text-white text-xs font-bold cursor-pointer inline-flex items-center gap-1"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>Add</span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -1688,12 +1958,11 @@ export default function PatientCommandCenter({
               </div>
 
               <div className="flex flex-col sm:flex-row items-center gap-3">
-                <input
-                  type="date"
+                <ClinicalDatePicker
                   min={localTodayIso}
                   value={followUpDate}
-                  onChange={(e) => {
-                    const nextVal = e.target.value
+                  onChange={(nextVal) => {
+                    isFormDirtyRef.current = true
                     setFollowUpDate(nextVal)
                     if (/^\d{4}-\d{2}-\d{2}$/.test(nextVal)) {
                       const todayStart = new Date()
@@ -1703,7 +1972,8 @@ export default function PatientCommandCenter({
                       if (Number.isFinite(diff)) setCallBackDays(diff)
                     }
                   }}
-                  className="w-full sm:w-auto flex-1 text-xs font-bold px-3 py-2 rounded-xl bg-white dark:bg-[#15221b] border border-teal-300 dark:border-teal-700 text-slate-800 dark:text-white focus:outline-none"
+                  ariaLabel="Next clinical consultation date"
+                  className="w-full sm:w-auto flex-1"
                 />
 
                 <div className="flex gap-1.5 w-full sm:w-auto">
@@ -1737,27 +2007,36 @@ export default function PatientCommandCenter({
               </div>
             )}
 
+            {isTriageNurse && (
+              <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-xs font-semibold flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" />
+                <span>Triage Nurse role: An attending physician or clinic admin must issue final clinical sign-off and prescriptions.</span>
+              </div>
+            )}
+
             {/* Direct Sign-Off Action Button in Panel */}
             <button
               onClick={handlePhysicianSignOff}
-              disabled={isVerifying || verifySuccess}
-              className={`w-full py-3 px-4 rounded-2xl text-xs font-extrabold shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer ${
+              disabled={isVerifying || verifySuccess || isTriageNurse}
+              className={`w-full py-3 px-5 rounded-full text-[13px] font-bold tracking-tight transition-all flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed ${
                 verifySuccess
-                  ? 'bg-emerald-600 text-white'
-                  : 'bg-gradient-to-r from-teal-600 to-cyan-600 hover:from-teal-500 hover:to-cyan-500 text-white hover:scale-[1.01] active:scale-[0.99]'
+                  ? 'bg-gradient-to-b from-emerald-50/95 to-teal-50/90 text-emerald-900 border border-emerald-300/80 shadow-[0_8px_20px_-10px_rgba(16,185,129,0.25),inset_0_1px_0_rgba(255,255,255,0.95)]'
+                  : 'bg-gradient-to-b from-[#16555f] to-[#0f3d44] hover:from-[#1a626d] hover:to-[#12464e] text-white border border-[#12464e] shadow-[0_14px_28px_-10px_rgba(15,61,68,0.58),inset_0_1px_0_rgba(255,255,255,0.22)] fluid-pressable disabled:opacity-60'
               }`}
             >
               {verifySuccess ? (
                 <>
-                  <Check className="w-4 h-4" />
-                  <span>Verified & Synced to Patient Mobile App</span>
+                  <span className="w-5 h-5 rounded-full bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                    <Check className="w-3 h-3" strokeWidth={3} />
+                  </span>
+                  <span>Verified &amp; Synced to Patient Mobile App</span>
                 </>
               ) : isVerifying ? (
-                <span className="animate-pulse">Transmitting Clinical Directive to HIS & Mobile...</span>
+                <span className="animate-pulse">Transmitting Clinical Directive to HIS &amp; Mobile...</span>
               ) : (
                 <>
-                  <ShieldCheck className="w-4 h-4" />
-                  <span>Physician Sign-Off & Dispatch Prescriptions to Mobile</span>
+                  <ShieldCheck className="w-4 h-4 text-[#aceba7] shrink-0" />
+                  <span>Physician Sign-Off &amp; Dispatch Prescriptions to Mobile</span>
                 </>
               )}
             </button>
@@ -1790,7 +2069,7 @@ export default function PatientCommandCenter({
             <div className="grid grid-cols-2 gap-3">
               <div className="p-3.5 rounded-2xl bg-white/70 dark:bg-[#15221b] border border-[#12464e]/10 dark:border-[#223229] shadow-2xs">
                 <span className="text-[11px] font-bold uppercase text-slate-600 dark:text-slate-400 block">Wound Area</span>
-                <div className="text-xl font-black text-slate-900 dark:text-white mt-0.5 font-mono">
+                <div className="text-xl font-extrabold tracking-tight font-sans fluid-metric text-slate-900 dark:text-white mt-0.5">
                   {patient.woundAreaCm2 ?? 0.0} <span className="text-xs font-sans font-normal text-slate-500">cm²</span>
                 </div>
                 <span className="text-[11px] text-[#12464e] dark:text-[#aceba7] font-bold">UNet++ Segmentation</span>
@@ -1798,7 +2077,7 @@ export default function PatientCommandCenter({
 
               <div className="p-3.5 rounded-2xl bg-white/70 dark:bg-[#15221b] border border-[#12464e]/10 dark:border-[#223229] shadow-2xs">
                 <span className="text-[10.5px] font-bold uppercase text-slate-500 dark:text-slate-400 block">Ulcer / Infection Signal</span>
-                <div className="text-xl font-black text-[#f43f5e] dark:text-rose-400 mt-0.5 font-mono">
+                <div className="text-xl font-extrabold tracking-tight font-sans fluid-metric text-[#f43f5e] dark:text-rose-400 mt-0.5">
                   {Number(patient.infectionRiskPercent ?? 0).toFixed(1)}%
                 </div>
                 <span className="text-[10px] text-amber-700 dark:text-amber-400 font-bold">Visual Signal · Confirm Clinically</span>
@@ -1809,36 +2088,44 @@ export default function PatientCommandCenter({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <button
                 onClick={onOpenScribeModal}
-                className="py-2.5 px-3 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-bold shadow-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer hover:scale-[1.01]"
+                className="rounded-2xl py-2.5 px-3.5 text-xs font-bold fluid-pressable flex items-center justify-start sm:justify-center gap-2.5 cursor-pointer bg-white/85 hover:bg-white text-[#12464e] border border-[#12464e]/14 shadow-[0_8px_20px_-12px_rgba(12,46,58,0.18),inset_0_1px_0_rgba(255,255,255,0.95)]"
                 title="Auto-draft editable SOAP progress note and discharge orders"
               >
-                <FileText className="w-3.5 h-3.5" />
+                <span className="w-7 h-7 rounded-xl bg-sky-500/12 text-sky-700 flex items-center justify-center shrink-0">
+                  <FileText className="w-3.5 h-3.5" />
+                </span>
                 <span>Draft SOAP &amp; Discharge Note</span>
               </button>
 
               <button
                 onClick={onOpenFhirModal}
-                className="py-2.5 px-3 rounded-xl bg-teal-600 hover:bg-teal-500 text-white text-xs font-bold shadow-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer hover:scale-[1.01]"
+                className="rounded-2xl py-2.5 px-3.5 text-xs font-bold fluid-pressable flex items-center justify-start sm:justify-center gap-2.5 cursor-pointer bg-white/85 hover:bg-white text-[#12464e] border border-[#12464e]/14 shadow-[0_8px_20px_-12px_rgba(12,46,58,0.18),inset_0_1px_0_rgba(255,255,255,0.95)]"
                 title="Export Standards-compliant HL7 FHIR Release 4 Document Bundle"
               >
-                <FileCode className="w-3.5 h-3.5" />
+                <span className="w-7 h-7 rounded-xl bg-teal-500/12 text-teal-700 flex items-center justify-center shrink-0">
+                  <FileCode className="w-3.5 h-3.5" />
+                </span>
                 <span>Export HL7 / FHIR R4</span>
               </button>
 
               <button
                 onClick={onOpenReportModal}
-                className="py-2.5 px-3 rounded-xl bg-[#12464e] hover:bg-[#12464e]/90 text-white text-xs font-bold shadow-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer hover:scale-[1.01]"
+                className="rounded-2xl py-2.5 px-3.5 text-xs font-bold fluid-pressable flex items-center justify-start sm:justify-center gap-2.5 cursor-pointer bg-[#12464e] hover:bg-[#175761] text-white border border-[#12464e] shadow-[0_10px_24px_-10px_rgba(18,70,78,0.52),inset_0_1px_0_rgba(255,255,255,0.2)]"
                 title="View and Print Official Medical Diagnostic Report"
               >
-                <FileText className="w-3.5 h-3.5" />
+                <span className="w-7 h-7 rounded-xl bg-[#aceba7]/18 text-[#aceba7] flex items-center justify-center shrink-0">
+                  <FileText className="w-3.5 h-3.5" />
+                </span>
                 <span>Clinical Report</span>
               </button>
 
               <button
                 onClick={onOpenReferralModal}
-                className="py-2.5 px-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer hover:scale-[1.01]"
+                className="rounded-2xl py-2.5 px-3.5 text-xs font-bold fluid-pressable flex items-center justify-start sm:justify-center gap-2.5 cursor-pointer bg-rose-50/90 hover:bg-rose-100/90 text-rose-800 border border-rose-200/85 shadow-[0_8px_20px_-12px_rgba(225,29,72,0.22),inset_0_1px_0_rgba(255,255,255,0.95)]"
               >
-                <Siren className="w-3.5 h-3.5" />
+                <span className="w-7 h-7 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0">
+                  <Siren className="w-3.5 h-3.5" />
+                </span>
                 <span>Vascular Directive</span>
               </button>
             </div>
@@ -1969,7 +2256,7 @@ export default function PatientCommandCenter({
                 <span className="text-[10px] font-extrabold uppercase text-slate-400 dark:text-slate-500 block">
                   Est. Volume (2D Heuristic)
                 </span>
-                <div className="text-2xl font-black text-teal-600 dark:text-teal-400 mt-1 font-mono">
+                <div className="text-2xl font-extrabold tracking-tight font-sans fluid-metric text-teal-600 dark:text-teal-400 mt-1">
                   {woundVolumeCm3} <span className="text-xs font-sans font-normal text-slate-500">cm³</span>
                 </div>
                 <span className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 block">
@@ -1982,13 +2269,21 @@ export default function PatientCommandCenter({
                   <span className="text-[10px] font-extrabold uppercase text-slate-400 dark:text-slate-500">
                     Est. Max Depth
                   </span>
-                  <span className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded ${
-                    maxDepthMm >= 4.0 ? 'bg-rose-500/10 text-rose-500' : 'bg-emerald-500/10 text-emerald-500'
+                  <span className={`text-[10.5px] font-sans font-bold tracking-wide px-1.5 py-0.5 rounded ${
+                    probeToBoneDeep || patient.depthScore === 1
+                      ? 'bg-rose-500/10 text-rose-600'
+                      : depthVisualAlert || maxDepthMm >= 4.0
+                      ? 'bg-amber-500/10 text-amber-700'
+                      : 'bg-emerald-500/10 text-emerald-600'
                   }`}>
-                    {maxDepthMm >= 4.0 ? 'HIGH RISK' : 'SHALLOW EST.'}
+                    {probeToBoneDeep || patient.depthScore === 1
+                      ? 'CONFIRMED DEEP'
+                      : depthVisualAlert || maxDepthMm >= 4.0
+                      ? '2D SHADING ALERT — CONFIRM'
+                      : 'SHALLOW EST.'}
                   </span>
                 </div>
-                <div className="text-2xl font-black text-[#f43f5e] dark:text-rose-400 mt-1 font-mono">
+                <div className="text-2xl font-extrabold tracking-tight font-sans fluid-metric text-[#f43f5e] dark:text-rose-400 mt-1">
                   {maxDepthMm} <span className="text-xs font-sans font-normal text-slate-500">mm</span>
                 </div>
                 <span className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 block">

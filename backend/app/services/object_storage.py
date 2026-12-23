@@ -20,7 +20,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Optional
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 from PIL import Image
@@ -99,7 +99,7 @@ def _aws_sigv4_headers(
 ) -> Dict[str, str]:
     parsed = urlsplit(url)
     host = parsed.netloc
-    canonical_uri = quote(parsed.path or "/", safe="/-_.~")
+    canonical_uri = quote(unquote(parsed.path or "/"), safe="/-_.~")
     canonical_query = parsed.query or ""
 
     now = datetime.now(timezone.utc)
@@ -283,10 +283,21 @@ class ClinicalObjectStorage:
                 raise RuntimeError(f"S3/R2 upload failed ({resp.status_code}): {resp.text[:200]}")
             return rel_key
 
-        # Local filesystem backend
+        # Local filesystem backend (atomic temp write + os.replace)
         local_p = self._local_path(rel_key)
         local_p.parent.mkdir(parents=True, exist_ok=True)
-        local_p.write_bytes(data)
+        import uuid as _uuid
+        tmp_p = local_p.with_name(f".{local_p.name}.{_uuid.uuid4().hex[:8]}.tmp")
+        try:
+            tmp_p.write_bytes(data)
+            os.replace(str(tmp_p), str(local_p))
+        except Exception:
+            try:
+                if tmp_p.exists():
+                    tmp_p.unlink()
+            except Exception:
+                pass
+            raise
         return rel_key
 
     def get_bytes(self, key_or_path: str) -> Optional[bytes]:
@@ -414,7 +425,24 @@ class ClinicalObjectStorage:
                         settings.S3_SECRET_ACCESS_KEY,
                     )
                     resp = self._client().head(url, headers=headers, timeout=5.0)
-                    ok = resp.status_code in (200, 204)
+                    if resp.status_code in (200, 204):
+                        ok = True
+                    elif resp.status_code == 403:
+                        # Object-scoped R2/S3 credentials without s3:ListBucket return 403 on HEAD /{bucket};
+                        # verify read/object auth against a non-existent probe key (404 = valid object access, 403 = denied).
+                        probe_url = f"{url}/.heal6-health-probe"
+                        probe_headers = _aws_sigv4_headers(
+                            "HEAD",
+                            probe_url,
+                            b"",
+                            settings.S3_REGION or "auto",
+                            settings.S3_ACCESS_KEY_ID,
+                            settings.S3_SECRET_ACCESS_KEY,
+                        )
+                        probe_resp = self._client().head(probe_url, headers=probe_headers, timeout=5.0)
+                        ok = probe_resp.status_code in (200, 204, 404)
+                    else:
+                        ok = False
             except Exception as exc:
                 logger.warning("Remote object storage probe failed (%s): %s", mode, exc)
                 ok = False

@@ -1,4 +1,7 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState } from 'react'
+import ClinicalDatePicker from './ClinicalDatePicker'
+import ClinicalSelect from './ClinicalSelect'
+import { FluidModal, MetricBadge } from './fluid'
 import {
   CalendarCheck,
   X,
@@ -37,13 +40,13 @@ function parseIcsWindow(preferredDate, preferredTime, timeText) {
   return { dtStamp: fmt(new Date()), dtStart: fmt(start), dtEnd: fmt(end) }
 }
 
-function getStatusBadgeClass(status) {
+function getStatusTone(status) {
   const s = String(status || 'REQUESTED').toUpperCase()
-  if (s === 'CONFIRMED') return 'bg-emerald-600 text-white'
-  if (s === 'RESCHEDULED') return 'bg-sky-600 text-white'
-  if (s === 'COMPLETED') return 'bg-teal-700 text-white'
-  if (s === 'CANCELLED') return 'bg-rose-600 text-white'
-  return 'bg-amber-500 text-white'
+  if (s === 'CONFIRMED') return 'low'
+  if (s === 'RESCHEDULED') return 'info'
+  if (s === 'COMPLETED') return 'accent'
+  if (s === 'CANCELLED') return 'critical'
+  return 'moderate'
 }
 
 function getTodayLocalIso() {
@@ -60,17 +63,6 @@ export default function AppointmentModal({ isOpen, onClose, data, appointment, a
   const [reschedDate, setReschedDate] = useState(todayIso)
   const [reschedTime, setReschedTime] = useState('10:00 AM')
   const [reschedSaving, setReschedSaving] = useState(false)
-
-  useEffect(() => {
-    if (!isOpen) return
-    const onKeyDown = (e) => {
-      if (e.key === 'Escape') onClose?.()
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [isOpen, onClose])
-
-  if (!isOpen) return null
 
   const activeList = appointments.length > 0
     ? appointments
@@ -148,207 +140,206 @@ export default function AppointmentModal({ isOpen, onClose, data, appointment, a
   }
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="Clinic Appointment Status"
-      onClick={onClose}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 no-print animate-fade-in"
+    <FluidModal
+      isOpen={Boolean(isOpen)}
+      onClose={onClose}
+      maxWidthClass="max-w-lg"
+      ariaLabel="Clinic Appointment Status"
+      backdropClassName="no-print"
+      panelClassName="rounded-[28px] max-h-[90vh] flex flex-col bg-white/95 backdrop-blur-2xl border border-white/85 shadow-[0_36px_90px_-20px_rgba(12,38,48,0.34),0_6px_20px_-6px_rgba(12,38,48,0.12),inset_0_1.5px_0_rgba(255,255,255,0.96)] text-slate-900"
     >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="bg-white rounded-3xl shadow-2xl w-full max-w-lg overflow-hidden border border-teal-500/20 max-h-[90vh] flex flex-col"
-      >
+      {/* Deep Teal Signature Header (matched to Doctor Portal screenshots) */}
+      <div className="bg-[#12464e] px-6 py-4 flex items-center justify-between gap-3 shrink-0">
+        <div className="flex items-center gap-3.5 min-w-0">
+          <div className="w-10 h-10 rounded-2xl bg-white/12 border border-white/15 text-[#aceba7] flex items-center justify-center shrink-0">
+            <CalendarCheck weight="bold" className="text-xl" />
+          </div>
+          <div className="min-w-0">
+            <h3 className="font-extrabold text-[15.5px] text-white tracking-[-0.015em] leading-snug">Clinic Appointment Status</h3>
+            <p className="text-[12px] text-[#cfe5e2]/85 font-medium mt-0.5 fluid-metric">
+              {activeList.length > 0
+                ? `${activeList.length} appointment record(s) · Latest Ref: ${activeList[0].id}`
+                : 'No active request in this session'}
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Close modal"
+          className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center transition-colors text-white/85 hover:text-white fluid-pressable cursor-pointer shrink-0"
+        >
+          <X weight="bold" className="text-base" />
+        </button>
+      </div>
 
-        {/* Modal Header */}
-        <div className="bg-[#0F594E] px-6 py-4 flex items-center justify-between text-white shrink-0">
-          <div className="flex items-center gap-2.5">
-            <CalendarCheck weight="bold" className="text-2xl" />
-            <div>
-              <h3 className="font-extrabold text-base tracking-tight">Clinic Appointment Status</h3>
-              <p className="text-xs text-teal-200">
-                {activeList.length > 0
-                  ? `${activeList.length} appointment record(s) · Latest Ref: ${activeList[0].id}`
-                  : 'No active request in this session'}
+      {/* Modal Body */}
+      <div className="p-6 overflow-y-auto space-y-5 bg-gradient-to-b from-[#f8fcfb] via-[#fbfefd] to-white">
+        {toast && (
+          <div className={`p-3 rounded-xl text-xs font-bold flex items-center gap-2 border animate-fade-in ${
+            toast.type === 'error'
+              ? 'bg-rose-50 text-rose-800 border-rose-300'
+              : 'bg-emerald-50 text-emerald-800 border-emerald-300'
+          }`}>
+            {toast.type === 'error' ? (
+              <WarningCircle weight="fill" className="text-lg shrink-0 text-rose-600" />
+            ) : (
+              <CheckCircle weight="fill" className="text-lg shrink-0 text-emerald-600" />
+            )}
+            <span>{toast.text}</span>
+          </div>
+        )}
+
+        {activeList.length === 0 ? (
+          <div className="p-6 rounded-2xl bg-white/85 border border-dashed border-[#12464e]/18 text-center space-y-2.5">
+            <div className="w-12 h-12 rounded-2xl bg-[#edf7f6] text-[#12464e]/55 flex items-center justify-center mx-auto">
+              <CalendarCheck weight="duotone" className="text-3xl" />
+            </div>
+            <p className="text-sm font-extrabold text-[#0f3d44]">No Clinic Appointment Requested Yet</p>
+            <p className="text-xs text-slate-500 leading-relaxed max-w-sm mx-auto">
+              Use the <strong>Request Clinic Consultation</strong> button on your screening report to submit a visit request directly to the clinic&apos;s Doctor Portal.
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            {activeList.map((appt) => {
+              const rawId = appt.rawId ?? (typeof appt.id === 'number' ? appt.id : Number(String(appt.id || '').replace(/^APPT-/i, '')) || null)
+              const statusUpper = String(appt.status || 'REQUESTED').toUpperCase()
+              const isCancelled = statusUpper === 'CANCELLED'
+              const isCompleted = statusUpper === 'COMPLETED'
+              const timeLine = appt.timeText || `${appt.preferredDate || 'TBD'}${appt.preferredTime ? ` at ${appt.preferredTime}` : ''}`
+              return (
+                <div key={appt.id || rawId} className="spotlight-card space-y-3 p-4.5 rounded-2xl border bg-white border-[#12464e]/12 shadow-[0_8px_22px_-12px_rgba(15,42,54,0.12)]">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 relative z-10">
+                    <div>
+                      <p className="font-extrabold text-sm text-slate-900">{appt.title || appt.reason || 'Clinic Consultation'}</p>
+                      {appt.provider && <p className="text-xs text-slate-500 mt-0.5">{appt.provider}</p>}
+                      <p className="text-xs font-bold mt-1.5 flex items-center gap-1.5 text-[#12464e] fluid-metric">
+                        <Clock weight="bold" className="text-sm" />
+                        <span>{timeLine}</span>
+                      </p>
+                    </div>
+                    <MetricBadge tone={getStatusTone(statusUpper)} dot className="uppercase tracking-wide self-start sm:self-center">
+                      {statusUpper}
+                    </MetricBadge>
+                  </div>
+
+                  {!isCancelled && (
+                    <div className="space-y-2 pt-1 relative z-10">
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => downloadIcsCalendar(appt)}
+                          className="flex-1 py-2 px-3.5 bg-white border border-slate-200/90 hover:border-[#12464e]/35 hover:bg-[#edf7f6]/50 text-slate-700 hover:text-[#12464e] rounded-full text-xs font-bold flex items-center justify-center gap-1.5 fluid-pressable cursor-pointer"
+                        >
+                          <CalendarPlus weight="bold" className="text-base text-[#12464e]" />
+                          <span>Add to Calendar (.ics)</span>
+                        </button>
+                        {!isCompleted && rawId && onRescheduleAppointment && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (reschedId === rawId) {
+                                setReschedId(null)
+                              } else {
+                                setReschedId(rawId)
+                                setReschedDate(appt.preferredDate && appt.preferredDate >= todayIso ? appt.preferredDate : todayIso)
+                                setReschedTime(appt.preferredTime || '10:00 AM')
+                              }
+                            }}
+                            className="py-2 px-3.5 bg-white border border-[#12464e]/25 hover:bg-[#edf7f6] text-[#12464e] rounded-full text-xs font-bold fluid-pressable cursor-pointer"
+                          >
+                            {reschedId === rawId ? 'Close' : 'Reschedule'}
+                          </button>
+                        )}
+                        {!isCompleted && rawId && onCancelAppointment && (
+                          confirmCancelId === rawId ? (
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleCancel(rawId)}
+                                disabled={cancellingId === rawId}
+                                className="py-2 px-3.5 bg-rose-600 hover:bg-rose-700 text-white rounded-full text-xs font-bold fluid-pressable cursor-pointer disabled:opacity-50"
+                              >
+                                {cancellingId === rawId ? 'Cancelling...' : 'Confirm Cancel'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmCancelId(null)}
+                                className="py-2 px-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-full text-xs font-bold fluid-pressable cursor-pointer"
+                              >
+                                Keep
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmCancelId(rawId)}
+                              className="py-2 px-3.5 bg-white border border-rose-200 hover:bg-rose-50 text-rose-700 rounded-full text-xs font-bold fluid-pressable cursor-pointer"
+                            >
+                              Cancel Request
+                            </button>
+                          )
+                        )}
+                      </div>
+                      {reschedId === rawId && (
+                        <div className="p-3 rounded-2xl bg-[#f4faf9] border border-[#12464e]/12 grid grid-cols-1 sm:grid-cols-3 gap-2 items-end">
+                          <div>
+                            <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">New Date</label>
+                            <ClinicalDatePicker
+                              size="sm"
+                              min={todayIso}
+                              value={reschedDate}
+                              onChange={setReschedDate}
+                              ariaLabel="New appointment date"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">New Time</label>
+                            <ClinicalSelect
+                              size="sm"
+                              value={reschedTime}
+                              onChange={setReschedTime}
+                              options={['09:00 AM', '10:00 AM', '11:30 AM', '02:00 PM', '04:00 PM']}
+                              ariaLabel="New appointment time"
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleReschedule(rawId)}
+                            disabled={reschedSaving}
+                            className="py-2 px-3 bg-[#12464e] hover:bg-[#0e373e] text-white rounded-full text-xs font-bold fluid-pressable cursor-pointer disabled:opacity-50"
+                          >
+                            {reschedSaving ? 'Saving...' : 'Save Time'}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+
+            <div className="p-3.5 rounded-2xl bg-[#edf7f6]/75 border border-[#12464e]/12 text-xs text-slate-600 flex items-start gap-2.5">
+              <Info weight="fill" className="text-[#12464e] text-lg shrink-0 mt-0.5" />
+              <p className="leading-relaxed">
+                New consultation requests begin as <strong>REQUESTED</strong> until confirmed by your clinic physician. If symptoms worsen suddenly before your visit, seek urgent in-person care immediately.
               </p>
             </div>
           </div>
-          <button
-            onClick={onClose}
-            className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center transition-colors text-white font-bold cursor-pointer"
-          >
-            <X weight="bold" className="text-lg" />
-          </button>
-        </div>
-
-        {/* Modal Body */}
-        <div className="p-6 overflow-y-auto space-y-5">
-          {toast && (
-            <div className={`p-3 rounded-xl text-xs font-bold flex items-center gap-2 border animate-in fade-in ${
-              toast.type === 'error'
-                ? 'bg-rose-50 text-rose-800 border-rose-300'
-                : 'bg-emerald-100 text-emerald-800 border-emerald-300'
-            }`}>
-              {toast.type === 'error' ? (
-                <WarningCircle weight="fill" className="text-lg shrink-0 text-rose-600" />
-              ) : (
-                <CheckCircle weight="fill" className="text-lg shrink-0 text-emerald-600" />
-              )}
-              <span>{toast.text}</span>
-            </div>
-          )}
-
-          {activeList.length === 0 ? (
-            <div className="p-5 rounded-2xl bg-slate-50 border border-slate-200 text-center space-y-2">
-              <CalendarCheck weight="duotone" className="text-4xl text-slate-400 mx-auto" />
-              <p className="text-sm font-extrabold text-slate-800">No Clinic Appointment Requested Yet</p>
-              <p className="text-xs text-slate-500 leading-relaxed">
-                Use the <strong>Request Clinic Consultation</strong> button on your screening report to submit a visit request directly to the clinic&apos;s Doctor Portal.
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-4">
-              {activeList.map((appt) => {
-                const rawId = appt.rawId ?? (typeof appt.id === 'number' ? appt.id : Number(String(appt.id || '').replace(/^APPT-/i, '')) || null)
-                const statusUpper = String(appt.status || 'REQUESTED').toUpperCase()
-                const isCancelled = statusUpper === 'CANCELLED'
-                const isCompleted = statusUpper === 'COMPLETED'
-                const timeLine = appt.timeText || `${appt.preferredDate || 'TBD'}${appt.preferredTime ? ` at ${appt.preferredTime}` : ''}`
-                return (
-                  <div key={appt.id || rawId} className="space-y-2.5 p-4 rounded-2xl border bg-teal-50/50 border-teal-200/80">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                      <div>
-                        <p className="font-extrabold text-sm text-slate-900">{appt.title || appt.reason || 'Clinic Consultation'}</p>
-                        {appt.provider && <p className="text-xs text-slate-600 mt-0.5">{appt.provider}</p>}
-                        <p className="text-xs font-bold mt-1.5 flex items-center gap-1.5 text-teal-700">
-                          <Clock weight="bold" className="text-sm" />
-                          <span>{timeLine}</span>
-                        </p>
-                      </div>
-                      <span className={`text-[11px] font-extrabold px-2.5 py-1 rounded-lg uppercase tracking-wider self-start sm:self-center ${getStatusBadgeClass(statusUpper)}`}>
-                        {statusUpper}
-                      </span>
-                    </div>
-
-                    {!isCancelled && (
-                      <div className="space-y-2 pt-1">
-                        <div className="flex flex-wrap gap-2">
-                          <button
-                            onClick={() => downloadIcsCalendar(appt)}
-                            className="flex-1 py-2 px-3 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer"
-                          >
-                            <CalendarPlus weight="bold" className="text-base text-teal-600" />
-                            <span>Add to Calendar (.ics)</span>
-                          </button>
-                          {!isCompleted && rawId && onRescheduleAppointment && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (reschedId === rawId) {
-                                  setReschedId(null)
-                                } else {
-                                  setReschedId(rawId)
-                                  setReschedDate(appt.preferredDate && appt.preferredDate >= todayIso ? appt.preferredDate : todayIso)
-                                  setReschedTime(appt.preferredTime || '10:00 AM')
-                                }
-                              }}
-                              className="py-2 px-3 bg-white border border-teal-300 hover:bg-teal-50 text-teal-800 rounded-xl text-xs font-bold transition-all cursor-pointer"
-                            >
-                              {reschedId === rawId ? 'Close' : 'Reschedule'}
-                            </button>
-                          )}
-                          {!isCompleted && rawId && onCancelAppointment && (
-                            confirmCancelId === rawId ? (
-                              <div className="flex items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() => handleCancel(rawId)}
-                                  disabled={cancellingId === rawId}
-                                  className="py-2 px-3 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold cursor-pointer disabled:opacity-50"
-                                >
-                                  {cancellingId === rawId ? 'Cancelling...' : 'Confirm Cancel'}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmCancelId(null)}
-                                  className="py-2 px-2.5 bg-slate-100 text-slate-700 rounded-xl text-xs font-bold cursor-pointer"
-                                >
-                                  Keep
-                                </button>
-                              </div>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => setConfirmCancelId(rawId)}
-                                className="py-2 px-3 bg-white border border-rose-300 hover:bg-rose-50 text-rose-700 rounded-xl text-xs font-bold transition-all cursor-pointer"
-                              >
-                                Cancel Request
-                              </button>
-                            )
-                          )}
-                        </div>
-                        {reschedId === rawId && (
-                          <div className="p-3 rounded-xl bg-white border border-teal-200 grid grid-cols-1 sm:grid-cols-3 gap-2 items-end">
-                            <div>
-                              <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">New Date</label>
-                              <input
-                                type="date"
-                                min={todayIso}
-                                value={reschedDate}
-                                onChange={(e) => setReschedDate(e.target.value)}
-                                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs font-bold text-slate-800"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">New Time</label>
-                              <select
-                                value={reschedTime}
-                                onChange={(e) => setReschedTime(e.target.value)}
-                                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs font-bold text-slate-800 bg-white"
-                              >
-                                <option>09:00 AM</option>
-                                <option>10:00 AM</option>
-                                <option>11:30 AM</option>
-                                <option>02:00 PM</option>
-                                <option>04:00 PM</option>
-                              </select>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => handleReschedule(rawId)}
-                              disabled={reschedSaving}
-                              className="py-2 px-3 bg-teal-600 hover:bg-teal-700 text-white rounded-lg text-xs font-bold cursor-pointer disabled:opacity-50"
-                            >
-                              {reschedSaving ? 'Saving...' : 'Save New Time'}
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )
-              })}
-
-              <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 text-xs text-slate-600 flex items-start gap-2.5">
-                <Info weight="fill" className="text-teal-600 text-lg shrink-0 mt-0.5" />
-                <p className="leading-relaxed">
-                  New consultation requests begin as <strong>REQUESTED</strong> until confirmed by your clinic physician. If symptoms worsen suddenly before your visit, seek urgent in-person care immediately.
-                </p>
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* Footer */}
-        <div className="p-4 bg-slate-50 border-t border-slate-200 flex justify-end shrink-0">
-          <button
-            onClick={onClose}
-            className="px-6 py-2.5 bg-slate-800 hover:bg-slate-700 text-white font-bold rounded-xl text-xs transition-colors cursor-pointer"
-          >
-            Done
-          </button>
-        </div>
+        )}
       </div>
-    </div>
+
+      {/* Footer */}
+      <div className="px-6 py-4 bg-white/95 border-t border-[#12464e]/[0.08] flex justify-end shrink-0">
+        <button
+          type="button"
+          onClick={onClose}
+          className="px-6 py-2.5 bg-[#12464e] hover:bg-[#0e373e] text-white font-bold rounded-full text-xs shadow-[0_8px_20px_-8px_rgba(18,70,78,0.5)] fluid-pressable cursor-pointer"
+        >
+          Done
+        </button>
+      </div>
+    </FluidModal>
   )
 }

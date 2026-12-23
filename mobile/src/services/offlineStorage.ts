@@ -7,7 +7,6 @@ const MAX_CACHED_RECORDS = 20;
 const MAX_INLINE_STR_LEN = 12000; // Strip huge base64 images (>12KB) so Android AsyncStorage 6MB SQLite cap is never hit
 
 const HEAVY_MEDIA_KEYS = new Set([
-  'originalImage',
   'maskImage',
   'aiMaskImage',
   'maskImageBase64',

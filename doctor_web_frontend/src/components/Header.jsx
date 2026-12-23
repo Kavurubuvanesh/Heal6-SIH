@@ -10,8 +10,10 @@ import {
   Plus,
   Sparkles,
   Lock,
-  FileText
+  FileText,
+  Pencil
 } from 'lucide-react'
+import { GlassNav, MetricBadge } from './fluid'
 
 export default function Header({
   patient,
@@ -20,10 +22,10 @@ export default function Header({
   onReset,
   onOpenReportModal,
   onOpenReferralModal,
-  onOpenArchitectureModal,
   onOpenFhirModal,
   onOpenScribeModal,
-  onOpenFederatedModal,
+  canEditDemographics = false,
+  onOpenEditDemographics = null,
   isAnalyzing,
   isLiveBackend = false,
   streamStatus = { isConnected: false, protocol: 'DISCONNECTED', latencyMs: 0 }
@@ -77,16 +79,7 @@ export default function Header({
       rawTriageUpper.includes('URGENT') ||
       rawTriageUpper.includes('HIGH'))
 
-  const triageBadgeClasses = isCriticalTriage
-    ? 'bg-rose-500/10 dark:bg-rose-950/40 border-rose-500/30 dark:border-rose-800/60 text-rose-600 dark:text-rose-300'
-    : isModerateTriage
-      ? 'bg-amber-500/10 dark:bg-amber-950/40 border-amber-500/30 dark:border-amber-800/60 text-amber-700 dark:text-amber-300'
-      : 'bg-emerald-500/10 dark:bg-emerald-950/40 border-emerald-500/30 dark:border-emerald-800/60 text-emerald-700 dark:text-emerald-300'
-  const triageDotClasses = isCriticalTriage
-    ? 'bg-rose-500 dark:bg-rose-400'
-    : isModerateTriage
-      ? 'bg-amber-500 dark:bg-amber-400'
-      : 'bg-emerald-500 dark:bg-emerald-400'
+  const triageTone = isCriticalTriage ? 'critical' : isModerateTriage ? 'moderate' : 'low'
 
   const doctorDisplayName = loggedInDoctor?.name || 'Attending Physician'
   const doctorCredentialBadge =
@@ -103,9 +96,11 @@ export default function Header({
   const formattedLocation = formatMetaValue(patient.locationLabel)
 
   return (
-    <header className="px-4 sm:px-6 py-3.5 md:sticky md:top-0 z-20 transition-all duration-300 bg-[#f4f8f5]/90 dark:bg-[#0e120f]/90 backdrop-blur-xl border-b border-[#12464e]/10 dark:border-[#223229]">
-      {/* Patient Header Card */}
-      <div className="w-full rounded-2xl bg-white/90 dark:bg-[#141c17]/95 border border-slate-200/90 dark:border-[#223229] p-3.5 sm:p-4 shadow-sm flex flex-col gap-3">
+    <GlassNav
+      as="header"
+      position="header"
+      className="md:sticky md:top-3 z-20 mx-4 sm:mx-6 mt-3 rounded-[24px] p-3.5 sm:p-4 flex flex-col gap-3 transition-all duration-300"
+    >
 
         {/* ROW 1: Identity & Status Up Top + Actions */}
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -127,20 +122,15 @@ export default function Header({
 
             {/* Badges Inline Strip */}
             <div className="flex items-center gap-2 flex-wrap">
-              {/* Triage Level Badge (Semantic Risk Color) */}
-              <span className={`inline-flex items-center gap-1.5 px-3 py-0.5 rounded-full text-xs font-medium border shrink-0 ${triageBadgeClasses}`}>
-                <span className={`w-1.5 h-1.5 rounded-full ${triageDotClasses}`} />
-                <span>{formatTriageText(patient.triageLevel)}</span>
-              </span>
+              {/* Triage Level Badge (WCAG AA Semantic Tone) */}
+              <MetricBadge tone={triageTone} dot>
+                {formatTriageText(patient.triageLevel)}
+              </MetricBadge>
 
               {/* Simulation / AI Status Badge */}
-              <span className={`inline-flex items-center gap-1.5 px-3 py-0.5 rounded-full text-xs font-medium border shrink-0 ${isLiveBackend
-                  ? 'bg-emerald-500/10 dark:bg-emerald-950/40 border-emerald-500/30 dark:border-emerald-800/60 text-emerald-700 dark:text-emerald-300'
-                  : 'bg-amber-500/10 dark:bg-amber-950/40 border-amber-500/30 dark:border-amber-800/60 text-amber-700 dark:text-amber-300'
-                }`}>
-                <span className={`w-1.5 h-1.5 rounded-full ${isLiveBackend ? 'bg-emerald-500 dark:bg-emerald-400 animate-pulse' : 'bg-amber-500 dark:bg-amber-400'}`} />
-                <span>{isLiveBackend ? 'PyTorch AI active' : 'Offline simulation'}</span>
-              </span>
+              <MetricBadge tone={isLiveBackend ? 'low' : 'moderate'} dot pulse={isLiveBackend}>
+                {isLiveBackend ? 'PyTorch AI active' : 'Backend offline'}
+              </MetricBadge>
 
               {/* Doctor Status Badge */}
               <button
@@ -160,12 +150,12 @@ export default function Header({
           {/* Right: Date/Time + Reset + Clinical Report CTA */}
           <div className="flex items-center gap-2.5 shrink-0 ml-auto">
             {/* Live Date & Time */}
-            <div className="hidden md:flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-100/90 dark:bg-[#0e120f]/80 border border-slate-200 dark:border-white/10 text-xs text-slate-600 dark:text-slate-300 font-medium shadow-2xs">
+            <div className="hidden md:flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-100/80 border border-slate-200/80 text-xs text-slate-600 font-medium fluid-metric">
               <div className="flex items-center gap-1">
                 <Calendar className="w-3.5 h-3.5 text-slate-400" />
                 <span>{formattedDate}</span>
               </div>
-              <span className="text-slate-300 dark:text-slate-700">|</span>
+              <span className="text-slate-300">|</span>
               <div className="flex items-center gap-1 font-mono">
                 <Clock className="w-3.5 h-3.5 text-slate-400" />
                 <span>{formattedTime}</span>
@@ -176,7 +166,7 @@ export default function Header({
             <button
               onClick={onReset}
               disabled={isAnalyzing}
-              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white bg-slate-100/90 dark:bg-[#0e120f]/80 border border-slate-200 dark:border-white/10 hover:border-slate-400 dark:hover:border-white/20 rounded-xl transition-all shadow-2xs disabled:opacity-50 cursor-pointer"
+              className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:text-slate-900 bg-white/90 border border-slate-200/90 hover:border-slate-300 rounded-full fluid-pressable shadow-2xs disabled:opacity-50 cursor-pointer"
               title="Refresh live chart and queue data"
               aria-label="Refresh chart data"
             >
@@ -184,12 +174,24 @@ export default function Header({
               <span>Refresh</span>
             </button>
 
+            {canEditDemographics && onOpenEditDemographics && (
+              <button
+                type="button"
+                onClick={onOpenEditDemographics}
+                className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-[#12464e] bg-white/90 border border-slate-200/90 hover:border-[#12464e]/40 rounded-full fluid-pressable shadow-2xs cursor-pointer"
+                title="Edit patient demographics and wound site"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+                <span>Edit Profile</span>
+              </button>
+            )}
+
             {/* Primary CTA: Clinical Report */}
             <button
               onClick={onOpenReportModal}
-              className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-bold text-white bg-[#1f6343] hover:bg-[#257751] dark:bg-[#1f6343] dark:hover:bg-[#257751] border border-[#2d8d5f] rounded-xl transition-all shadow-sm hover:scale-[1.02] active:scale-[0.98] cursor-pointer"
+              className="flex items-center gap-1.5 px-4 py-1.5 text-xs font-bold text-white bg-[#12464e] hover:bg-[#175761] border border-[#12464e] rounded-full fluid-pressable shadow-[0_8px_18px_-8px_rgba(18,70,78,0.5)] cursor-pointer"
             >
-              <Sparkles className="w-3.5 h-3.5 text-emerald-200" />
+              <Sparkles className="w-3.5 h-3.5 text-[#aceba7]" />
               <span>Clinical Report</span>
             </button>
           </div>
@@ -255,8 +257,7 @@ export default function Header({
           )}
         </div>
 
-      </div>
-    </header>
+    </GlassNav>
   )
 }
 

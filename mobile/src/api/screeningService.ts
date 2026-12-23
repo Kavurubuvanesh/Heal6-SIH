@@ -235,13 +235,15 @@ export const ScreeningService = {
     patientIdentifier: string,
     patientNotes: string,
     reportNumber?: string,
-    extraPhotos?: string[]
+    extraPhotos?: string[],
+    assessmentId?: string
   ): Promise<{ status: string; message?: string }> {
     const { data } = await apiClient.post<any>(
       `/api/v1/patients/${encodeURIComponent(patientIdentifier)}/reverify`,
       {
         patientNotes,
         ...(reportNumber ? { reportNumber } : {}),
+        ...(assessmentId ? { assessmentId } : {}),
         ...(extraPhotos && extraPhotos.length > 0 ? { extraPhotos } : {}),
       }
     );
@@ -258,5 +260,11 @@ export const ScreeningService = {
   async getMyReferrals(): Promise<PatientReferral[]> {
     const res = await this.getMyReferralsResult();
     return res.referrals;
+  },
+  async acknowledgeReferral(referralCode: string): Promise<{ success: boolean; referralCode: string; status: string }> {
+    const { data } = await apiClient.post<{ success: boolean; referralCode: string; status: string }>(
+      `/api/v1/screenings/referrals/${encodeURIComponent(referralCode)}/acknowledge`
+    );
+    return data;
   },
 };

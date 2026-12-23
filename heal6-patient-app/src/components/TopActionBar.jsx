@@ -1,5 +1,6 @@
-import React from 'react';
-import { Printer, ArrowClockwise, Camera, ShieldCheck, Lightning, CloudCheck, CloudArrowUp } from '@phosphor-icons/react';
+import React from 'react'
+import { Printer, ArrowClockwise, Camera, ShieldCheck, Lightning, CloudCheck, CloudArrowUp } from '@phosphor-icons/react'
+import { GlassNav, MetricBadge } from './fluid'
 
 export default function TopActionBar({
   onOpenReverify,
@@ -14,90 +15,103 @@ export default function TopActionBar({
   onDownloadPdf,
   webAccountUser = null,
   onOpenMyReports,
+  onOpenRecover,
   onSignOut,
 }) {
   const handlePdfClick = () => {
     if (onDownloadPdf) {
-      onDownloadPdf();
-      return;
+      onDownloadPdf()
+      return
     }
     if (isOfflineEdge) {
-      window.print();
-      return;
+      window.print()
+      return
     }
     // Only open a signed PDF URL containing ?token= (never an unsigned URL that returns HTTP 401)
     if (pdfUrl && pdfUrl.includes('token=')) {
-      window.open(pdfUrl, '_blank', 'noopener,noreferrer');
+      window.open(pdfUrl, '_blank', 'noopener,noreferrer')
     } else {
-      window.print();
+      window.print()
     }
-  };
+  }
 
   return (
-    // The "no-print" class ensures this entire bar vanishes when downloading the PDF
-    <div className="w-full bg-[#111315] border-b border-[#2a2d32] px-4 md:px-8 py-3.5 flex justify-between items-center no-print sticky top-0 z-50 shadow-md">
-
+    <GlassNav
+      as="header"
+      position="header"
+      className="sticky top-3 z-50 mx-3 md:mx-6 mt-3 max-w-[1160px] xl:mx-auto rounded-[24px] px-4 md:px-5 py-2.5 flex flex-wrap justify-between items-center gap-3 no-print transition-all duration-300"
+    >
       {/* Brand & Sync Telemetry */}
-      <div className="flex items-center gap-3 md:gap-4">
+      <div className="flex items-center gap-2.5 md:gap-3 flex-wrap min-w-0">
         <button
+          type="button"
           onClick={onNewScan}
-          className="flex items-center gap-2 text-slate-300 hover:text-teal-400 font-bold text-xs md:text-sm tracking-wide transition-colors cursor-pointer group"
+          className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-white/90 hover:bg-white border border-slate-200/90 hover:border-[#12464e]/35 text-[#0f3d44] font-bold text-xs tracking-wide shadow-2xs fluid-pressable hover:-translate-y-[1px] cursor-pointer group"
           title="Return to Camera Intake"
         >
-          <Camera weight="bold" className="text-base group-hover:scale-110 transition-transform" />
+          <Camera weight="bold" className="text-sm text-[#12464e] group-hover:scale-110 transition-transform" />
           <span>Intake Portal</span>
         </button>
 
-        <span className="text-slate-600">/</span>
+        <span className="hidden sm:inline text-slate-300">/</span>
 
-        <span className="text-[11px] font-mono text-slate-400 flex items-center gap-1">
-          <ShieldCheck weight="fill" className="text-teal-500 text-sm" />
-          <span className="hidden sm:inline">IWGDF 2023 Clinical SINBAD Protocol</span>
-          <span className="sm:hidden">IWGDF Verified</span>
+        <span className="hidden sm:inline-flex items-center gap-1.5 text-[11px] font-mono font-semibold text-slate-600">
+          <ShieldCheck weight="fill" className="text-[#12464e] text-sm" />
+          <span>IWGDF 2023 SINBAD</span>
         </span>
 
         {/* Dynamic Edge vs Cloud Sync Status Badge */}
         {isOfflineEdge ? (
           <div className="flex items-center gap-2">
-            <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 flex items-center gap-1 animate-pulse">
+            <MetricBadge tone="moderate" dot pulse>
               <Lightning weight="fill" className="text-xs" />
               <span>Edge (Offline)</span>
-            </span>
+            </MetricBadge>
             {pendingSyncCount > 0 && (
               <button
+                type="button"
                 onClick={onSyncNow}
-                className="text-[11px] font-mono bg-slate-800 hover:bg-slate-700 text-teal-300 px-2 py-0.5 rounded border border-teal-500/30 flex items-center gap-1 cursor-pointer transition-all"
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#12464e] hover:bg-[#0e373e] text-white text-[11px] font-mono font-bold fluid-pressable cursor-pointer"
                 title="Click to sync offline reports to cloud database"
               >
-                <CloudArrowUp weight="bold" className="text-xs" />
+                <CloudArrowUp weight="bold" className="text-xs text-[#aceba7]" />
                 <span>Sync {pendingSyncCount}</span>
               </button>
             )}
           </div>
         ) : (
-          <span className="hidden lg:flex items-center gap-1 text-[11px] font-mono font-bold px-2 py-0.5 rounded-full bg-teal-500/20 text-teal-300 border border-teal-500/40">
+          <MetricBadge tone="low" dot pulse className="hidden lg:inline-flex">
             <CloudCheck weight="fill" className="text-xs" />
-            <span>Cloud Connected (FastAPI)</span>
-          </span>
+            <span>Cloud Connected</span>
+          </MetricBadge>
         )}
       </div>
 
       {/* Action Controls */}
-      <div className="flex items-center gap-2 md:gap-3 flex-wrap justify-end">
+      <div className="flex items-center gap-2 flex-wrap justify-end">
         {webAccountUser && onOpenMyReports && (
           <button
             type="button"
             onClick={onOpenMyReports}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-200 hover:text-white text-xs font-bold transition-all cursor-pointer border border-slate-700"
+            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white/90 hover:bg-white text-slate-700 hover:text-[#12464e] text-xs font-bold shadow-2xs fluid-pressable hover:-translate-y-[1px] cursor-pointer border border-slate-200/90 hover:border-[#12464e]/35"
           >
             <span>My Reports</span>
+          </button>
+        )}
+        {!webAccountUser && onOpenRecover && !isOfflineEdge && (
+          <button
+            type="button"
+            onClick={onOpenRecover}
+            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white/90 hover:bg-white text-slate-700 hover:text-[#12464e] text-xs font-bold shadow-2xs fluid-pressable hover:-translate-y-[1px] cursor-pointer border border-slate-200/90 hover:border-[#12464e]/35"
+          >
+            <span>Sign In / Recover</span>
           </button>
         )}
         {webAccountUser && onSignOut && (
           <button
             type="button"
             onClick={onSignOut}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-rose-950/60 hover:bg-rose-900 text-rose-200 hover:text-white text-xs font-bold transition-all cursor-pointer border border-rose-800/60"
+            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-rose-50/90 hover:bg-rose-100 text-rose-700 text-xs font-bold fluid-pressable cursor-pointer border border-rose-200/90"
           >
             <span>Sign Out</span>
           </button>
@@ -107,18 +121,19 @@ export default function TopActionBar({
             type="button"
             disabled={isRefreshing}
             onClick={onRefreshStatus}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-teal-300 hover:text-white text-xs font-bold transition-all cursor-pointer border border-slate-700 disabled:opacity-50"
+            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white/90 hover:bg-white text-slate-700 hover:text-[#12464e] text-xs font-bold shadow-2xs fluid-pressable hover:-translate-y-[1px] cursor-pointer border border-slate-200/90 hover:border-[#12464e]/35 disabled:opacity-50"
             title="Check for latest physician review, prescriptions, and appointments"
           >
-            <ArrowClockwise weight="bold" className={`text-sm ${isRefreshing ? 'animate-spin' : ''}`} />
-            <span className="hidden lg:inline">{isRefreshing ? 'Checking...' : 'Refresh Status'}</span>
+            <ArrowClockwise weight="bold" className={`text-sm text-[#12464e] ${isRefreshing ? 'animate-spin' : ''}`} />
+            <span className="hidden lg:inline">{isRefreshing ? 'Checking...' : 'Refresh'}</span>
           </button>
         )}
 
         {onExportFhir && (
           <button
+            type="button"
             onClick={onExportFhir}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-950/40 hover:bg-teal-900/60 text-teal-300 hover:text-white text-xs font-bold transition-all cursor-pointer border border-teal-700/50"
+            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#edf7f6] hover:bg-[#dcefed] text-[#12464e] text-xs font-bold fluid-pressable hover:-translate-y-[1px] cursor-pointer border border-[#12464e]/18"
             title="Download Standards-Compliant HL7 FHIR R4 Bundle"
           >
             <span className="hidden md:inline">HL7 / FHIR R4</span>
@@ -127,24 +142,27 @@ export default function TopActionBar({
         )}
 
         <button
+          type="button"
           onClick={onOpenReverify}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-white text-xs font-bold transition-all cursor-pointer border border-slate-700"
+          disabled={Boolean(isOfflineEdge)}
+          title={isOfflineEdge ? 'Re-verification requests require internet connection after cloud sync.' : 'Request clinician re-verification'}
+          className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white/90 hover:bg-white text-slate-700 hover:text-[#12464e] text-xs font-bold shadow-2xs fluid-pressable hover:-translate-y-[1px] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer border border-slate-200/90 hover:border-[#12464e]/35"
         >
-          <ArrowClockwise weight="bold" className="text-sm text-amber-400" />
-          <span className="hidden md:inline">Request Re-Verification</span>
+          <ArrowClockwise weight="bold" className="text-sm text-amber-600" />
+          <span className="hidden md:inline">Re-Verification</span>
           <span className="md:hidden">Update</span>
         </button>
 
         <button
+          type="button"
           onClick={handlePdfClick}
-          className="flex items-center gap-2 bg-gradient-to-r from-teal-600 to-teal-500 hover:from-teal-500 hover:to-teal-400 text-white px-3.5 md:px-4 py-1.5 md:py-2 rounded-lg text-xs md:text-sm font-bold shadow-[0_0_15px_rgba(13,148,136,0.3)] transition-all active:scale-95 cursor-pointer"
+          className="flex items-center gap-2 bg-[#12464e] hover:bg-[#0e373e] text-white px-4 py-1.5 md:py-2 rounded-full text-xs font-bold shadow-[0_8px_20px_-6px_rgba(18,70,78,0.5),inset_0_1px_0_rgba(255,255,255,0.2)] fluid-pressable hover:-translate-y-[1px] cursor-pointer"
         >
-          <Printer weight="bold" className="text-base"/>
+          <Printer weight="bold" className="text-sm text-[#aceba7]" />
           <span className="hidden sm:inline">Download Official PDF</span>
           <span className="sm:hidden">PDF</span>
         </button>
       </div>
-
-    </div>
+    </GlassNav>
   )
 }

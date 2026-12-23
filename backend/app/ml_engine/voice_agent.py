@@ -11,6 +11,7 @@ and generates HL7 FHIR Condition / Observation EMR records.
 
 import datetime
 import re
+import threading
 from typing import Dict, Any, List, Optional
 
 # Multilingual Outreach Script Repository
@@ -148,7 +149,12 @@ class ClinicalVoiceAgent:
     """Agentic AI Orchestrator for Multilingual Patient Follow-up"""
 
     def __init__(self):
+        self._lock = threading.Lock()
         self.call_history: List[Dict[str, Any]] = []
+
+    def get_call_history(self, limit: int = 20) -> List[Dict[str, Any]]:
+        with self._lock:
+            return list(self.call_history[:limit])
 
     def get_prompt_script(self, language: str = "en", patient_name: str = "Patient") -> Dict[str, str]:
         lang = language.lower() if language.lower() in OUTREACH_SCRIPTS else "en"
@@ -226,15 +232,16 @@ class ClinicalVoiceAgent:
         """
         Injects verbal tele-survey outcomes into standard HL7 FHIR R4 Condition & Observation JSON.
         """
+        safe_pid = re.sub(r"[^A-Za-z0-9\-]", "-", str(patient_id or "unknown").strip())[:64] or "unknown"
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        obs_id = f"obs-voice-{patient_id}-{int(datetime.datetime.now().timestamp())}"
-        cond_id = f"cond-voice-{patient_id}-{int(datetime.datetime.now().timestamp())}"
+        obs_id = f"obs-voice-{safe_pid}-{int(datetime.datetime.now().timestamp())}"
+        cond_id = f"cond-voice-{safe_pid}-{int(datetime.datetime.now().timestamp())}"
 
-        # FHIR Observation (Wound Symptom Tele-report)
+        # FHIR Observation (Wound Symptom Tele-report — preliminary pending clinician verification)
         observation = {
             "resourceType": "Observation",
             "id": obs_id,
-            "status": "final",
+            "status": "preliminary",
             "category": [{
                 "coding": [{
                     "system": "http://terminology.hl7.org/CodeSystem/observation-category",
@@ -248,29 +255,42 @@ class ClinicalVoiceAgent:
                     "code": "80352-8",
                     "display": "Wound assessment panel"
                 }],
-                "text": "Automated Multilingual Voice Telemetry Follow-up"
+                "text": "Automated Multilingual Voice Telemetry Follow-up (Simulated Sandbox)"
             },
-            "subject": {"reference": f"Patient/{patient_id}"},
+            "subject": {"reference": f"Patient/{safe_pid}"},
             "effectiveDateTime": now_iso,
             "valueString": f"Detected: {', '.join(analysis['detected_symptoms']) if analysis['detected_symptoms'] else 'No acute symptoms'}",
             "component": [
                 {
                     "code": {
-                        "coding": [{"system": "http://loinc.org", "code": "75325-1", "display": "Symptom distress level"}]
+                        "coding": [{"system": "https://heal6.health/fhir/CodeSystem/wound-metrics", "code": "VOICE-DISTRESS-INDEX", "display": "Rule-based voice symptom distress score (0-1)"}],
+                        "text": "Symptom distress index (0.00 to 1.00)"
                     },
                     "valueQuantity": {
-                        "value": analysis["distress_score"] * 100,
-                        "unit": "%",
+                        "value": round(float(analysis["distress_score"]), 2),
+                        "unit": "{score}",
                         "system": "http://unitsofmeasure.org",
-                        "code": "%"
+                        "code": "{score}"
                     }
                 }
             ]
         }
 
-        # FHIR Condition (if critical/urgent)
+        # FHIR Condition (if critical/urgent): distinguish infectious erythema/purulence/fever from isolated pain
         condition = None
         if analysis["urgency"] in ["HIGH", "CRITICAL"]:
+            detected = set(analysis.get("detected_symptoms") or [])
+            has_infection_signs = bool(detected & {"purulent_drainage", "spreading_erythema", "malodor", "fever"})
+            cond_coding = (
+                {"system": "http://snomed.info/sct", "code": "128045006", "display": "Cellulitis of foot / acute wound infection"}
+                if has_infection_signs
+                else {"system": "http://snomed.info/sct", "code": "22253000", "display": "Pain"}
+            )
+            cond_text = (
+                "Suspected Acute DFU Infection flagged via Multilingual Voice Telemetry"
+                if has_infection_signs
+                else "Acute Foot Pain flagged via Multilingual Voice Telemetry"
+            )
             condition = {
                 "resourceType": "Condition",
                 "id": cond_id,
@@ -291,21 +311,17 @@ class ClinicalVoiceAgent:
                     }]
                 },
                 "code": {
-                    "coding": [{
-                        "system": "http://snomed.info/sct",
-                        "code": "128045006",
-                        "display": "Cellulitis of foot / acute wound infection"
-                    }],
-                    "text": "Acute DFU Exacerbation flagged via Multilingual Voice Telemetry"
+                    "coding": [cond_coding],
+                    "text": cond_text
                 },
-                "subject": {"reference": f"Patient/{patient_id}"},
+                "subject": {"reference": f"Patient/{safe_pid}"},
                 "recordedDate": now_iso
             }
 
         return {
             "observation": observation,
             "condition": condition,
-            "patient_id": patient_id,
+            "patient_id": safe_pid,
             "timestamp": now_iso
         }
 
@@ -374,9 +390,10 @@ class ClinicalVoiceAgent:
             "fhir_telemetry": fhir_data
         }
 
-        self.call_history.insert(0, call_record)
-        if len(self.call_history) > 100:
-            self.call_history = self.call_history[:100]
+        with self._lock:
+            self.call_history.insert(0, call_record)
+            if len(self.call_history) > 100:
+                self.call_history = self.call_history[:100]
         return call_record
 
 

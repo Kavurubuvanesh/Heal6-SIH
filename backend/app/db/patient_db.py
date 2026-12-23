@@ -12,6 +12,7 @@ ORM tables in cloud deployments so zero data is lost on container restarts.
 """
 
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -24,9 +25,27 @@ from typing import Any, Optional, Dict, List, Tuple
 from sqlalchemy import create_engine, text as sa_text
 from app.core.config import settings
 
+logger = logging.getLogger("heal6.patient_db")
+
 # Locate local fallback DB (used when DATABASE_URL is SQLite)
 DB_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-DB_PATH = os.getenv("HEAL6_PATIENT_DB_PATH", os.path.join(DB_DIR, "heal6_clinical.db"))
+
+
+def _resolve_sqlite_db_path() -> str:
+    explicit = (os.getenv("HEAL6_PATIENT_DB_PATH") or "").strip()
+    if explicit:
+        return explicit
+    sync_url = (settings.sync_database_url or "").strip()
+    if sync_url.startswith("sqlite:///"):
+        raw_path = sync_url[len("sqlite:///"):].split("?", 1)[0]
+        if raw_path and raw_path != ":memory:":
+            if os.path.isabs(raw_path):
+                return os.path.normpath(raw_path)
+            return os.path.normpath(os.path.join(DB_DIR, raw_path))
+    return os.path.join(DB_DIR, "heal6_clinical.db")
+
+
+DB_PATH = _resolve_sqlite_db_path()
 
 # Use PostgreSQL automatically whenever DATABASE_URL points to Postgres (unless a test explicitly overrides HEAL6_PATIENT_DB_PATH)
 _USE_POSTGRES = settings.is_postgres and not os.getenv("HEAL6_FORCE_SQLITE_PATIENT_DB")
@@ -49,6 +68,9 @@ CREATE TABLE IF NOT EXISTS users (
   department TEXT DEFAULT '',
   license TEXT DEFAULT '',
   facility TEXT DEFAULT '',
+  clinic_id TEXT NOT NULL DEFAULT 'default-clinic',
+  clinic_role TEXT NOT NULL DEFAULT 'attending',
+  is_active INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL
 );
 
@@ -79,6 +101,7 @@ CREATE TABLE IF NOT EXISTS mobile_reports (
   report_number TEXT UNIQUE NOT NULL,
   assessment_id TEXT UNIQUE NOT NULL,
   patient_identifier TEXT NOT NULL,
+  clinic_id TEXT NOT NULL DEFAULT 'default-clinic',
   generated_at TEXT NOT NULL,
   image_path TEXT NOT NULL,
   latitude REAL,
@@ -95,6 +118,7 @@ CREATE TABLE IF NOT EXISTS appointments (
   user_id INTEGER,
   patient_identifier TEXT DEFAULT '',
   patient_name TEXT DEFAULT '',
+  clinic_id TEXT NOT NULL DEFAULT 'default-clinic',
   reason TEXT NOT NULL,
   preferred_date TEXT NOT NULL,
   preferred_time TEXT DEFAULT '',
@@ -107,7 +131,9 @@ CREATE TABLE IF NOT EXISTS appointments (
 CREATE TABLE IF NOT EXISTS pdf_tokens (
   token TEXT PRIMARY KEY,
   report_number TEXT NOT NULL,
-  expires_at TEXT NOT NULL
+  expires_at TEXT NOT NULL,
+  actor_id TEXT DEFAULT '',
+  purpose TEXT DEFAULT 'pdf'
 );
 
 CREATE TABLE IF NOT EXISTS doctor_reviews (
@@ -132,6 +158,7 @@ CREATE TABLE IF NOT EXISTS clinical_audit_log (
   action TEXT NOT NULL,
   resource_type TEXT NOT NULL DEFAULT '',
   resource_id TEXT NOT NULL DEFAULT '',
+  clinic_id TEXT NOT NULL DEFAULT 'default-clinic',
   details_json TEXT NOT NULL DEFAULT '{}',
   ip_address TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL
@@ -153,6 +180,7 @@ CREATE TABLE IF NOT EXISTS vascular_referrals (
   referral_code TEXT NOT NULL UNIQUE,
   patient_id TEXT NOT NULL,
   patient_name TEXT,
+  clinic_id TEXT NOT NULL DEFAULT 'default-clinic',
   department TEXT NOT NULL,
   department_label TEXT NOT NULL,
   priority TEXT NOT NULL,
@@ -213,6 +241,9 @@ POSTGRES_STATEMENTS = [
       department TEXT DEFAULT '',
       license TEXT DEFAULT '',
       facility TEXT DEFAULT '',
+      clinic_id TEXT NOT NULL DEFAULT 'default-clinic',
+      clinic_role TEXT NOT NULL DEFAULT 'attending',
+      is_active INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL
     )""",
     """CREATE TABLE IF NOT EXISTS profiles (
@@ -240,6 +271,7 @@ POSTGRES_STATEMENTS = [
       report_number TEXT UNIQUE NOT NULL,
       assessment_id TEXT UNIQUE NOT NULL,
       patient_identifier TEXT NOT NULL,
+      clinic_id TEXT NOT NULL DEFAULT 'default-clinic',
       generated_at TEXT NOT NULL,
       image_path TEXT NOT NULL,
       latitude DOUBLE PRECISION,
@@ -254,6 +286,7 @@ POSTGRES_STATEMENTS = [
       user_id BIGINT REFERENCES users(id) ON DELETE CASCADE,
       patient_identifier TEXT DEFAULT '',
       patient_name TEXT DEFAULT '',
+      clinic_id TEXT NOT NULL DEFAULT 'default-clinic',
       reason TEXT NOT NULL,
       preferred_date TEXT NOT NULL,
       preferred_time TEXT DEFAULT '',
@@ -264,7 +297,9 @@ POSTGRES_STATEMENTS = [
     """CREATE TABLE IF NOT EXISTS pdf_tokens (
       token TEXT PRIMARY KEY,
       report_number TEXT NOT NULL,
-      expires_at TEXT NOT NULL
+      expires_at TEXT NOT NULL,
+      actor_id TEXT DEFAULT '',
+      purpose TEXT DEFAULT 'pdf'
     )""",
     """CREATE TABLE IF NOT EXISTS doctor_reviews (
       id BIGSERIAL PRIMARY KEY,
@@ -287,6 +322,7 @@ POSTGRES_STATEMENTS = [
       action TEXT NOT NULL,
       resource_type TEXT NOT NULL DEFAULT '',
       resource_id TEXT NOT NULL DEFAULT '',
+      clinic_id TEXT NOT NULL DEFAULT 'default-clinic',
       details_json TEXT NOT NULL DEFAULT '{}',
       ip_address TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL
@@ -305,6 +341,7 @@ POSTGRES_STATEMENTS = [
       referral_code TEXT NOT NULL UNIQUE,
       patient_id TEXT NOT NULL,
       patient_name TEXT,
+      clinic_id TEXT NOT NULL DEFAULT 'default-clinic',
       department TEXT NOT NULL,
       department_label TEXT NOT NULL,
       priority TEXT NOT NULL,
@@ -332,19 +369,20 @@ POSTGRES_STATEMENTS = [
       expires_at TEXT NOT NULL,
       revoked_at TEXT NOT NULL
     )""",
-    "CREATE INDEX IF NOT EXISTS idx_mobile_reports_user_id ON mobile_reports(user_id)",
-    "CREATE INDEX IF NOT EXISTS idx_mobile_reports_patient_id ON mobile_reports(patient_identifier)",
-    "CREATE INDEX IF NOT EXISTS idx_appointments_user_id ON appointments(user_id)",
-    "CREATE INDEX IF NOT EXISTS idx_appointments_patient_id ON appointments(patient_identifier)",
-    "CREATE INDEX IF NOT EXISTS idx_appointments_preferred_date ON appointments(preferred_date)",
-    "CREATE INDEX IF NOT EXISTS idx_doctor_reviews_patient_id ON doctor_reviews(patient_identifier)",
-    "CREATE INDEX IF NOT EXISTS idx_doctor_reviews_report_num ON doctor_reviews(report_number)",
-    "CREATE INDEX IF NOT EXISTS idx_vascular_referrals_patient_id ON vascular_referrals(patient_id)",
-    "CREATE INDEX IF NOT EXISTS idx_password_reset_email ON password_reset_codes(email)",
-    "CREATE INDEX IF NOT EXISTS idx_pdf_tokens_report_num ON pdf_tokens(report_number)",
-    "CREATE INDEX IF NOT EXISTS idx_audit_log_created_at ON clinical_audit_log(created_at)",
-    "CREATE INDEX IF NOT EXISTS idx_device_push_tokens_user_id ON device_push_tokens(user_id)",
-    "CREATE INDEX IF NOT EXISTS idx_revoked_tokens_expires ON revoked_tokens(expires_at)",
+    "CREATE INDEX IF NOT EXISTS ix_mobile_reports_user_id ON mobile_reports(user_id)",
+    "CREATE INDEX IF NOT EXISTS ix_mobile_reports_patient_identifier ON mobile_reports(patient_identifier)",
+    "CREATE INDEX IF NOT EXISTS ix_appointments_user_id ON appointments(user_id)",
+    "CREATE INDEX IF NOT EXISTS ix_appointments_patient_identifier ON appointments(patient_identifier)",
+    "CREATE INDEX IF NOT EXISTS ix_appointments_preferred_date ON appointments(preferred_date)",
+    "CREATE INDEX IF NOT EXISTS ix_doctor_reviews_patient_identifier ON doctor_reviews(patient_identifier)",
+    "CREATE INDEX IF NOT EXISTS ix_doctor_reviews_report_number ON doctor_reviews(report_number)",
+    "CREATE INDEX IF NOT EXISTS ix_vascular_referrals_patient_id ON vascular_referrals(patient_id)",
+    "CREATE INDEX IF NOT EXISTS ix_password_reset_codes_user_id ON password_reset_codes(user_id)",
+    "CREATE INDEX IF NOT EXISTS ix_password_reset_codes_email ON password_reset_codes(email)",
+    "CREATE INDEX IF NOT EXISTS ix_pdf_tokens_report_number ON pdf_tokens(report_number)",
+    "CREATE INDEX IF NOT EXISTS ix_clinical_audit_log_created_at ON clinical_audit_log(created_at)",
+    "CREATE INDEX IF NOT EXISTS ix_device_push_tokens_user_id ON device_push_tokens(user_id)",
+    "CREATE INDEX IF NOT EXISTS ix_revoked_tokens_expires_at ON revoked_tokens(expires_at)",
 ]
 
 # Tables that have an auto-generated numeric `id` column (for Postgres INSERT ... RETURNING id)
@@ -378,17 +416,43 @@ def _get_pg_engine():
     if _PG_ENGINE is None:
         with _PG_ENGINE_LOCK:
             if _PG_ENGINE is None:
+                try:
+                    pool_size = max(2, int(os.getenv("PATIENT_DB_POOL_SIZE", "5") or "5"))
+                except ValueError:
+                    pool_size = 5
+                try:
+                    max_overflow = max(2, int(os.getenv("PATIENT_DB_MAX_OVERFLOW", "10") or "10"))
+                except ValueError:
+                    max_overflow = 10
                 _PG_ENGINE = create_engine(
                     settings.sync_database_url,
                     connect_args={"connect_timeout": 10},
-                    pool_size=2,
-                    max_overflow=3,
+                    pool_size=pool_size,
+                    max_overflow=max_overflow,
                     pool_timeout=15,
                     pool_pre_ping=True,
                     pool_recycle=300,
                     future=True,
                 )
     return _PG_ENGINE
+
+
+def check_patient_db_connectivity() -> bool:
+    """Verifies live operational DB connectivity and schema reachability for /health and /ready."""
+    try:
+        if _USE_POSTGRES:
+            eng = _get_pg_engine()
+            with eng.connect() as conn:
+                conn.execute(sa_text("SELECT 1"))
+                conn.execute(sa_text("SELECT 1 FROM users LIMIT 1"))
+            return True
+        with connect() as conn:
+            conn.execute("SELECT 1").fetchone()
+            conn.execute("SELECT 1 FROM users LIMIT 1").fetchone()
+        return True
+    except Exception as exc:
+        logger.error("Operational patient_db connectivity check failed: %s", exc)
+        return False
 
 
 def dispose_pg_engine() -> None:
@@ -506,12 +570,22 @@ def init_patient_db(force: bool = False):
                     "ALTER TABLE mobile_reports ADD COLUMN IF NOT EXISTS consent_accepted_at TEXT DEFAULT ''",
                     "ALTER TABLE mobile_reports ADD COLUMN IF NOT EXISTS consent_version TEXT DEFAULT ''",
                     "ALTER TABLE profiles ADD COLUMN IF NOT EXISTS hba1c TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE pdf_tokens ADD COLUMN IF NOT EXISTS actor_id TEXT DEFAULT ''",
+                    "ALTER TABLE pdf_tokens ADD COLUMN IF NOT EXISTS purpose TEXT DEFAULT 'pdf'",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS clinic_id TEXT NOT NULL DEFAULT 'default-clinic'",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS clinic_role TEXT NOT NULL DEFAULT 'attending'",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active INTEGER NOT NULL DEFAULT 1",
+                    "ALTER TABLE appointments ADD COLUMN IF NOT EXISTS clinic_id TEXT NOT NULL DEFAULT 'default-clinic'",
+                    "ALTER TABLE mobile_reports ADD COLUMN IF NOT EXISTS clinic_id TEXT NOT NULL DEFAULT 'default-clinic'",
+                    "ALTER TABLE vascular_referrals ADD COLUMN IF NOT EXISTS clinic_id TEXT NOT NULL DEFAULT 'default-clinic'",
+                    "ALTER TABLE clinical_audit_log ADD COLUMN IF NOT EXISTS clinic_id TEXT NOT NULL DEFAULT 'default-clinic'",
                 ]:
                     try:
                         with conn.begin_nested():
                             conn.execute(sa_text(col_sql))
                     except Exception:
                         pass
+                _seed_production_doctor_in_conn(conn, is_postgres=True)
             _INITIALIZED_TARGET_KEY = target_key
             return
 
@@ -534,6 +608,15 @@ def init_patient_db(force: bool = False):
                         "ALTER TABLE mobile_reports ADD COLUMN consent_accepted_at TEXT DEFAULT ''",
                         "ALTER TABLE mobile_reports ADD COLUMN consent_version TEXT DEFAULT ''",
                         "ALTER TABLE profiles ADD COLUMN hba1c TEXT NOT NULL DEFAULT ''",
+                        "ALTER TABLE pdf_tokens ADD COLUMN actor_id TEXT DEFAULT ''",
+                        "ALTER TABLE pdf_tokens ADD COLUMN purpose TEXT DEFAULT 'pdf'",
+                        "ALTER TABLE users ADD COLUMN clinic_id TEXT NOT NULL DEFAULT 'default-clinic'",
+                        "ALTER TABLE users ADD COLUMN clinic_role TEXT NOT NULL DEFAULT 'attending'",
+                        "ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1",
+                        "ALTER TABLE appointments ADD COLUMN clinic_id TEXT NOT NULL DEFAULT 'default-clinic'",
+                        "ALTER TABLE mobile_reports ADD COLUMN clinic_id TEXT NOT NULL DEFAULT 'default-clinic'",
+                        "ALTER TABLE vascular_referrals ADD COLUMN clinic_id TEXT NOT NULL DEFAULT 'default-clinic'",
+                        "ALTER TABLE clinical_audit_log ADD COLUMN clinic_id TEXT NOT NULL DEFAULT 'default-clinic'",
                     ]:
                         try:
                             conn.execute(col_sql)
@@ -557,18 +640,28 @@ def init_patient_db(force: bool = False):
                               image_path TEXT NOT NULL,
                               latitude REAL,
                               longitude REAL,
+                              access_code_hash TEXT,
+                              consent_accepted_at TEXT DEFAULT '',
+                              consent_version TEXT DEFAULT '',
                               payload_json TEXT NOT NULL,
                               FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
                             );
                             INSERT INTO mobile_reports_new(
                               id, user_id, report_number, assessment_id, patient_identifier,
-                              generated_at, image_path, latitude, longitude, payload_json
+                              generated_at, image_path, latitude, longitude,
+                              access_code_hash, consent_accepted_at, consent_version, payload_json
                             )
                             SELECT id, user_id, report_number, assessment_id, patient_identifier,
-                                   generated_at, image_path, latitude, longitude, payload_json
+                                   generated_at, image_path, latitude, longitude,
+                                   access_code_hash,
+                                   COALESCE(consent_accepted_at, ''),
+                                   COALESCE(consent_version, ''),
+                                   payload_json
                             FROM mobile_reports;
                             DROP TABLE mobile_reports;
                             ALTER TABLE mobile_reports_new RENAME TO mobile_reports;
+                            CREATE INDEX IF NOT EXISTS idx_mobile_reports_user_id ON mobile_reports(user_id);
+                            CREATE INDEX IF NOT EXISTS idx_mobile_reports_patient_id ON mobile_reports(patient_identifier);
                             """
                         )
                         conn.execute("PRAGMA foreign_keys=ON;")
@@ -608,10 +701,14 @@ def init_patient_db(force: bool = False):
                             FROM appointments;
                             DROP TABLE appointments;
                             ALTER TABLE appointments_new RENAME TO appointments;
+                            CREATE INDEX IF NOT EXISTS idx_appointments_user_id ON appointments(user_id);
+                            CREATE INDEX IF NOT EXISTS idx_appointments_patient_id ON appointments(patient_identifier);
+                            CREATE INDEX IF NOT EXISTS idx_appointments_preferred_date ON appointments(preferred_date);
                             """
                         )
                         conn.execute("PRAGMA foreign_keys=ON;")
 
+                    _seed_production_doctor_in_conn(conn, is_postgres=False)
                     conn.commit()
                     _INITIALIZED_TARGET_KEY = target_key
                     break
@@ -620,6 +717,50 @@ def init_patient_db(force: bool = False):
                     time.sleep(0.2 * (attempt + 1))
                     continue
                 raise
+
+
+def _seed_production_doctor_in_conn(conn, *, is_postgres: bool) -> None:
+    """
+    Persists HEAL6_SEED_DOCTOR_PASSWORD's dr.sharma@heal6.health account into `users`
+    on initialization using INSERT OR IGNORE / ON CONFLICT DO NOTHING so password resets
+    persisted in DB are never overwritten on container restart.
+    """
+    seed_pw = (os.getenv("HEAL6_SEED_DOCTOR_PASSWORD") or "").strip()
+    if not seed_pw:
+        return
+    try:
+        import bcrypt
+        pw_hash = bcrypt.hashpw(seed_pw.encode("utf-8"), bcrypt.gensalt(rounds=12)).decode("utf-8")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        params = (
+            "dr.sharma@heal6.health",
+            "Dr. Sharma",
+            pw_hash,
+            "doctor",
+            "Consultant Endocrinologist & DFU Specialist",
+            "Endocrinology & Diabetic Foot Unit (Suite B)",
+            "MED-IND-2018-84920",
+            "Heal6 Podiatric & Limb Preservation Center",
+            "default-clinic",
+            "clinic_admin",
+            1,
+            now_iso,
+        )
+        if is_postgres:
+            sql_pg, bind = _translate_sql_for_postgres(
+                "INSERT OR IGNORE INTO users(email, name, password_hash, auth_provider, role, department, license, facility, clinic_id, clinic_role, is_active, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params,
+                want_returning_id=False,
+            )
+            with conn.begin_nested():
+                conn.execute(sa_text(sql_pg), bind)
+        else:
+            conn.execute(
+                "INSERT OR IGNORE INTO users(email, name, password_hash, auth_provider, role, department, license, facility, clinic_id, clinic_role, is_active, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params,
+            )
+    except Exception as exc:
+        logger.warning("Could not persist seeded doctor record: %s", exc)
 
 
 def _parse_phone(raw: str) -> Tuple[str, str]:
@@ -645,7 +786,13 @@ def resolve_mobile_user_by_contact(email: str = "", phone: str = "") -> Optional
             return int(row["id"])
     q_prefix, q_digits = _parse_phone(phone)
     if len(q_digits) >= 7:
-        rows = fetchall("SELECT user_id, phone FROM profiles WHERE phone != ''")
+        last4 = q_digits[-4:]
+        rows = fetchall(
+            """SELECT user_id, phone FROM profiles
+               WHERE phone != ''
+                 AND REPLACE(REPLACE(REPLACE(REPLACE(phone, ' ', ''), '-', ''), ')', ''), '(', '') LIKE ?""",
+            (f"%{last4}",),
+        )
         matched_uids = set()
         for r in rows:
             s_prefix, s_digits = _parse_phone(str(r["phone"] or ""))
@@ -716,6 +863,34 @@ def resolve_mobile_user_id(patient_identifier: str, patient_name: str = "") -> O
                 return candidate_uid
 
     return None
+
+
+def execute_rowcount(sql: str, params: tuple = ()) -> int:
+    """Executes an UPDATE/DELETE statement and returns the affected rowcount atomically."""
+    if _USE_POSTGRES:
+        pg_sql, bind = _translate_sql_for_postgres(sql, params, want_returning_id=False)
+        eng = _get_pg_engine()
+        with eng.begin() as conn:
+            res = conn.execute(sa_text(pg_sql), bind)
+            return int(res.rowcount or 0)
+
+    last_err = None
+    for attempt in range(5):
+        try:
+            with connect() as conn:
+                cur = conn.cursor()
+                cur.execute(sql, params)
+                conn.commit()
+                return int(cur.rowcount or 0)
+        except sqlite3.OperationalError as e:
+            last_err = e
+            if ("locked" in str(e).lower() or "busy" in str(e).lower()) and attempt < 4:
+                time.sleep(0.2 * (attempt + 1))
+                continue
+            raise
+    if last_err:
+        raise last_err
+    return 0
 
 
 def execute(sql: str, params: tuple = ()) -> int:
@@ -818,6 +993,7 @@ def profile_dict(user_id: int) -> Optional[Dict[str, Any]]:
                 "bloodGroup": "",
                 "diabetesType": "type2",
                 "diabetesDurationYears": "",
+                "hba1c": "",
                 "previousUlcer": False,
                 "symptoms": [],
                 "allergies": "",
@@ -855,15 +1031,17 @@ def record_audit_event(
     resource_id: str = "",
     details: Optional[Dict[str, Any]] = None,
     ip_address: str = "",
+    clinic_id: str = "default-clinic",
 ) -> None:
     """Appends an immutable entry to clinical_audit_log (best-effort, never breaks primary workflow)."""
     try:
         now_iso = datetime.now(timezone.utc).isoformat()
+        clean_clinic = str(clinic_id or "default-clinic").strip() or "default-clinic"
         execute(
             """INSERT INTO clinical_audit_log(
                    actor_role, actor_id, actor_name, action,
-                   resource_type, resource_id, details_json, ip_address, created_at
-               ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   resource_type, resource_id, clinic_id, details_json, ip_address, created_at
+               ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 str(actor_role or "unknown"),
                 str(actor_id or ""),
@@ -871,6 +1049,7 @@ def record_audit_event(
                 str(action or ""),
                 str(resource_type or ""),
                 str(resource_id or ""),
+                clean_clinic,
                 json.dumps(details or {}),
                 str(ip_address or ""),
                 now_iso,
@@ -880,13 +1059,19 @@ def record_audit_event(
         pass
 
 
-def list_audit_events(limit: int = 100) -> List[Dict[str, Any]]:
+def list_audit_events(limit: int = 100, clinic_id: Optional[str] = None) -> List[Dict[str, Any]]:
     try:
         safe_limit = max(1, min(int(limit or 100), 500))
-        rows = fetchall(
-            "SELECT * FROM clinical_audit_log ORDER BY id DESC LIMIT ?",
-            (safe_limit,),
-        )
+        if clinic_id:
+            rows = fetchall(
+                "SELECT * FROM clinical_audit_log WHERE clinic_id = ? ORDER BY id DESC LIMIT ?",
+                (str(clinic_id).strip(), safe_limit),
+            )
+        else:
+            rows = fetchall(
+                "SELECT * FROM clinical_audit_log ORDER BY id DESC LIMIT ?",
+                (safe_limit,),
+            )
         return [
             {
                 "id": r["id"],
@@ -896,6 +1081,7 @@ def list_audit_events(limit: int = 100) -> List[Dict[str, Any]]:
                 "action": r["action"],
                 "resourceType": r["resource_type"],
                 "resourceId": r["resource_id"],
+                "clinicId": r["clinic_id"] if "clinic_id" in r.keys() else "default-clinic",
                 "details": json.loads(r["details_json"] or "{}"),
                 "ipAddress": r["ip_address"],
                 "createdAt": r["created_at"],
@@ -936,15 +1122,44 @@ def _purge_reverify_photos_sync(
     return deleted
 
 
-def scrub_deleted_patient_audit_pii(
+def _run_in_tx(fn):
+    """Runs `fn(exec_fn)` inside a single atomic transaction on PostgreSQL or SQLite."""
+    if _USE_POSTGRES:
+        eng = _get_pg_engine()
+        with eng.begin() as conn:
+            def _pg_exec(sql: str, params: tuple = ()):
+                pg_sql, bind = _translate_sql_for_postgres(sql, params, want_returning_id=False)
+                conn.execute(sa_text(pg_sql), bind)
+            return fn(_pg_exec)
+
+    last_err = None
+    for attempt in range(5):
+        try:
+            with connect() as conn:
+                def _sqlite_exec(sql: str, params: tuple = ()):
+                    conn.execute(sql, params)
+                res = fn(_sqlite_exec)
+                conn.commit()
+                return res
+        except sqlite3.OperationalError as e:
+            last_err = e
+            if ("locked" in str(e).lower() or "busy" in str(e).lower()) and attempt < 4:
+                time.sleep(0.2 * (attempt + 1))
+                continue
+            raise
+    if last_err:
+        raise last_err
+
+
+def _scrub_audit_pii_with_exec(
+    exec_fn,
     user_id: Optional[int],
     patient_ids: List[str],
     user_email: str = "",
 ) -> None:
-    """Anonymizes personal identifiers in clinical_audit_log upon PHI deletion."""
     anon_id = f"deleted-user-{user_id}" if user_id is not None else "deleted-walkin"
     if user_id is not None:
-        execute(
+        exec_fn(
             """UPDATE clinical_audit_log
                SET actor_id = ?, actor_name = '', ip_address = '', details_json = '{}'
                WHERE actor_role IN ('patient', 'web_patient', 'anonymous')
@@ -952,7 +1167,7 @@ def scrub_deleted_patient_audit_pii(
             (anon_id, str(user_id)),
         )
     if user_email and user_email.strip():
-        execute(
+        exec_fn(
             """UPDATE clinical_audit_log
                SET actor_id = ?, actor_name = '', resource_id = ?, ip_address = '', details_json = '{}'
                WHERE actor_role IN ('patient', 'web_patient', 'anonymous')
@@ -963,13 +1178,22 @@ def scrub_deleted_patient_audit_pii(
         clean_pid = str(pid or "").strip()
         if not clean_pid:
             continue
-        execute(
+        exec_fn(
             """UPDATE clinical_audit_log
                SET actor_id = ?, actor_name = '', ip_address = '', details_json = '{}'
                WHERE actor_role IN ('patient', 'web_patient', 'anonymous')
                  AND LOWER(TRIM(actor_id)) = LOWER(TRIM(?))""",
             (anon_id, clean_pid),
         )
+
+
+def scrub_deleted_patient_audit_pii(
+    user_id: Optional[int],
+    patient_ids: List[str],
+    user_email: str = "",
+) -> None:
+    """Anonymizes personal identifiers in clinical_audit_log upon PHI deletion."""
+    _scrub_audit_pii_with_exec(execute, user_id, patient_ids, user_email)
 
 
 def delete_patient_account_data(
@@ -980,7 +1204,8 @@ def delete_patient_account_data(
     Permanently deletes an authenticated mobile patient's account, profile,
     screening reports, PDF tokens, appointments, referrals, re-verification photos,
     password reset codes, push tokens, and stored files across local/cloud object
-    storage, and anonymizes PII in audit logs.
+    storage inside a single atomic SQL transaction, then purges object storage and
+    anonymizes PII in audit logs.
     """
     from app.services.object_storage import object_storage
 
@@ -995,41 +1220,43 @@ def delete_patient_account_data(
         *get_owned_patient_identifiers(user_id),
         *(str(r["patient_identifier"]).strip() for r in reps if r["patient_identifier"]),
     })
+    appts = fetchall("SELECT id FROM appointments WHERE user_id = ?", (user_id,))
     deleted_reports = len(reps)
-    deleted_files = 0
+    deleted_appointments = len(appts)
 
+    def _sql_tx(exec_fn):
+        for r in reps:
+            rep_num = r["report_number"]
+            if rep_num:
+                exec_fn("DELETE FROM pdf_tokens WHERE UPPER(report_number) = UPPER(?)", (rep_num,))
+                exec_fn("DELETE FROM doctor_reviews WHERE UPPER(report_number) = UPPER(?)", (rep_num,))
+        for pid in patient_ids:
+            exec_fn("DELETE FROM doctor_reviews WHERE LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?))", (pid,))
+            exec_fn("DELETE FROM vascular_referrals WHERE LOWER(TRIM(patient_id)) = LOWER(TRIM(?))", (pid,))
+            exec_fn(
+                "DELETE FROM appointments WHERE LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?)) AND (user_id IS NULL OR user_id = ?)",
+                (pid, user_id),
+            )
+        exec_fn("DELETE FROM appointments WHERE user_id = ?", (user_id,))
+        exec_fn("DELETE FROM password_reset_codes WHERE user_id = ?", (user_id,))
+        exec_fn("DELETE FROM device_push_tokens WHERE user_id = ?", (user_id,))
+        exec_fn("DELETE FROM mobile_reports WHERE user_id = ?", (user_id,))
+        exec_fn("DELETE FROM profiles WHERE user_id = ?", (user_id,))
+        exec_fn("DELETE FROM users WHERE id = ?", (user_id,))
+        exec_fn("DELETE FROM revoked_tokens WHERE actor_type = 'patient' AND actor_id = ?", (str(user_id),))
+        _scrub_audit_pii_with_exec(exec_fn, user_id, patient_ids, user_email)
+
+    _run_in_tx(_sql_tx)
+
+    deleted_files = 0
     for r in reps:
         rep_num = r["report_number"]
-        if rep_num:
-            if object_storage.delete_object(f"reports/{rep_num}.pdf"):
-                deleted_files += 1
-            execute("DELETE FROM pdf_tokens WHERE UPPER(report_number) = UPPER(?)", (rep_num,))
-            execute("DELETE FROM doctor_reviews WHERE UPPER(report_number) = UPPER(?)", (rep_num,))
+        if rep_num and object_storage.delete_object(f"reports/{rep_num}.pdf"):
+            deleted_files += 1
         img_raw = r["image_path"]
-        if img_raw:
-            if object_storage.delete_object(img_raw):
-                deleted_files += 1
-
+        if img_raw and object_storage.delete_object(img_raw):
+            deleted_files += 1
     deleted_files += _purge_reverify_photos_sync(patient_ids, extra_storage_keys)
-
-    for pid in patient_ids:
-        execute("DELETE FROM doctor_reviews WHERE LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?))", (pid,))
-        execute("DELETE FROM vascular_referrals WHERE LOWER(TRIM(patient_id)) = LOWER(TRIM(?))", (pid,))
-        execute(
-            "DELETE FROM appointments WHERE LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?)) AND (user_id IS NULL OR user_id = ?)",
-            (pid, user_id),
-        )
-
-    appts = fetchall("SELECT id FROM appointments WHERE user_id = ?", (user_id,))
-    deleted_appointments = len(appts)
-    execute("DELETE FROM appointments WHERE user_id = ?", (user_id,))
-    execute("DELETE FROM password_reset_codes WHERE user_id = ?", (user_id,))
-    execute("DELETE FROM device_push_tokens WHERE user_id = ?", (user_id,))
-    execute("DELETE FROM mobile_reports WHERE user_id = ?", (user_id,))
-    execute("DELETE FROM profiles WHERE user_id = ?", (user_id,))
-    execute("DELETE FROM users WHERE id = ?", (user_id,))
-    execute("DELETE FROM revoked_tokens WHERE actor_type = 'patient' AND actor_id = ?", (str(user_id),))
-    scrub_deleted_patient_audit_pii(user_id, patient_ids, user_email)
 
     return {
         "deletedReports": deleted_reports,
@@ -1047,13 +1274,13 @@ def delete_walkin_report_data(
     Permanently deletes a walk-in (unregistered web) patient's screening report,
     associated wound photo/PDF/reverify objects, reviews, tokens, and (if no other
     reports remain for that walk-in patient_identifier) appointments and referrals,
-    plus anonymizes walk-in PII from audit logs.
+    using an atomic SQL transaction.
     """
     from app.services.object_storage import object_storage
 
     rep_clean = (report_number or "").strip().upper()
     row = fetchone(
-        "SELECT report_number, user_id, patient_identifier, image_path FROM mobile_reports WHERE UPPER(report_number) = ? LIMIT 1",
+        "SELECT report_number, assessment_id, user_id, patient_identifier, image_path FROM mobile_reports WHERE UPPER(report_number) = ? LIMIT 1",
         (rep_clean,),
     )
     if not row:
@@ -1062,42 +1289,52 @@ def delete_walkin_report_data(
         return {"found": True, "isRegisteredUserReport": True}
 
     actual_rep = str(row["report_number"])
+    deleted_assessment_id = str(row["assessment_id"] or "").strip()
     pid = str(row["patient_identifier"] or "").strip()
-    deleted_files = 0
-    if object_storage.delete_object(f"reports/{actual_rep}.pdf"):
-        deleted_files += 1
-    if row["image_path"] and object_storage.delete_object(str(row["image_path"])):
-        deleted_files += 1
 
-    execute("DELETE FROM pdf_tokens WHERE UPPER(report_number) = UPPER(?)", (actual_rep,))
-    execute("DELETE FROM doctor_reviews WHERE UPPER(report_number) = UPPER(?)", (actual_rep,))
-    execute("DELETE FROM mobile_reports WHERE UPPER(report_number) = UPPER(?)", (actual_rep,))
-
-    remaining = fetchone(
-        "SELECT COUNT(*) AS cnt FROM mobile_reports WHERE LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?))",
-        (pid,),
+    remaining_before = fetchone(
+        "SELECT COUNT(*) AS cnt FROM mobile_reports WHERE LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?)) AND UPPER(report_number) != UPPER(?)",
+        (pid, actual_rep),
     )
-    remaining_count = int(remaining["cnt"]) if remaining else 0
+    remaining_count = int(remaining_before["cnt"]) if remaining_before else 0
+    delete_chart = remaining_count == 0 and bool(pid)
     deleted_appointments = 0
-    if remaining_count == 0 and pid:
-        deleted_files += _purge_reverify_photos_sync([pid], extra_storage_keys)
+    if delete_chart:
         appts = fetchall(
             "SELECT id FROM appointments WHERE LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?)) AND user_id IS NULL",
             (pid,),
         )
         deleted_appointments = len(appts)
-        execute("DELETE FROM appointments WHERE LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?)) AND user_id IS NULL", (pid,))
-        execute("DELETE FROM doctor_reviews WHERE LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?))", (pid,))
-        execute("DELETE FROM vascular_referrals WHERE LOWER(TRIM(patient_id)) = LOWER(TRIM(?))", (pid,))
-        execute("DELETE FROM revoked_tokens WHERE actor_type = 'web_patient' AND LOWER(TRIM(actor_id)) = LOWER(TRIM(?))", (pid,))
-        scrub_deleted_patient_audit_pii(None, [pid])
+
+    def _sql_tx(exec_fn):
+        exec_fn("DELETE FROM pdf_tokens WHERE UPPER(report_number) = UPPER(?)", (actual_rep,))
+        exec_fn("DELETE FROM doctor_reviews WHERE UPPER(report_number) = UPPER(?)", (actual_rep,))
+        exec_fn("DELETE FROM mobile_reports WHERE UPPER(report_number) = UPPER(?)", (actual_rep,))
+        if delete_chart:
+            exec_fn("DELETE FROM appointments WHERE LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?)) AND user_id IS NULL", (pid,))
+            exec_fn("DELETE FROM doctor_reviews WHERE LOWER(TRIM(patient_identifier)) = LOWER(TRIM(?))", (pid,))
+            exec_fn("DELETE FROM vascular_referrals WHERE LOWER(TRIM(patient_id)) = LOWER(TRIM(?))", (pid,))
+            exec_fn("DELETE FROM revoked_tokens WHERE actor_type = 'web_patient' AND LOWER(TRIM(actor_id)) = LOWER(TRIM(?))", (pid,))
+            _scrub_audit_pii_with_exec(exec_fn, None, [pid])
+
+    _run_in_tx(_sql_tx)
+
+    deleted_files = 0
+    if object_storage.delete_object(f"reports/{actual_rep}.pdf"):
+        deleted_files += 1
+    if row["image_path"] and object_storage.delete_object(str(row["image_path"])):
+        deleted_files += 1
+    if delete_chart:
+        deleted_files += _purge_reverify_photos_sync([pid], extra_storage_keys)
 
     return {
         "found": True,
         "isRegisteredUserReport": False,
         "reportNumber": actual_rep,
+        "assessmentId": deleted_assessment_id,
         "patientIdentifier": pid,
         "deletedFiles": deleted_files,
         "deletedAppointments": deleted_appointments,
-        "deleteClinicalChart": remaining_count == 0 and bool(pid),
+        "deleteClinicalChart": delete_chart,
+        "remainingReports": remaining_count,
     }

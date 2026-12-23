@@ -1,7 +1,6 @@
 import React from 'react';
-import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
-import { Colors } from '../../constants/colors';
+import { Image, StyleSheet, View } from 'react-native';
+import { FluidPressable } from '../fluid';
 
 interface Props {
   compact?: boolean;
@@ -9,29 +8,34 @@ interface Props {
   onPress?: () => void;
 }
 
+const HEAL6_LOGO_ASSET = require('../../../assets/heal6_logo.png');
+
+/**
+ * Original Heal6 brand logo shared across Doctor Portal, Patient Web & Mobile App
+ * (1024x455 transparent RGBA, aspect ratio ~2.25:1).
+ */
 export const Heal6Logo = ({ compact = false, onLongPress, onPress }: Props) => {
   const content = (
-    <View style={styles.row}>
-      <View style={styles.footCircle}>
-        <Ionicons name="footsteps" size={compact ? 24 : 30} color={Colors.white} />
-      </View>
-      <View>
-        <Text style={[styles.logo, compact && styles.logoCompact]}>Heal6</Text>
-        {!compact && <Text style={styles.tagline}>Healthy Feet, Brighter Tomorrow</Text>}
-      </View>
+    <View style={styles.wrap}>
+      <Image
+        source={HEAL6_LOGO_ASSET}
+        resizeMode="contain"
+        style={compact ? styles.logoImgCompact : styles.logoImgFull}
+        accessibilityLabel="Heal6 - Diabetic Foot Risk Analysis"
+      />
     </View>
   );
 
   if (onLongPress || onPress) {
     return (
-      <TouchableOpacity
+      <FluidPressable
+        haptic
         onPress={onPress}
         onLongPress={onLongPress}
         delayLongPress={700}
-        activeOpacity={0.9}
       >
         {content}
-      </TouchableOpacity>
+      </FluidPressable>
     );
   }
 
@@ -39,17 +43,17 @@ export const Heal6Logo = ({ compact = false, onLongPress, onPress }: Props) => {
 };
 
 const styles = StyleSheet.create({
-  row: { flexDirection: 'row', alignItems: 'center' },
-  footCircle: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: Colors.primaryTeal,
-    justifyContent: 'center',
+  wrap: {
+    flexDirection: 'row',
     alignItems: 'center',
-    marginRight: 9,
+    alignSelf: 'flex-start',
   },
-  logo: { fontSize: 27, fontWeight: '800', color: Colors.primaryTeal, letterSpacing: -1 },
-  logoCompact: { fontSize: 21 },
-  tagline: { fontSize: 10, color: Colors.textSecondary, marginTop: -2 },
+  logoImgFull: {
+    width: 176,
+    height: 78,
+  },
+  logoImgCompact: {
+    width: 108,
+    height: 48,
+  },
 });

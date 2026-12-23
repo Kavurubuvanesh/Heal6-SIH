@@ -43,6 +43,14 @@ MODEL_MANIFEST = [
         "sha256_env": "HEAL6_UNETPP_SHA256",
         "required": True,
     },
+    {
+        "key": "attention_unet",
+        "filename": "wound_segment_attention_unet.pth",
+        "target_path": ML_WEIGHTS_DIR / "wound_segment_attention_unet.pth",
+        "url_env": "HEAL6_ATT_UNET_URL",
+        "sha256_env": "HEAL6_ATT_UNET_SHA256",
+        "required": False,
+    },
 ]
 
 
@@ -103,12 +111,22 @@ def ensure_models_present() -> Dict[str, Any]:
 
     for entry in MODEL_MANIFEST:
         target: Path = entry["target_path"]
-        if target.exists() and target.stat().st_size > 1_000_000:
-            continue
-
         explicit_url = (os.getenv(entry["url_env"]) or "").strip()
         download_url = explicit_url or (f"{base_url}/{entry['filename']}" if base_url else "")
         expected_sha = (os.getenv(entry["sha256_env"]) or "").strip()
+
+        if target.exists() and target.stat().st_size > 1_000_000:
+            if expected_sha:
+                actual_sha = _sha256_file(target)
+                if actual_sha.lower() != expected_sha.lower():
+                    msg = f"{entry['filename']}: SHA-256 mismatch on pre-existing weight (expected {expected_sha}, got {actual_sha})"
+                    logger.error(msg)
+                    errors.append(msg)
+                    target.unlink(missing_ok=True)
+                else:
+                    continue
+            else:
+                continue
 
         if download_url:
             try:

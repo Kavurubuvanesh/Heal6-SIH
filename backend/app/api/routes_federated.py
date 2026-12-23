@@ -108,6 +108,11 @@ async def initiate_round():
             "success": True,
             "data": round_result
         }
+    except ValueError as limit_err:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(limit_err),
+        )
     except Exception:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -149,6 +154,12 @@ async def submit_node_update(payload: ClientUpdatePayload):
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Cryptographic verification failed: Invalid HMAC-SHA256 parameter signature."
         )
+
+    coord.accept_node_update(
+        node_id=payload.node_id,
+        samples_count=payload.samples_count,
+        weights_vector=payload.weights_vector,
+    )
 
     return {
         "status": "ACCEPTED",
